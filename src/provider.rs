@@ -6,6 +6,7 @@ use laravel::db::Migrations;
 use laravel::foundation::ServiceProvider;
 
 use crate::config::TenancyConfig;
+use crate::http::IdentifyTenant;
 use crate::tenancy::Tenancy;
 use crate::tenant::{Catalog, Tenantable};
 
@@ -63,6 +64,14 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let name = config.database.default.clone();
         let central = config.database.connections.get(&name).cloned();
         let settings = config.section::<TenancyConfig>().clone();
+
+        // Ahead of the session, so a tenant's session is read from the tenant's database.
+        app.middleware().web(|web| {
+            web.prepend(IdentifyTenant);
+        });
+        app.middleware().api(|api| {
+            api.prepend(IdentifyTenant);
+        });
 
         if let Some(central) = central {
             app.instance(Tenancy::new(

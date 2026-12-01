@@ -5,10 +5,12 @@
 mod config;
 mod database;
 mod framework;
+pub mod http;
 mod provider;
 mod scope;
 mod tenancy;
 mod tenant;
+pub mod testing;
 
 pub use self::config::TenancyConfig;
 pub use self::provider::TenancyServiceProvider;

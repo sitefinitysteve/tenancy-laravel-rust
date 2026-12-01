@@ -58,6 +58,21 @@ impl Tenancy {
         }
     }
 
+    pub(crate) fn central_domains(&self) -> Vec<String> {
+        central_domains(&self.config)
+    }
+
+    /// The tenant key `host` names: its first label, when the rest is a central domain.
+    pub(crate) fn subdomain(&self, host: &str) -> Option<String> {
+        let host = host.to_ascii_lowercase();
+
+        self.central_domains().iter().find_map(|central| {
+            let key = host.strip_suffix(central.as_str())?.strip_suffix('.')?;
+
+            Some(key.to_owned())
+        })
+    }
+
     /// The name of the tenant's database.
     pub(crate) fn database(&self, key: &str, database: Option<&str>) -> String {
         database.map_or_else(|| format!("{}{key}", self.config.database_prefix), str::to_owned)
@@ -97,6 +112,7 @@ impl Tenancy {
             is_key(key),
             "`{key}` can't be a tenant key: a key is made of letters, digits, `-`, and `_`"
         );
+        let key = &key.to_ascii_lowercase();
         let connection = format!("tenant_{key}");
         let mut connected = self.connected.lock().unwrap_or_else(PoisonError::into_inner);
         if !connected.contains(&connection) {
@@ -129,6 +145,30 @@ impl Tenancy {
             db::manager().remove_connection(&connection);
         }
     }
+}
+
+/// The hosts that serve the central application.
+pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
+    if config.central_domains.is_empty() {
+        return vec![host_of(&laravel::config().app.url).to_ascii_lowercase()];
+    }
+
+    config
+        .central_domains
+        .iter()
+        .map(|domain| domain.trim().to_ascii_lowercase())
+        .collect()
+}
+
+/// The host of a URL such as `https://example.com:8000/path`.
+fn host_of(url: &str) -> &str {
+    let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+
+    host.rsplit_once(':')
+        .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
+        .map_or(host, |(host, _)| host)
 }
 
 pub(crate) fn is_key(key: &str) -> bool {
