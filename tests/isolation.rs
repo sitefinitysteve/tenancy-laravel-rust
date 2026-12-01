@@ -750,15 +750,15 @@ async fn only_so_many_tenants_keep_a_connection_open() -> laravel::Result<()> {
         // Work that's still running as `acme` while other tenants come and go.
         let (started, waiting) = tokio::sync::oneshot::channel::<()>();
         let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        // The task is handed back still running, which is the point: it outlives `run`.
+        #[allow(clippy::async_yields_async)]
         let busy = acme.run(async {
-            let task = laravel::task::spawn(async {
+            laravel::task::spawn(async {
                 let _ = started.send(());
                 let _ = finished.await;
 
                 names().await
-            });
-
-            task
+            })
         });
         let busy = busy.await;
         let _ = waiting.await;
