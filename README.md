@@ -102,7 +102,7 @@ What works today:
 - Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - Sessions that stay in the tenant they began in, with every session driver
-- A tenant on a database server of its own, maintenance mode for one tenant, and tenants created ahead of time
+- A tenant on a database server of its own, maintenance mode for one tenant, tenants created ahead of time, and signing in to a tenant as one of its users
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
 - `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, and `make:tenant-migration` console commands
 - A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores

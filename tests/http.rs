@@ -265,3 +265,59 @@ async fn a_tenant_thats_down_or_pending_takes_no_requests(app: Application) -> l
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn an_impersonation_token_signs_in_once_at_its_own_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    for (tenant, email) in [(&acme, "alice@acme.test"), (&globex, "bob@globex.test")] {
+        tenant
+            .run(async {
+                create!(common::User {
+                    name: "User",
+                    email: email,
+                    password: "secret"
+                })
+                .await
+            })
+            .await?;
+    }
+
+    // A token made for `acme` is refused at `globex`, and is spent by the attempt.
+    let stolen = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    app.get(format!("/impersonate/{stolen}"))
+        .for_tenant(&globex)
+        .await
+        .assert_forbidden();
+    app.get(format!("/impersonate/{stolen}"))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+
+    let token = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    let signed_in = app
+        .get(format!("/impersonate/{token}"))
+        .for_tenant(&acme)
+        .await;
+    signed_in.assert_ok().assert_see("/dashboard");
+    app.get("/me")
+        .with_cookies_from(&signed_in)
+        .for_tenant(&acme)
+        .await
+        .assert_see("alice@acme.test");
+
+    // It works once.
+    app.get(format!("/impersonate/{token}"))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+    app.get("/impersonate/nonsense")
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}

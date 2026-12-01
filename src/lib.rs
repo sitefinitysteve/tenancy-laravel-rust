@@ -8,6 +8,7 @@ mod config;
 mod database;
 mod framework;
 pub mod http;
+pub mod impersonation;
 mod provider;
 pub mod queue;
 mod rows;

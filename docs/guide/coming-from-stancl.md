@@ -27,6 +27,7 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
 | Maintenance mode | [`Tenantable::is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 | Pending tenants | [`Tenantable::is_pending`](/guide/tenants#pending-tenants) |
+| User impersonation | [`tenancy::impersonation`](/guide/impersonation) |
 | Universal routes | A route with neither `RequireTenant` nor `RequireCentral` |
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |
 | `ScopeSessions` | Installed for you for domains. [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for paths |
@@ -50,4 +51,10 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 
 ## Not here yet
 
-These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy on MySQL and SQLite (it needs model scopes that Laravel Rust doesn't have yet), the commands that create and clear pending tenants, resource syncing, user impersonation, maintenance mode, `tenants:rollback`, and `tenants:run`.
+These parts of Tenancy for Laravel have no counterpart:
+
+- **Single-database tenancy on MySQL and SQLite.** It needs model scopes that apply to every query, which Laravel Rust doesn't have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) do the same job in the database.
+- **`tenants:rollback`.** Laravel Rust's migrations only go forward, so there's nothing to roll back to.
+- **`tenants:run`.** Laravel Rust starts every command in a context of its own, on the central database, so a command run from another command can't be made to run as a tenant. [Write a command](/guide/commands#writing-a-command-of-your-own) that uses `tenant.run(..)` instead.
+- **Resource syncing**, which copies a model such as a user between your central database and tenants' databases.
+- **Commands that create and clear pending tenants.** Only your application knows your tenant model's columns, so [creating them](/guide/tenants#pending-tenants) is yours to write.

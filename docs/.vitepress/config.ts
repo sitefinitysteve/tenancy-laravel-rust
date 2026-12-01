@@ -32,6 +32,7 @@ export default defineConfig({
           { text: 'Queues', link: '/guide/queues' },
           { text: 'Cache', link: '/guide/cache' },
           { text: 'Files and URLs', link: '/guide/files-and-urls' },
+          { text: 'Impersonating a user', link: '/guide/impersonation' },
           { text: 'Console commands', link: '/guide/commands' },
           { text: 'How tenants are kept apart', link: '/guide/isolation' },
         ],

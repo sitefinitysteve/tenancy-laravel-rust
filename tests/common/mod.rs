@@ -11,6 +11,7 @@ use laravel::hash::PasswordHash;
 use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
 use laravel::model::{self, create, model};
 use laravel::queue::{Queueable, job};
+use laravel::routing::Params;
 use laravel::routing::Router;
 use laravel::session::Session;
 use laravel::time::Timestamp;
@@ -253,6 +254,17 @@ fn routes(route: &mut Router) {
                 .await?
                 .map_or_else(|| "guest".to_owned(), |user| user.email))
         });
+        route.get(
+            "/impersonate/{token}",
+            async |Params(token): Params<String>, auth: Auth<User>| -> laravel::Result<String> {
+                let impersonation = tenancy::impersonation::redeem(&token).await?;
+                let user =
+                    User::find_or_fail(impersonation.user_id.parse::<i64>().unwrap_or(0)).await?;
+                auth.login(&user).await?;
+
+                Ok(impersonation.redirect_url)
+            },
+        );
         route.get("/visits", async || -> laravel::Result<String> {
             Ok(laravel::cache::increment_or_add("visits", 1, 1.hours())
                 .await?
