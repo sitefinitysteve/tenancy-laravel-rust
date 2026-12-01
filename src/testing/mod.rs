@@ -14,6 +14,8 @@
 //! }
 //! ```
 
+pub(crate) mod databases;
+
 use laravel::testing::TestRequest;
 
 use crate::tenancy::central_domains;

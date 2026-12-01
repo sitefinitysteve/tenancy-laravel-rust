@@ -1,0 +1,120 @@
+//! Tenant databases that belong to one test.
+//!
+//! Laravel gives each test a copy of the central database and rolls its changes back. A tenant's
+//! database is created while the test runs, so nothing rolls it back. Instead, in the `testing`
+//! environment every application names its tenants' databases with a prefix of its own, so two
+//! tests that both create an `acme` tenant never share a database, and the first test of a run
+//! drops the databases that earlier runs left behind.
+
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use laravel::Result;
+use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::{AnyConnection, Driver};
+
+/// What follows the configured prefix in every test's database names.
+const MARKER: &str = "test_";
+
+/// A prefix no other application in this process, or in any other running process, uses.
+pub(crate) fn prefix(configured: &str) -> String {
+    static APPLICATIONS: AtomicU32 = AtomicU32::new(0);
+
+    format!(
+        "{configured}{MARKER}{}_{}_",
+        std::process::id(),
+        APPLICATIONS.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+/// The ID of the process that created the test database `name`, when `name` is a test database
+/// whose names start with `configured`.
+fn owner(name: &str, configured: &str) -> Option<u32> {
+    let rest = name.strip_prefix(configured)?.strip_prefix(MARKER)?;
+
+    rest.split_once('_')?.0.parse().ok()
+}
+
+/// Whether the test run that created a database may still be using it.
+fn is_running(process: u32) -> bool {
+    if process == std::process::id() {
+        return true;
+    }
+
+    // Another test binary may be running beside this one. When it can't be checked, assume it is.
+    cfg!(not(unix))
+        || std::process::Command::new("kill")
+            .args(["-0", &process.to_string()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
+}
+
+fn is_stale(name: &str, configured: &str) -> bool {
+    owner(name, configured).is_some_and(|process| !is_running(process))
+}
+
+/// Drops the test databases on `server` that finished test runs left behind.
+pub(crate) async fn sweep_server(server: &AnyConnection, configured: &str) -> Result<()> {
+    let (list, quote, force) = match server.driver() {
+        Driver::Postgres => ("SELECT datname FROM pg_database", '"', " WITH (FORCE)"),
+        Driver::MySql | Driver::MariaDb => (
+            "SELECT schema_name FROM information_schema.schemata",
+            '`',
+            "",
+        ),
+        Driver::Sqlite => return Ok(()),
+    };
+
+    for row in server.query(list).select().await?.iter() {
+        let name: String = row.try_get(0)?;
+        if is_stale(&name, configured) {
+            let name = name.replace(quote, &format!("{quote}{quote}"));
+            let sql = format!("DROP DATABASE IF EXISTS {quote}{name}{quote}{force}");
+            server.query(AssertSqlSafe(sql)).statement().await?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Removes the SQLite test databases in `directory` that finished test runs left behind.
+pub(crate) fn sweep_directory(directory: &std::path::Path, configured: &str) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+
+    for entry in entries.flatten() {
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| is_stale(name, configured))
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_stale, owner, prefix};
+
+    #[test]
+    fn a_test_database_names_the_process_that_made_it() {
+        let name = format!("{}acme", prefix("tenant_"));
+
+        assert_eq!(owner(&name, "tenant_"), Some(std::process::id()));
+        assert_eq!(owner("tenant_acme", "tenant_"), None);
+        assert_eq!(owner("tenant_test_run", "tenant_"), None);
+        assert_eq!(owner("laravel", "tenant_"), None);
+    }
+
+    #[test]
+    fn only_a_finished_runs_databases_are_stale() {
+        let own = format!("{}acme", prefix("tenant_"));
+
+        assert!(!is_stale(&own, "tenant_"));
+        assert!(!is_stale("tenant_acme", "tenant_"));
+        // No process has this ID.
+        assert!(is_stale("tenant_test_4294967294_0_acme", "tenant_"));
+    }
+}

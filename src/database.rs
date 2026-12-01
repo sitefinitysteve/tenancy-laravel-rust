@@ -1,5 +1,7 @@
 //! Creating, migrating, and dropping a tenant's database.
 
+use std::sync::PoisonError;
+
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::sqlx::AssertSqlSafe;
@@ -7,6 +9,7 @@ use laravel::db::{self, AnyConnection, Driver};
 
 use crate::tenancy::{Tenancy, tenant_url};
 use crate::tenant::Entry;
+use crate::testing::databases;
 use crate::{framework, scope};
 
 impl Tenancy {
@@ -34,10 +37,39 @@ impl Tenancy {
         db::manager().connect(server)
     }
 
+    /// In tests, drops the databases that finished test runs left behind, once.
+    async fn sweep(&self, driver: Driver) -> Result<()> {
+        let Some(configured) = self
+            .sweep
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
+        else {
+            return Ok(());
+        };
+        if driver == Driver::Sqlite {
+            let url = tenant_url(self.central_url(), "tenant")?;
+            let path = url.split('?').next().unwrap_or_default();
+            let path = path.strip_prefix("sqlite://").unwrap_or(path);
+            if let Some(directory) = laravel::config().app.base_path.join(path).parent() {
+                databases::sweep_directory(directory, &configured);
+            }
+
+            return Ok(());
+        }
+
+        let server = self.server(driver)?;
+        let swept = databases::sweep_server(&server, &configured).await;
+        server.close().await;
+
+        swept
+    }
+
     /// Creates the tenant's database. A database that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref());
         let driver = db::connection(&self.central.0)?.driver();
+        self.sweep(driver).await?;
 
         let sql = match driver {
             Driver::Sqlite => {

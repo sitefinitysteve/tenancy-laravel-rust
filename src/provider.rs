@@ -1,5 +1,6 @@
 use std::marker::PhantomData;
 
+use laravel::config::app::Environment;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::db::Migrations;
@@ -9,6 +10,7 @@ use crate::config::TenancyConfig;
 use crate::http::IdentifyTenant;
 use crate::tenancy::Tenancy;
 use crate::tenant::{Catalog, Tenantable};
+use crate::testing::databases;
 
 /// Installs tenancy into an application, for the tenants kept in the model `T`.
 ///
@@ -63,7 +65,13 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let config = app.config();
         let name = config.database.default.clone();
         let central = config.database.connections.get(&name).cloned();
-        let settings = config.section::<TenancyConfig>().clone();
+        let configured = config.section::<TenancyConfig>().database_prefix.clone();
+        let mut settings = config.section::<TenancyConfig>().clone();
+        let testing = config.app.env == Environment::Testing;
+        if testing {
+            // Each test's tenants get databases of their own, which later test runs clean up.
+            settings.database_prefix = databases::prefix(&settings.database_prefix);
+        }
 
         app.discover(env!("CARGO_CRATE_NAME"));
 
@@ -81,6 +89,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 Catalog::of::<T>(),
                 self.migrations.clone(),
                 (name, central),
+                testing.then_some(configured),
             ));
         }
     }

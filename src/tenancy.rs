@@ -18,6 +18,8 @@ pub struct Tenancy {
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
     connected: Mutex<HashSet<String>>,
+    /// In tests, the prefix whose leftover test databases are dropped before the first is created.
+    pub(crate) sweep: Mutex<Option<String>>,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -36,6 +38,7 @@ impl Tenancy {
         catalog: Catalog,
         migrations: Migrations,
         central: (String, ConnectionConfig),
+        sweep: Option<String>,
     ) -> Self {
         Self {
             config,
@@ -43,6 +46,7 @@ impl Tenancy {
             migrations,
             central,
             connected: Mutex::default(),
+            sweep: Mutex::new(sweep),
         }
     }
 

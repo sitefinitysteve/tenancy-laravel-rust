@@ -33,13 +33,12 @@ pub struct Project {
     pub updated_at: Timestamp,
 }
 
-/// An application with a central database of its own, so the tenants it creates belong to this
-/// test alone.
+/// An application with a central database of its own.
 ///
 /// The database is a SQLite file in a new directory, with each tenant's file beside it. With
 /// `TENANCY_TEST_SERVER` set to a PostgreSQL or MySQL server's URL, such as
-/// `postgres://user:password@127.0.0.1:5433`, it's a new database on that server instead, named
-/// `tenancy_test_<run>_<test>`, and its tenants' databases start with that name too.
+/// `postgres://user:password@127.0.0.1:5433`, it's the database `tenancy_central_<run>_<test>` on
+/// that server instead. The package names and cleans up the tenants' databases itself.
 pub fn create() -> Application {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
@@ -50,7 +49,7 @@ pub fn create() -> Application {
         return configure().with_env("DATABASE_URL", url).create();
     };
     let name = format!(
-        "tenancy_test_{}_{}",
+        "tenancy_central_{}_{}",
         std::process::id(),
         TESTS.fetch_add(1, Ordering::Relaxed)
     );
@@ -60,7 +59,6 @@ pub fn create() -> Application {
             "DATABASE_URL",
             format!("{}/{name}", server.trim_end_matches('/')),
         )
-        .with_env("TENANCY_DATABASE_PREFIX", format!("{name}_"))
         .create()
 }
 
