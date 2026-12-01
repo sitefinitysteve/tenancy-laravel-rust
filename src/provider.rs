@@ -1,0 +1,104 @@
+use std::marker::PhantomData;
+
+use laravel::config::{Config, Env};
+use laravel::container::{Container, Registrar};
+use laravel::db::Migrations;
+use laravel::foundation::ServiceProvider;
+
+use crate::config::TenancyConfig;
+use crate::tenancy::Tenancy;
+use crate::tenant::{Catalog, Tenantable};
+
+/// Installs tenancy into an application, for the tenants kept in the model `T`.
+///
+/// ```ignore
+/// use tenancy::TenancyServiceProvider;
+///
+/// Application::configure()
+///     .with_providers(|providers| {
+///         providers.add(
+///             TenancyServiceProvider::<Tenant>::new()
+///                 .migrations(laravel::db::migrations!("database/migrations/tenant")),
+///         );
+///     })
+/// ```
+pub struct TenancyServiceProvider<T> {
+    migrations: Migrations,
+    tenants: PhantomData<fn() -> T>,
+}
+
+impl<T: Tenantable> TenancyServiceProvider<T> {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            migrations: Migrations::default(),
+            tenants: PhantomData,
+        }
+    }
+
+    /// Sets the migrations that build each tenant's database.
+    ///
+    /// Keep them in `database/migrations/tenant`. Your application's own `migrations!` call doesn't
+    /// read subdirectories, so the two sets never mix.
+    #[must_use]
+    pub fn migrations(mut self, migrations: Migrations) -> Self {
+        self.migrations = migrations;
+        self
+    }
+}
+
+impl<T: Tenantable> Default for TenancyServiceProvider<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
+    fn config(&self, config: &mut Config, env: &Env) {
+        config.discover(env!("CARGO_CRATE_NAME"), env);
+    }
+
+    fn register(&self, app: &mut Registrar) {
+        let config = app.config();
+        let name = config.database.default.clone();
+        let central = config.database.connections.get(&name).cloned();
+        let settings = config.section::<TenancyConfig>().clone();
+
+        if let Some(central) = central {
+            app.instance(Tenancy::new(
+                settings,
+                Catalog::of::<T>(),
+                self.migrations.clone(),
+                (name, central),
+            ));
+        }
+    }
+
+    async fn boot(&self, app: &Container) -> laravel::Result<()> {
+        let tenancy = app.resolve::<Tenancy>().await.map_err(|_| {
+            laravel::abort_with(
+                500,
+                "tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
+            )
+        })?;
+        let (central, _) = &tenancy.central;
+
+        if T::META.connection != Some(central.as_str()) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{model}` holds your tenants, so it belongs to the central database: \
+                     declare it with `#[model(connection = \"{central}\")]`",
+                    model = T::META.name,
+                ),
+            ));
+        }
+        tenancy
+            .migrations
+            .validate()
+            .map_err(|error| laravel::abort_with(500, format!("tenant {error}")))?;
+        tenancy.connection_config("tenant")?;
+
+        Ok(())
+    }
+}

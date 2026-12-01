@@ -1,0 +1,17 @@
+//! Multi-tenancy for Laravel Rust applications.
+//!
+//! A community package, inspired by Tenancy for Laravel. It isn't an official Laravel package.
+
+mod config;
+mod database;
+mod framework;
+mod provider;
+mod scope;
+mod tenancy;
+mod tenant;
+
+pub use self::config::TenancyConfig;
+pub use self::provider::TenancyServiceProvider;
+pub use self::scope::{central, key};
+pub use self::tenancy::Tenancy;
+pub use self::tenant::Tenantable;

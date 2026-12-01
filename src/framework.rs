@@ -1,0 +1,63 @@
+//! The two things this package needs that Laravel doesn't export to packages yet.
+//!
+//! Everything here reaches into `laravel-rust-database`, a crate Laravel marks as internal. That is
+//! why `Cargo.toml` pins the framework to one exact version. Nothing outside this module touches
+//! the internal crate, so a framework upgrade means rechecking this file and nothing else.
+
+use laravel::Result;
+use laravel::context::Context;
+use laravel::db::{AnyConnection, Migrations};
+use laravel_internals::context::Internals as _;
+use laravel_internals::db::migrations::Migrator;
+
+/// The current context's own `T`, created the first time it's asked for.
+///
+/// Tasks spawned with `laravel::task::spawn` share their parent's context, so they share this value.
+pub(crate) fn local<T: Default + Send + Sync + 'static>(context: &Context) -> std::sync::Arc<T> {
+    context.local::<T>()
+}
+
+/// A new context of the same application, with no request, values, memos, or transaction.
+pub(crate) fn fresh(context: &Context) -> Context {
+    context.of_application()
+}
+
+/// The values the context carries, as `(logged, hidden)`.
+pub(crate) fn values(context: &Context) -> (Values, Values) {
+    let values = context.values();
+
+    (values.logged.clone(), values.hidden().clone())
+}
+
+/// Replaces the values the context carries.
+pub(crate) fn restore_values(context: &Context, logged: Values, hidden: Values) {
+    context.restore_values(logged, hidden);
+}
+
+pub(crate) type Values = serde_json::Map<String, serde_json::Value>;
+
+/// Runs the migrations that haven't run on `connection` yet, and returns how many ran.
+pub(crate) async fn migrate(
+    connection: AnyConnection,
+    migrations: &Migrations,
+    starting: impl FnMut(&str),
+) -> Result<usize> {
+    Migrator { connection, migrations }.migrate(starting).await
+}
+
+/// Returns the names of the migrations that have run on `connection`.
+pub(crate) async fn ran(connection: AnyConnection, migrations: &Migrations) -> Result<Vec<String>> {
+    let ran = Migrator { connection, migrations }.ran().await?;
+
+    Ok(ran.into_iter().map(|ran| ran.name).collect())
+}
+
+/// Finds the `M` whose route key is `key`.
+pub(crate) async fn find_by_route_key<M: laravel::model::Model>(key: String) -> Result<Option<M>> {
+    laravel::model::__find_by_route_key::<M>(key).await
+}
+
+/// Returns every `M`.
+pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
+    laravel::model::__query::<M>().get().await
+}
