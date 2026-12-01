@@ -1,0 +1,329 @@
+//! Tenants that share the central database's tables, with `TENANCY_ISOLATION=rows`.
+//!
+//! These need PostgreSQL, and a role that row-level security applies to. They run when
+//! `TENANCY_TEST_ROWS_SERVER` holds that server's URL with an ordinary role, such as
+//! `postgres://app:password@127.0.0.1:5432`, and do nothing otherwise.
+
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use futures_util::FutureExt;
+use laravel::db;
+use laravel::model::{create, model};
+use laravel::queue::{Queueable, job};
+use laravel::routing::Router;
+use laravel::time::Timestamp;
+use tenancy::http::RequireTenant;
+use tenancy::queue::TenantAware;
+use tenancy::testing::prelude::*;
+use tenancy::{TenancyServiceProvider, Tenantable};
+
+#[model(connection = "central", route_key = "slug")]
+pub struct Tenant {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Tenantable for Tenant {}
+
+/// A model with no `tenant_id` field: PostgreSQL fills the column in, and filters by it.
+#[model]
+pub struct Project {
+    pub id: i64,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Queueable)]
+pub struct Record;
+
+#[job]
+impl Record {
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project { name: "From a job" }).await?;
+
+        Ok(())
+    }
+}
+
+/// An application on `server`, with a central database of its own.
+fn application(server: &str, queue: &'static str) -> Application {
+    static TESTS: AtomicU32 = AtomicU32::new(0);
+
+    let name = format!(
+        "tenancy_rows_{}_{}",
+        std::process::id(),
+        TESTS.fetch_add(1, Ordering::Relaxed)
+    );
+
+    Application::configure()
+        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        .with_envs([
+            ("DB_CONNECTION", "central"),
+            ("QUEUE_CONNECTION", queue),
+            ("CACHE_STORE", "memory"),
+            ("TENANCY_ISOLATION", "rows"),
+        ])
+        .with_env(
+            "DATABASE_URL",
+            format!("{}/{name}", server.trim_end_matches('/')),
+        )
+        .with_migrations(laravel::db::migrations!("tests/database/rows"))
+        .with_routing(|routing, _| {
+            routing.web(|route: &mut Router| {
+                route.middleware(RequireTenant).group(|route| {
+                    route.get("/projects", async || -> laravel::Result<String> {
+                        Ok(names().await?.join(","))
+                    });
+                });
+            });
+        })
+        .with_providers(|providers| {
+            providers.add(TenancyServiceProvider::<Tenant>::new());
+        })
+        .create()
+}
+
+/// The server to test on, with an ordinary role.
+fn server() -> Option<String> {
+    std::env::var("TENANCY_TEST_ROWS_SERVER").ok()
+}
+
+async fn tenant(slug: &str) -> laravel::Result<Tenant> {
+    let tenant = create!(Tenant {
+        slug: slug,
+        name: slug
+    })
+    .await?;
+    tenant.create_database().await?;
+
+    Ok(tenant)
+}
+
+async fn names() -> laravel::Result<Vec<String>> {
+    Ok(Project::query()
+        .order_by(Project::id)
+        .get()
+        .await?
+        .into_iter()
+        .map(|project| project.name)
+        .collect())
+}
+
+/// Runs `sql` on the caller's connection, and returns how many rows it changed.
+async fn execute(sql: &'static str) -> laravel::Result<u64> {
+    db::manager()
+        .default_connection()?
+        .query(sql)
+        .statement()
+        .await
+        .map(|done| done.rows_affected())
+}
+
+#[laravel::test]
+async fn tenants_share_tables_and_see_only_their_own_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+        app.get("/projects")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("Rocket")
+            .assert_dont_see("Reactor");
+
+        // The central application sees every tenant's rows, and can't add one of its own, since
+        // a row with no tenant would belong to nobody.
+        assert_eq!(names().await?, ["Rocket", "Reactor"]);
+        assert!(create!(Project { name: "Nobody's" }).await.is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_cant_touch_or_forge_another_tenants_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        let (updated, deleted, forged, moved) = acme
+            .run(async {
+                create!(Project { name: "Rocket" }).await?;
+
+                Ok::<_, laravel::Error>((
+                    execute("update projects set name = 'Stolen'").await?,
+                    execute("delete from projects where name = 'Reactor'").await?,
+                    execute(
+                        "insert into projects (name, tenant_id, created_at, updated_at) \
+                         values ('Planted', 'globex', now(), now())",
+                    )
+                    .await,
+                    execute("update projects set tenant_id = 'globex'").await,
+                ))
+            })
+            .await?;
+
+        // Statements with no `where` reached only `acme`'s one row.
+        assert_eq!(updated, 1);
+        assert_eq!(deleted, 0);
+        assert!(forged.is_err());
+        assert!(moved.is_err());
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+        assert_eq!(acme.run(names()).await?, ["Stolen"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tenants_interleaved_on_one_task_see_their_own_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        async fn work(slug: &str) -> laravel::Result<()> {
+            for round in 0..20 {
+                create!(Project {
+                    name: format!("{slug}-{round}")
+                })
+                .await?;
+                tokio::task::yield_now().await;
+                assert!(names().await?.iter().all(|name| name.starts_with(slug)));
+            }
+
+            Ok(())
+        }
+
+        let (first, second) = tokio::join!(acme.run(work("acme")), globex.run(work("globex")));
+        first?;
+        second?;
+
+        assert_eq!(acme.run(names()).await?.len(), 20);
+        assert_eq!(globex.run(names()).await?.len(), 20);
+        assert_eq!(names().await?.len(), 40);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn dropping_a_tenant_deletes_its_rows_and_no_others() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        acme.drop_database().await?;
+
+        assert_eq!(names().await?, ["Reactor"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_worker_runs_a_job_on_its_tenants_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "database");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        acme.run(async { Record.dispatch().await.map(drop) })
+            .await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        assert_eq!(acme.run(names()).await?, ["From a job"]);
+        assert!(globex.run(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// Row-level security doesn't apply to a superuser, so with one, every tenant would see every
+/// row. Runs when `TENANCY_TEST_SERVER` also holds the server's URL with a superuser.
+#[laravel::test]
+async fn a_role_that_bypasses_row_level_security_is_refused() -> laravel::Result<()> {
+    let (Some(_), Ok(superuser)) = (server(), std::env::var("TENANCY_TEST_SERVER")) else {
+        return Ok(());
+    };
+    let app = application(&superuser, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = create!(Tenant {
+            slug: "acme",
+            name: "Acme"
+        })
+        .await?;
+
+        assert!(acme.create_database().await.is_err());
+        let ran = AssertUnwindSafe(acme.run(names())).catch_unwind().await;
+        assert!(ran.is_err());
+        app.get("/projects")
+            .for_tenant(&acme)
+            .await
+            .assert_status(500);
+
+        Ok(())
+    })
+    .await
+}

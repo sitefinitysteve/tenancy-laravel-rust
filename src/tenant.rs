@@ -151,6 +151,7 @@ pub trait Tenantable: Model {
             let bound = Tenancy::resolve()
                 .await
                 .bind(&key, database.as_deref())
+                .await
                 .unwrap_or_else(|error| panic!("{error}"));
 
             scope::enter(bound, future).await

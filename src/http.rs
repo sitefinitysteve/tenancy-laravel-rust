@@ -83,7 +83,7 @@ impl Middleware for IdentifyTenant {
             return Ok(next.run(request).await);
         };
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant)?, next, request).await)
+        Ok(scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await)
     }
 }
 
@@ -116,7 +116,7 @@ impl Middleware for IdentifyTenantByPath {
             .ok_or_else(|| laravel::abort(404))?;
         let tenant = tenancy.find_or_404(&key).await?;
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant)?, next, request).await)
+        Ok(scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await)
     }
 }
 

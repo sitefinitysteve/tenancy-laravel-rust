@@ -22,6 +22,7 @@ export default defineConfig({
       {
         text: 'Basics',
         items: [
+          { text: 'Shared tables, schemas, or databases', link: '/guide/isolation-modes' },
           { text: 'Tenants', link: '/guide/tenants' },
           { text: 'Running code as a tenant', link: '/guide/running-as-a-tenant' },
           { text: 'Tenant identification', link: '/guide/identification' },

@@ -69,7 +69,7 @@ impl TenantAware {
             ));
         };
 
-        let output = scope::enter(tenancy.bind_entry(&tenant)?, future).await;
+        let output = scope::enter(tenancy.bind_entry(&tenant).await?, future).await;
         // Noted once the tenant's work is done, so the jobs it dispatched don't carry the note.
         laravel::context::add_hidden(RAN, true);
 

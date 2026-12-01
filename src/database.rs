@@ -11,7 +11,7 @@ use crate::framework::Seeder;
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
 use crate::tenant::Entry;
 use crate::testing::databases;
-use crate::{framework, scope};
+use crate::{framework, rows, scope};
 
 impl Tenancy {
     /// A connection to the central database's server that isn't to any tenant's database, for the
@@ -72,16 +72,29 @@ impl Tenancy {
     /// Creates the tenant's database, or its schema. One that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        if self.isolation()? == Isolation::Rows {
+            // There's nothing to create. What must be true is that row-level security applies
+            // to the role the application connects as.
+            return self.bind_entry(tenant).await.map(drop);
+        }
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
-            let swept = self.sweep.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let swept = self
+                .sweep
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
             let created = async {
                 if let Some(configured) = swept {
                     databases::sweep_schemas(&central, &configured).await?;
                 }
                 let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&database, '"'));
 
-                central.query(AssertSqlSafe(sql)).statement().await.map(drop)
+                central
+                    .query(AssertSqlSafe(sql))
+                    .statement()
+                    .await
+                    .map(drop)
             }
             .await;
             central.close().await;
@@ -131,11 +144,22 @@ impl Tenancy {
     /// Drops the tenant's database, and closes the application's connections to it first.
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        if self.isolation()? == Isolation::Rows {
+            let bound = self.bind_entry(tenant).await?;
+            let deleted = scope::enter(bound, rows::delete_all()).await;
+            self.disconnect(&tenant.key);
+
+            return deleted;
+        }
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
             let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", quote(&database, '"'));
-            let dropped = central.query(AssertSqlSafe(sql)).statement().await.map(drop);
+            let dropped = central
+                .query(AssertSqlSafe(sql))
+                .statement()
+                .await
+                .map(drop);
             central.close().await;
 
             return dropped;
@@ -184,7 +208,11 @@ impl Tenancy {
         tenant: &Entry,
         starting: impl FnMut(&str) + Send,
     ) -> Result<usize> {
-        let bound = self.bind_entry(tenant)?;
+        if self.isolation()? == Isolation::Rows {
+            // Tenants share the central database's tables, which your own migrations build.
+            return Ok(0);
+        }
+        let bound = self.bind_entry(tenant).await?;
         let connection = bound.connection.clone();
 
         scope::enter(bound, async {
@@ -195,7 +223,7 @@ impl Tenancy {
 
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
-        scope::enter(self.bind_entry(tenant)?, framework::seed(seeder)).await
+        scope::enter(self.bind_entry(tenant).await?, framework::seed(seeder)).await
     }
 }
 

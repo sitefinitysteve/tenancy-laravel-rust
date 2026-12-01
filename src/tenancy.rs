@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
@@ -18,6 +18,9 @@ pub(crate) enum Isolation {
     Database,
     /// Each tenant has a schema in the central PostgreSQL database.
     Schema,
+    /// Every tenant's rows share the central PostgreSQL database's tables, and row-level security
+    /// shows each tenant its own.
+    Rows,
 }
 
 /// The package's service: the application's tenants, and the database connection of each.
@@ -31,6 +34,8 @@ pub struct Tenancy {
     connected: Mutex<HashMap<String, String>>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
+    /// Set once the central connection's role is known to be one row-level security applies to.
+    role_checked: OnceLock<()>,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -58,6 +63,7 @@ impl Tenancy {
             central,
             connected: Mutex::default(),
             sweep: Mutex::new(sweep),
+            role_checked: OnceLock::new(),
         }
     }
 
@@ -117,6 +123,10 @@ impl Tenancy {
                 ),
             ));
         }
+        if self.isolation()? == Isolation::Rows {
+            // Tenants share the central database, so a tenant has no database to name.
+            return Ok(key.to_owned());
+        }
         let name = database.map_or_else(
             || format!("{}{key}", self.config.database_prefix),
             str::to_owned,
@@ -144,14 +154,19 @@ impl Tenancy {
         match self.config.isolation.trim().to_ascii_lowercase().as_str() {
             "database" => Ok(Isolation::Database),
             "schema" if self.central_url()?.starts_with("postgres") => Ok(Isolation::Schema),
-            "schema" => Err(laravel::abort_with(
+            "rows" if self.central_url()?.starts_with("postgres") => Ok(Isolation::Rows),
+            kind @ ("schema" | "rows") => Err(laravel::abort_with(
                 500,
-                "`TENANCY_ISOLATION=schema` needs a PostgreSQL central database: \
-                 other databases have no schemas to give each tenant",
+                format!(
+                    "`TENANCY_ISOLATION={kind}` needs a PostgreSQL central database: \
+                     it relies on PostgreSQL's schemas and row-level security"
+                ),
             )),
             other => Err(laravel::abort_with(
                 500,
-                format!("`TENANCY_ISOLATION` is `{other}`: it can be `database` or `schema`"),
+                format!(
+                    "`TENANCY_ISOLATION` is `{other}`: it can be `database`, `schema`, or `rows`"
+                ),
             )),
         }
     }
@@ -174,11 +189,19 @@ impl Tenancy {
     /// database or schema, with a pool of the tenant's own.
     pub(crate) fn connection_config(&self, database: &str) -> Result<ConnectionConfig> {
         let url = self.central_url()?;
-        if self.isolation()? == Isolation::Schema {
+        let isolation = self.isolation()?;
+        if isolation != Isolation::Database {
             let mut config = self.central.1.clone();
             config.max_connections = self.config.max_connections;
             config.read = None;
             config.write = None;
+            if isolation == Isolation::Rows {
+                // Every connection in the tenant's pool names the tenant to PostgreSQL, whose
+                // row-level security policies then show it the tenant's rows and no others.
+                let tenant = format!("SET {SETTING} = {}", quote(database, '\''));
+
+                return Ok(config.initialize(AssertSqlSafe(tenant)));
+            }
             // Every connection in the tenant's pool sees the tenant's schema and no other, so a
             // table name with no schema in front of it can only be the tenant's.
             let schema = format!("SET search_path TO {}", quote(database, '"'));
@@ -208,8 +231,14 @@ impl Tenancy {
     /// # Errors
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
-    pub(crate) fn bind(&self, key: &str, database: Option<&str>) -> Result<Bound> {
+    pub(crate) async fn bind(&self, key: &str, database: Option<&str>) -> Result<Bound> {
         let database = self.database(key, database)?;
+        if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
+            // Row-level security doesn't apply to every role. With one it doesn't apply to, every
+            // tenant would see every row, so no tenant runs until the role has been checked.
+            crate::rows::check_role(&db::connection(&self.central.0)?).await?;
+            let _ = self.role_checked.set(());
+        }
         let connection = format!("tenant_{key}");
         let mut connected = self
             .connected
@@ -227,8 +256,8 @@ impl Tenancy {
         })
     }
 
-    pub(crate) fn bind_entry(&self, entry: &Entry) -> Result<Bound> {
-        self.bind(&entry.key, entry.database.as_deref())
+    pub(crate) async fn bind_entry(&self, entry: &Entry) -> Result<Bound> {
+        self.bind(&entry.key, entry.database.as_deref()).await
     }
 
     /// Forgets the tenant's connection and closes its pool, as after its database is dropped.
@@ -347,7 +376,10 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
     })
 }
 
-/// Quotes `name` as an identifier.
+/// The PostgreSQL setting that names a connection's tenant to the row-level security policies.
+pub(crate) const SETTING: &str = "tenancy.tenant";
+
+/// Quotes `name` as an identifier, or as a string.
 pub(crate) fn quote(name: &str, quote: char) -> String {
     let doubled = name.replace(quote, &format!("{quote}{quote}"));
 

@@ -4,6 +4,8 @@ This page says what the package guarantees, what it leaves to you, and how each 
 
 ## What's guaranteed
 
+Everything here holds whichever way you [keep tenants' data apart](/guide/isolation-modes): shared tables, a schema each, or a database each.
+
 **A piece of work runs as one tenant, from start to finish.** A request, a job, or a `run` block is bound to its tenant once and never changes. Running as another tenant starts a separate piece of work instead of switching the current one, so two tenants' work can run at the same moment, on the same thread, without seeing each other.
 
 That holds through everything async code does:

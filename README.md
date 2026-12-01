@@ -11,7 +11,7 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy works and is tested with SQLite, PostgreSQL 18, and MySQL 8.4.
+> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
 
 ## What it looks like
 
@@ -45,7 +45,8 @@ let projects = acme.run(async { Project::query().count().await }).await?;
 
 What works today:
 
-- A database per tenant, created, migrated, and seeded from `database/migrations/tenant`
+- Three ways to keep tenants apart, chosen with one setting: shared tables guarded by PostgreSQL row-level security, a PostgreSQL schema per tenant, or a database per tenant (PostgreSQL, MySQL, SQLite)
+- Tenant databases and schemas created, migrated, and seeded from `database/migrations/tenant`
 - Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - Sessions that stay in the tenant they began in, with every session driver
@@ -72,7 +73,7 @@ It is not a port. A PHP process handles one request at a time, so Tenancy for La
 | `src/` | The package. |
 | `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | A stock application made with `laravel new example-app --rust`, with the package installed: a `Tenant` model, a tenant migration, a tenant route, a `tenants:create` command, and a test. |
+| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar, and each tenant's dashboard reads only its own database. Run `laravel migrate --seed`, then log in as `test@example.com` with `password`. |
 
 ## License
 

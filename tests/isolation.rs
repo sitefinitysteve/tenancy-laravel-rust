@@ -556,7 +556,7 @@ async fn a_tenants_schema_is_all_its_connection_sees(app: Application) -> larave
             .query("select current_database(), current_schema()")
             .select()
             .await?;
-        let row = rows.iter().next().expect("a row");
+        let row = rows.first().expect("a row");
 
         Ok((row.try_get(0)?, row.try_get(1)?))
     }
@@ -570,9 +570,7 @@ async fn a_tenants_schema_is_all_its_connection_sees(app: Application) -> larave
 
     // The central application's tables aren't on the tenant's search path, so a table name with
     // no schema in front of it can't reach them.
-    let tenants = acme
-        .run(async { db::table("tenants").count().await })
-        .await;
+    let tenants = acme.run(async { db::table("tenants").count().await }).await;
     assert!(tenants.is_err());
 
     acme.drop_database().await?;
