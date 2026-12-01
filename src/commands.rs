@@ -48,6 +48,8 @@ pub async fn list(tenancy: Inject<Tenancy>, console: &mut Console) -> laravel::R
 }
 
 /// Run the tenant migrations that haven't run yet, for every tenant or the ones you name.
+///
+/// A tenant whose database doesn't exist yet gets one first.
 #[command("tenants:migrate")]
 pub async fn migrate(
     /// Migrate only this tenant. Repeat the option to name several.
@@ -63,7 +65,11 @@ pub async fn migrate(
 
     // One tenant's failure doesn't stop the others, so each tenant's outcome is collected.
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
-        let outcome = tenancy.migrate(&tenant, |_| {}).await;
+        let outcome = async {
+            tenancy.create_database(&tenant).await?;
+            tenancy.migrate(&tenant, |_| {}).await
+        }
+        .await;
 
         Ok::<_, laravel::Error>((tenant.key, outcome))
     })

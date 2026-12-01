@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+use std::sync::atomic::{AtomicU32, Ordering};
+
 use laravel::Application;
 use laravel::foundation::ApplicationBuilder;
 use laravel::model::{create, model};
@@ -12,7 +14,7 @@ use tenancy::http::{RequireCentral, RequireTenant};
 use tenancy::queue::TenantAware;
 use tenancy::{TenancyServiceProvider, Tenantable};
 
-#[model(connection = "sqlite", route_key = "slug")]
+#[model(connection = "central", route_key = "slug")]
 pub struct Tenant {
     pub id: i64,
     pub slug: String,
@@ -31,20 +33,42 @@ pub struct Project {
     pub updated_at: Timestamp,
 }
 
-/// An application whose central database is a file in a directory of its own, so its tenants'
-/// databases, which sit beside it, belong to this test alone.
+/// An application with a central database of its own, so the tenants it creates belong to this
+/// test alone.
+///
+/// The database is a SQLite file in a new directory, with each tenant's file beside it. With
+/// `TENANCY_TEST_SERVER` set to a PostgreSQL or MySQL server's URL, such as
+/// `postgres://user:password@127.0.0.1:5433`, it's a new database on that server instead, named
+/// `tenancy_test_<run>_<test>`, and its tenants' databases start with that name too.
 pub fn create() -> Application {
-    let directory = tempfile::tempdir().expect("a temporary directory").keep();
-    let url = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
+    static TESTS: AtomicU32 = AtomicU32::new(0);
 
-    configure().with_env("DATABASE_URL", url).create()
+    let Ok(server) = std::env::var("TENANCY_TEST_SERVER") else {
+        let directory = tempfile::tempdir().expect("a temporary directory").keep();
+        let url = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
+
+        return configure().with_env("DATABASE_URL", url).create();
+    };
+    let name = format!(
+        "tenancy_test_{}_{}",
+        std::process::id(),
+        TESTS.fetch_add(1, Ordering::Relaxed)
+    );
+
+    configure()
+        .with_env(
+            "DATABASE_URL",
+            format!("{}/{name}", server.trim_end_matches('/')),
+        )
+        .with_env("TENANCY_DATABASE_PREFIX", format!("{name}_"))
+        .create()
 }
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
-            ("DB_CONNECTION", "sqlite"),
+            ("DB_CONNECTION", "central"),
             ("QUEUE_CONNECTION", "sync"),
             ("CACHE_STORE", "memory"),
         ])

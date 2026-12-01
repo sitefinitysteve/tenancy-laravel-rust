@@ -65,13 +65,11 @@ impl Tenancy {
         };
 
         let server = self.server(driver)?;
-        let created = match server.query(AssertSqlSafe(sql)).statement().await {
-            // PostgreSQL has no `IF NOT EXISTS` for databases, so an existing one is an error to pass over.
-            Err(error) if driver == Driver::Postgres && exists(&server, &database).await => {
-                drop(error);
-                Ok(())
-            }
-            created => created.map(drop),
+        // PostgreSQL has no `IF NOT EXISTS` for databases, so look first.
+        let created = if driver == Driver::Postgres && exists(&server, &database).await? {
+            Ok(())
+        } else {
+            server.query(AssertSqlSafe(sql)).statement().await.map(drop)
         };
         server.close().await;
 
@@ -137,15 +135,12 @@ impl Tenancy {
     }
 }
 
-async fn exists(server: &AnyConnection, database: &str) -> bool {
+async fn exists(server: &AnyConnection, database: &str) -> Result<bool> {
     let name = database.replace('\'', "''");
     let sql = format!("SELECT 1 FROM pg_database WHERE datname = '{name}'");
+    let rows = server.query(AssertSqlSafe(sql)).select().await?;
 
-    server
-        .query(AssertSqlSafe(sql))
-        .select()
-        .await
-        .is_ok_and(|rows| !rows.is_empty())
+    Ok(!rows.is_empty())
 }
 
 fn quote(name: &str, quote: char) -> String {

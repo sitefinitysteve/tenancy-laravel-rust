@@ -17,7 +17,7 @@ async fn tenants_are_listed_with_their_databases(app: Application) -> laravel::R
         .await
         .assert_successful()
         .assert_output_contains("acme")
-        .assert_output_contains("tenant_acme");
+        .assert_output_contains("_acme");
 
     Ok(())
 }
