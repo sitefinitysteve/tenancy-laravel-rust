@@ -39,8 +39,8 @@ async fn every_tenant_is_migrated(app: Application) -> laravel::Result<()> {
     app.command("tenants:migrate")
         .await
         .assert_successful()
-        .assert_error_output_contains("acme: ran 2 migration(s).")
-        .assert_error_output_contains("globex: ran 2 migration(s).");
+        .assert_error_output_contains("acme: ran 3 migration(s).")
+        .assert_error_output_contains("globex: ran 3 migration(s).");
     app.command("tenants:migrate --tenant acme")
         .await
         .assert_successful()

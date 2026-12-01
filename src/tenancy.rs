@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::{Mutex, PoisonError};
 
 use laravel::Result;
@@ -17,7 +17,8 @@ pub struct Tenancy {
     pub(crate) migrations: Migrations,
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
-    connected: Mutex<HashSet<String>>,
+    /// Each registered tenant connection, and the database it points at.
+    connected: Mutex<HashMap<String, String>>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
 }
@@ -77,12 +78,50 @@ impl Tenancy {
         })
     }
 
+    /// The tenant a request names with `key`, or a `404`. A key that can't be a tenant's, such as
+    /// one with a capital letter, is a `404` without a query.
+    pub(crate) async fn find_or_404(&self, key: &str) -> Result<Entry> {
+        if !is_key(key) {
+            return Err(laravel::abort(404));
+        }
+
+        (self.catalog.find)(key.to_owned())
+            .await?
+            .ok_or_else(|| laravel::abort(404))
+    }
+
     /// The name of the tenant's database.
-    pub(crate) fn database(&self, key: &str, database: Option<&str>) -> String {
-        database.map_or_else(
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the key can't be a tenant's, or the name can't be a database's. Both
+    /// become part of a connection's name and URL, so neither may hold anything but the characters
+    /// that are safe there.
+    pub(crate) fn database(&self, key: &str, database: Option<&str>) -> Result<String> {
+        if !is_key(key) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{key}` can't be a tenant key: a key is made of lowercase letters, digits, `-`, and `_`, \
+                     and is at most 48 characters long"
+                ),
+            ));
+        }
+        let name = database.map_or_else(
             || format!("{}{key}", self.config.database_prefix),
             str::to_owned,
-        )
+        );
+        if !is_database(&name) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{name}` can't be the database of the tenant `{key}`: a database name is made of \
+                     letters, digits, `-`, and `_`, and is at most 63 characters long"
+                ),
+            ));
+        }
+
+        Ok(name)
     }
 
     /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
@@ -97,8 +136,15 @@ impl Tenancy {
                 ),
             ));
         };
+        let tenant = tenant_url(url, database)?;
+        if tenant == *url {
+            return Err(laravel::abort_with(
+                500,
+                format!("`{database}` is the central database, so it can't be a tenant's too"),
+            ));
+        }
         let mut config = self.central.1.clone();
-        config.source = Source::Url(tenant_url(url, database)?);
+        config.source = Source::Url(tenant);
         config.max_connections = self.config.max_connections;
         // A tenant has one database, so the central connection's read replicas don't apply to it.
         config.read = None;
@@ -110,36 +156,29 @@ impl Tenancy {
     /// The tenant's binding, with its connection registered. The connection opens on its first
     /// query, and closes again once it's idle.
     ///
-    /// # Panics
+    /// # Errors
     ///
-    /// Panics when `key` can't name a database, and when the central connection has no URL to
-    /// derive the tenant's from, which the provider checks when the application boots.
-    pub(crate) fn bind(&self, key: &str, database: Option<&str>) -> Bound {
-        assert!(
-            is_key(key),
-            "`{key}` can't be a tenant key: a key is made of letters, digits, `-`, and `_`"
-        );
-        let key = &key.to_ascii_lowercase();
+    /// Returns an error when the tenant's key or database name isn't one a tenant may have.
+    pub(crate) fn bind(&self, key: &str, database: Option<&str>) -> Result<Bound> {
+        let database = self.database(key, database)?;
         let connection = format!("tenant_{key}");
         let mut connected = self
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if !connected.contains(&connection) {
-            let config = self
-                .connection_config(&self.database(key, database))
-                .unwrap_or_else(|error| panic!("{error}"));
-            db::manager().add_connection(&connection, config);
-            connected.insert(connection.clone());
+        // A tenant whose database has changed since it was last seen connects to the new one.
+        if connected.get(&connection) != Some(&database) {
+            db::manager().add_connection(&connection, self.connection_config(&database)?);
+            connected.insert(connection.clone(), database);
         }
 
-        Bound {
+        Ok(Bound {
             key: key.to_owned(),
             connection,
-        }
+        })
     }
 
-    pub(crate) fn bind_entry(&self, entry: &Entry) -> Bound {
+    pub(crate) fn bind_entry(&self, entry: &Entry) -> Result<Bound> {
         self.bind(&entry.key, entry.database.as_deref())
     }
 
@@ -151,6 +190,7 @@ impl Tenancy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(&connection)
+            .is_some()
         {
             db::manager().remove_connection(&connection);
         }
@@ -194,10 +234,24 @@ pub(crate) fn port_of(url: &str) -> Option<&str> {
         .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
 }
 
+/// Whether `key` can be a tenant's key.
+///
+/// Capital letters are out because a key becomes a subdomain and a connection name, where `Acme`
+/// and `acme` would be the same tenant.
 pub(crate) fn is_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 48
-        && key
+        && key.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
+/// Whether `name` can be a tenant's database. PostgreSQL cuts longer names short, which could make
+/// two tenants' names the same.
+pub(crate) fn is_database(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 63
+        && name
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }

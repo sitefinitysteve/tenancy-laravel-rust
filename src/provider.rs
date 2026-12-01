@@ -1,13 +1,14 @@
 use std::marker::PhantomData;
 
 use laravel::config::app::Environment;
+use laravel::config::queue::{ConnectionConfig as QueueConnection, FailedJobs};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::db::Migrations;
 use laravel::foundation::ServiceProvider;
 
 use crate::config::TenancyConfig;
-use crate::http::IdentifyTenant;
+use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::tenancy::Tenancy;
 use crate::tenant::{Catalog, Tenantable};
 use crate::testing::databases;
@@ -59,6 +60,20 @@ impl<T: Tenantable> Default for TenancyServiceProvider<T> {
 impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
+
+        // Workers look for jobs in the central database, so that's where a tenant's jobs wait,
+        // along with its failed jobs and batches. Without this, the database queue would follow
+        // the tenant's connection, and store each job where no worker looks.
+        let central = config.database.default.clone();
+        for connection in config.queue.connections.values_mut() {
+            if let QueueConnection::Database(queue) = connection {
+                queue.connection.get_or_insert_with(|| central.clone());
+            }
+        }
+        if let FailedJobs::Database(failed) = &mut config.queue.failed {
+            failed.connection.get_or_insert_with(|| central.clone());
+        }
+        config.queue.batches.connection.get_or_insert(central);
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -78,6 +93,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // Ahead of the session, so a tenant's session is read from the tenant's database.
         app.middleware().web(|web| {
             web.prepend(IdentifyTenant);
+            // After the session starts, so a session can't follow its cookie to another tenant.
+            web.append(ScopeSessionsToDomain);
         });
         app.middleware().api(|api| {
             api.prepend(IdentifyTenant);

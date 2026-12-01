@@ -8,5 +8,15 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.string("name");
             table.timestamps();
         })
+        .await?;
+    // The central database has a table with the same name as a tenant's, as an application with a
+    // central `users` table would. A query that strays to the central database then finds rows,
+    // where it would otherwise fail and hide nothing.
+    tx.schema()
+        .create("projects", |table| {
+            table.id();
+            table.string("name");
+            table.timestamps();
+        })
         .await
 }

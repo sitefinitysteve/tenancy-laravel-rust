@@ -17,6 +17,7 @@ mod tenant;
 pub mod testing;
 
 pub use self::config::TenancyConfig;
+pub use self::http::Current;
 pub use self::provider::TenancyServiceProvider;
 pub use self::scope::{central, key};
 pub use self::tenancy::Tenancy;

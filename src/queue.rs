@@ -37,10 +37,27 @@ use crate::tenancy::Tenancy;
 #[derive(Debug, Clone, Copy)]
 pub struct TenantAware;
 
-impl Middleware for TenantAware {
-    async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
+impl TenantAware {
+    /// Runs `future` as the tenant that dispatched the current job.
+    ///
+    /// Laravel calls a job's `failed` hook without the job's middleware, so the hook starts in the
+    /// central context. Wrap what it does for the tenant:
+    ///
+    /// ```ignore
+    /// async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
+    ///     TenantAware::run(async {
+    ///         Export::find_or_fail(self.export_id).await?.mark_failed().await
+    ///     })
+    ///     .await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant no longer exists, and otherwise whatever `future` returns.
+    pub async fn run<T>(future: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
         let Some(key) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
-            return next.run().await;
+            return future.await;
         };
         let tenancy = Tenancy::resolve().await;
         let Some(tenant) = (tenancy.catalog.find)(key.clone()).await? else {
@@ -50,6 +67,12 @@ impl Middleware for TenantAware {
             ));
         };
 
-        scope::enter(tenancy.bind_entry(&tenant), next.run()).await
+        scope::enter(tenancy.bind_entry(&tenant)?, future).await
+    }
+}
+
+impl Middleware for TenantAware {
+    async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        Self::run(next.run()).await
     }
 }

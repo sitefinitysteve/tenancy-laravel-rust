@@ -7,7 +7,8 @@
 use laravel::Result;
 use laravel::context::Context;
 use laravel::db::{AnyConnection, Migrations};
-use laravel_internals::context::Internals as _;
+use laravel::http::Response;
+use laravel_internals::context::{InContext, Internals as _};
 use laravel_internals::db::migrations::Migrator;
 
 /// The current context's own `T`, created the first time it's asked for.
@@ -58,4 +59,15 @@ pub(crate) async fn find_by_route_key<M: laravel::model::Model>(key: String) -> 
 /// Returns every `M`.
 pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
     laravel::model::__query::<M>().get().await
+}
+
+/// Returns `response` with a body that's read in the current context, on its database connection.
+pub(crate) fn read_body_in_current_context(mut response: Response) -> Response {
+    let Some(context) = Context::current() else {
+        return response;
+    };
+    let body = std::mem::take(response.body_mut());
+    *response.body_mut() = InContext::wrap(body, context, tracing::Span::current());
+
+    response
 }

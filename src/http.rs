@@ -1,9 +1,49 @@
 //! The middleware that decide which tenant a request belongs to.
 
+use std::ops::Deref;
+
+use laravel::axum::extract::FromRequestParts;
+use laravel::axum::http::request::Parts;
 use laravel::http::{Middleware, Next, Request, Response};
 
 use crate::scope;
 use crate::tenancy::Tenancy;
+use crate::tenant::Tenantable;
+
+/// The request's tenant, as a handler argument.
+///
+/// ```ignore
+/// use tenancy::Current;
+///
+/// pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
+///     tracing::info!(tenant = %tenant.slug, "Showing settings");
+///     // ...
+/// }
+/// ```
+///
+/// A request that belongs to no tenant gets a `404`, so a handler that takes this needs no
+/// [`RequireTenant`] in front of it.
+#[derive(Debug, Clone)]
+pub struct Current<T>(pub T);
+
+impl<T> Deref for Current<T> {
+    type Target = T;
+
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
+    type Rejection = laravel::Error;
+
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> laravel::Result<Self> {
+        T::current()
+            .await?
+            .map(Self)
+            .ok_or_else(|| laravel::abort(404))
+    }
+}
 
 /// Identifies the request's tenant, and runs the rest of the request as that tenant.
 ///
@@ -25,37 +65,30 @@ impl Middleware for IdentifyTenant {
         let tenancy = Tenancy::resolve().await;
         let host = request.host().to_ascii_lowercase();
 
-        let tenant = if let Some(key) = tenancy.subdomain(&host) {
-            Some(
-                (tenancy.catalog.find)(key)
-                    .await?
-                    .ok_or_else(|| laravel::abort(404))?,
-            )
-        } else if !tenancy.central_domains().contains(&host) {
-            (tenancy.catalog.find_by_domain)(host).await?
-        } else if let Some(key) = tenancy
-            .config
-            .header
-            .as_deref()
-            .and_then(|header| request.header(header))
-        {
-            Some(
-                (tenancy.catalog.find)(key.to_owned())
-                    .await?
-                    .ok_or_else(|| laravel::abort(404))?,
-            )
+        // A central domain is central even when it's also a subdomain of another central domain,
+        // so no tenant can take it over by having its first label as a key.
+        let tenant = if tenancy.central_domains().contains(&host) {
+            let header = tenancy.config.header.as_deref();
+
+            match header.and_then(|header| request.header(header)) {
+                Some(key) => Some(tenancy.find_or_404(key).await?),
+                None => None,
+            }
+        } else if let Some(key) = tenancy.subdomain(&host) {
+            Some(tenancy.find_or_404(&key).await?)
         } else {
-            None
+            (tenancy.catalog.find_by_domain)(host).await?
         };
         let Some(tenant) = tenant else {
             return Ok(next.run(request).await);
         };
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant), next.run(request)).await)
+        Ok(scope::bind(tenancy.bind_entry(&tenant)?, next, request).await)
     }
 }
 
-/// Identifies the request's tenant from the first segment of its path, as in `/acme/projects`.
+/// Identifies the request's tenant from the `{tenant}` parameter of its route, as in
+/// `/acme/projects`.
 ///
 /// Unlike [`IdentifyTenant`], this one is yours to add, to the routes that carry the tenant in
 /// their path:
@@ -78,16 +111,12 @@ impl Middleware for IdentifyTenantByPath {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let tenancy = Tenancy::resolve().await;
         let key = request
-            .path()
-            .trim_start_matches('/')
-            .split('/')
-            .next()
-            .unwrap_or_default();
-        let Some(tenant) = (tenancy.catalog.find)(key.to_owned()).await? else {
-            return Err(laravel::abort(404));
-        };
+            .current_route()
+            .and_then(|route| route.param("tenant").map(str::to_owned))
+            .ok_or_else(|| laravel::abort(404))?;
+        let tenant = tenancy.find_or_404(&key).await?;
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant), next.run(request)).await)
+        Ok(scope::bind(tenancy.bind_entry(&tenant)?, next, request).await)
     }
 }
 
@@ -126,6 +155,83 @@ pub struct RequireCentral;
 impl Middleware for RequireCentral {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         laravel::abort_unless(scope::current().is_none(), 404)?;
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// The session value that names the tenant whose domain the session began on.
+const HOST_OWNER: &str = "_tenant";
+
+/// The session value that names the tenant whose path the session began under.
+const PATH_OWNER: &str = "_tenant_path";
+
+/// Starts a new, empty session when the request's session belongs to another tenant than `owner`
+/// names, and names the current tenant there.
+fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
+    let Ok(session) = request.session() else {
+        return Ok(());
+    };
+    let tenant = scope::key();
+    if session.get::<String>(owner) != tenant {
+        if !session.all().is_empty() {
+            session.invalidate()?;
+        }
+        if let Some(tenant) = &tenant {
+            session.put(owner, tenant);
+        }
+    }
+
+    Ok(())
+}
+
+/// Keeps a session on the domain of the tenant it began on.
+///
+/// A session store such as Redis, or the session cookie itself, holds every tenant's sessions
+/// together. Without a check, a session that began at one tenant, with its login, would be
+/// honoured at another tenant, or at your central domain, by anyone who sends its cookie there.
+///
+/// The provider adds this to the `web` group, after the session starts.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ScopeSessionsToDomain;
+
+impl Middleware for ScopeSessionsToDomain {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        scope_session(&request, HOST_OWNER)?;
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// Keeps a session in the tenant whose path it began under.
+///
+/// Sessions are already kept apart for tenants that have a domain or subdomain each, so this is
+/// for routes identified with [`IdentifyTenantByPath`]. Those tenants share one domain, one
+/// cookie, and so one session: a user who signs in at `/acme` is still signed in at `/globex`.
+/// That's what you want when your users are central and belong to several tenants. When each
+/// tenant has users of its own, it isn't, because user `1` is someone else there. Add this after
+/// the middleware that identifies the tenant, and a session that began under another tenant's path
+/// is replaced with a new, empty one:
+///
+/// ```ignore
+/// use tenancy::http::{IdentifyTenantByPath, ScopeSessions};
+///
+/// route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).group(|route| {
+///     // ...
+/// });
+/// ```
+#[derive(Debug, Clone, Copy)]
+pub struct ScopeSessions;
+
+impl Middleware for ScopeSessions {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        // A session that began on this tenant's own domain is this tenant's already.
+        let on_own_domain = request
+            .session()
+            .is_ok_and(|session| session.get::<String>(HOST_OWNER) == scope::key());
+        if !on_own_domain {
+            scope_session(&request, PATH_OWNER)?;
+        }
 
         Ok(next.run(request).await)
     }

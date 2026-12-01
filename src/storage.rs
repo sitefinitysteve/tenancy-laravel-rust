@@ -14,9 +14,14 @@ use crate::scope;
 /// ```
 ///
 /// Inside the `acme` tenant, the path is `tenants/acme/logo.png`.
+///
+/// # Panics
+///
+/// Panics outside the application, such as in a task spawned with `tokio::spawn`, where there's
+/// no telling which tenant the work belongs to.
 #[must_use]
 pub fn path(path: &str) -> String {
-    match scope::key() {
+    match scope::key_in("tenancy::storage::path()") {
         Some(tenant) => format!("tenants/{tenant}/{}", path.trim_start_matches('/')),
         None => path.to_owned(),
     }

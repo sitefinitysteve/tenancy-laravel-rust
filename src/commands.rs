@@ -39,7 +39,9 @@ pub async fn list(tenancy: Inject<Tenancy>, console: &mut Console) -> laravel::R
         tenants.iter().map(|tenant| {
             [
                 tenant.key.clone(),
-                tenancy.database(&tenant.key, tenant.database.as_deref()),
+                tenancy
+                    .database(&tenant.key, tenant.database.as_deref())
+                    .unwrap_or_else(|error| error.to_string()),
             ]
         }),
     );

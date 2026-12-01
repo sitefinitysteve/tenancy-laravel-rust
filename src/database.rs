@@ -67,7 +67,7 @@ impl Tenancy {
 
     /// Creates the tenant's database. A database that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<()> {
-        let database = self.database(&tenant.key, tenant.database.as_deref());
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let driver = db::connection(&self.central.0)?.driver();
         self.sweep(driver).await?;
 
@@ -110,7 +110,7 @@ impl Tenancy {
 
     /// Drops the tenant's database, and closes the application's connections to it first.
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
-        let database = self.database(&tenant.key, tenant.database.as_deref());
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let central = db::connection(&self.central.0)?;
         let driver = central.driver();
         self.disconnect(&tenant.key);
@@ -157,7 +157,7 @@ impl Tenancy {
         tenant: &Entry,
         starting: impl FnMut(&str) + Send,
     ) -> Result<usize> {
-        let bound = self.bind_entry(tenant);
+        let bound = self.bind_entry(tenant)?;
         let connection = bound.connection.clone();
 
         scope::enter(bound, async {

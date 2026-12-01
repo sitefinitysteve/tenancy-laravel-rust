@@ -8,6 +8,7 @@ use std::sync::{Arc, OnceLock};
 
 use laravel::context::Context;
 use laravel::db;
+use laravel::http::{Next, Request, Response};
 
 use crate::framework;
 
@@ -38,10 +39,25 @@ fn context(helper: &str) -> Context {
     })
 }
 
+/// The tenant the context is bound to, whichever connection the work is on right now.
+fn held(context: &Context) -> Option<Arc<Bound>> {
+    framework::local::<Slot>(context).0.get().cloned()
+}
+
+/// Whether queries with no connection of their own go to the central database right now.
+fn on_central() -> bool {
+    db::manager().default_connection_name() == laravel::config().database.default
+}
+
+/// The tenant the current work runs as.
+///
+/// A request's context is shared with the code around the middleware that identifies its tenant:
+/// the global middleware, once the rest of the request returns to them. That code is back on the
+/// central database, so it's central work, whichever tenant its context is bound to.
 pub(crate) fn current() -> Option<Arc<Bound>> {
     let context = Context::current()?;
 
-    framework::local::<Slot>(&context).0.get().cloned()
+    held(&context).filter(|_| !on_central())
 }
 
 /// Returns the key of the tenant the current work runs as, or `None` in the central context.
@@ -56,8 +72,18 @@ pub fn key() -> Option<String> {
     current().map(|bound| bound.key.clone())
 }
 
-/// Binds the current context to `bound` for the rest of its life, then runs `future` on the
-/// tenant's connection.
+/// The current tenant's key, for a helper that would return the wrong name without a context.
+#[track_caller]
+pub(crate) fn key_in(helper: &str) -> Option<String> {
+    let context = context(helper);
+
+    held(&context)
+        .filter(|_| !on_central())
+        .map(|bound| bound.key.clone())
+}
+
+/// Binds the request's context to `bound` for the rest of its life, then runs the rest of the
+/// request on the tenant's connection.
 ///
 /// A request is identified this way: its context already belongs to it alone, and holds its
 /// session and cookies, which a new context wouldn't.
@@ -65,7 +91,7 @@ pub fn key() -> Option<String> {
 /// # Panics
 ///
 /// Panics when the context is already bound to another tenant.
-pub(crate) async fn bind<F: Future>(bound: Bound, future: F) -> F::Output {
+pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> Response {
     let context = context("tenancy");
     let slot = framework::local::<Slot>(&context);
     let held = slot.0.get_or_init(|| Arc::new(bound.clone()));
@@ -79,7 +105,15 @@ pub(crate) async fn bind<F: Future>(bound: Bound, future: F) -> F::Output {
     laravel::context::add(VALUE, &bound.key);
     laravel::context::add_hidden(HIDDEN, &bound.key);
 
-    db::using_connection(bound.connection, future).await
+    db::using_connection(bound.connection, async {
+        let response = next.run(request).await;
+
+        // The response's body can be read after this middleware returns, by code that's no longer
+        // on the tenant's connection. Reading it in this context keeps a body that queries as it's
+        // read, such as a streamed export, on the tenant's database.
+        framework::read_body_in_current_context(response)
+    })
+    .await
 }
 
 /// Runs `future` as the tenant `bound`, in a context of its own.
@@ -88,8 +122,13 @@ pub(crate) async fn bind<F: Future>(bound: Bound, future: F) -> F::Output {
 /// with none of its `once` results, request, or database transaction.
 pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
     let context = context("Tenantable::run()");
-    if current().is_some_and(|current| *current == bound) {
-        return future.await;
+    if held(&context).is_some_and(|held| *held == bound) {
+        // The context is this tenant's already. Its work may still be on another connection.
+        if db::manager().default_connection_name() == bound.connection {
+            return future.await;
+        }
+
+        return db::using_connection(bound.connection, future).await;
     }
 
     let fresh = framework::fresh(&context);

@@ -31,7 +31,7 @@ use crate::{framework, scope};
 /// or the primary key for a model without a `route_key`. The key names the tenant's database,
 /// appears in your logs, and is what a request's subdomain is matched against.
 pub trait Tenantable: Model {
-    /// The tenant's key: a short, stable name made of letters, digits, `-`, and `_`.
+    /// The tenant's key: a short, stable name made of lowercase letters, digits, `-`, and `_`.
     ///
     /// # Panics
     ///
@@ -139,7 +139,7 @@ pub trait Tenantable: Model {
     ///
     /// Panics outside the application, when the application doesn't register
     /// [`TenancyServiceProvider`](crate::TenancyServiceProvider), and when the tenant's key isn't
-    /// made of letters, digits, `-`, and `_`.
+    /// made of lowercase letters, digits, `-`, and `_`.
     fn run<F>(&self, future: F) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
@@ -148,7 +148,10 @@ pub trait Tenantable: Model {
         let database = self.database();
 
         async move {
-            let bound = Tenancy::resolve().await.bind(&key, database.as_deref());
+            let bound = Tenancy::resolve()
+                .await
+                .bind(&key, database.as_deref())
+                .unwrap_or_else(|error| panic!("{error}"));
 
             scope::enter(bound, future).await
         }

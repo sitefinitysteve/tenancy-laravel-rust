@@ -5,16 +5,19 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use laravel::Application;
+use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
-use laravel::http::{JsonStream, Streamed};
-use laravel::model::{create, model};
+use laravel::hash::PasswordHash;
+use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
+use laravel::model::{self, create, model};
 use laravel::queue::{Queueable, job};
 use laravel::routing::Router;
+use laravel::session::Session;
 use laravel::time::Timestamp;
 use laravel::time::ToSpan;
-use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant};
+use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant, ScopeSessions};
 use tenancy::queue::TenantAware;
-use tenancy::{TenancyServiceProvider, Tenantable};
+use tenancy::{Current, TenancyServiceProvider, Tenantable};
 
 #[model(connection = "central", route_key = "slug")]
 pub struct Tenant {
@@ -41,6 +44,58 @@ pub struct Project {
     pub name: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// A tenant's user. Each tenant has users of its own.
+#[model]
+#[derive(Authenticatable)]
+pub struct User {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+/// The names of the projects in the database the caller's queries go to.
+pub async fn names() -> laravel::Result<Vec<String>> {
+    Ok(Project::query()
+        .get()
+        .await?
+        .into_iter()
+        .map(|project| project.name)
+        .collect())
+}
+
+/// The tenant the caller runs as, and the connection its queries go to.
+pub fn here() -> (Option<String>, String) {
+    (
+        tenancy::key(),
+        laravel::db::manager().default_connection_name(),
+    )
+}
+
+/// A global middleware that works after the rest of the request has returned, as an audit log
+/// would. It runs around the middleware that identifies the tenant.
+#[middleware]
+pub async fn audit(request: Request, next: Next) -> Response {
+    let audited = request.header("x-audit").is_some();
+    let response = next.run(request).await;
+    if !audited {
+        return response;
+    }
+
+    let (key, connection) = here();
+    let projects = names().await.unwrap_or_default().join(",");
+
+    response.with_header(
+        "x-audit",
+        format!("key={key:?} connection={connection} projects=[{projects}]"),
+    )
 }
 
 /// An application with a central database of its own.
@@ -93,6 +148,12 @@ pub fn configure() -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(routes);
         })
+        .with_auth(|auth, _| {
+            auth.session::<model::Users<User>>();
+        })
+        .with_middleware(|middleware, _| {
+            middleware.append(audit);
+        })
         .with_providers(|providers| {
             providers.add(
                 TenancyServiceProvider::<Tenant>::new()
@@ -121,6 +182,38 @@ fn routes(route: &mut Router) {
                 Ok(())
             })
         });
+        // A body that builds its query when it's read, after every middleware has returned.
+        route.get("/lazy.txt", async || {
+            Streamed::new(laravel::stream::once(Box::pin(async {
+                let projects = names().await.unwrap_or_default().join(",");
+                let (key, connection) = here();
+
+                format!("key={key:?} connection={connection} projects=[{projects}]")
+            })))
+        });
+        route.get("/settings", async |tenant: Current<Tenant>| {
+            tenant.name.clone()
+        });
+        route.get("/remember", async |session: Session| {
+            session.put("secret", tenancy::key().unwrap_or_default());
+
+            "Remembered"
+        });
+        route.get("/recall", async |session: Session| {
+            session.get::<String>("secret").unwrap_or_default()
+        });
+        route.get("/login", async |auth: Auth<User>| -> laravel::Result<String> {
+            let user = User::query().first_or_fail().await?;
+            auth.login(&user).await?;
+
+            Ok(user.email)
+        });
+        route.get("/me", async |auth: Auth<User>| -> laravel::Result<String> {
+            Ok(auth
+                .user()
+                .await?
+                .map_or_else(|| "guest".to_owned(), |user| user.email))
+        });
         route.get("/visits", async || -> laravel::Result<String> {
             Ok(laravel::cache::increment_or_add("visits", 1, 1.hours())
                 .await?
@@ -138,6 +231,22 @@ fn routes(route: &mut Router) {
         .group(|route| {
             route.get("/dashboard", async || tenancy::key().unwrap_or_default());
         });
+    route
+        .prefix("/scoped/{tenant}")
+        .middleware((IdentifyTenantByPath, ScopeSessions))
+        .group(|route| {
+            route.get("/remember", async |session: Session| {
+                session.put("secret", tenancy::key().unwrap_or_default());
+
+                "Remembered"
+            });
+            route.get("/recall", async |session: Session| {
+                session.get::<String>("secret").unwrap_or_default()
+            });
+        });
+    route.get("/central/settings", async |tenant: Current<Tenant>| {
+        tenant.name.clone()
+    });
     route.middleware(RequireCentral).group(|route| {
         route.get("/pricing", async || "Pricing");
     });
@@ -177,6 +286,34 @@ impl RecordTenant {
         .await?;
 
         Ok(())
+    }
+}
+
+/// Fails, and records in its `failed` hook which tenant the hook ran as.
+#[derive(Queueable)]
+pub struct Explode;
+
+#[job]
+impl Explode {
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        Err(laravel::abort_with(500, "boom"))
+    }
+
+    async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+        TenantAware::run(async {
+            let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+            create!(Project {
+                name: format!("failed as {name}")
+            })
+            .await?;
+
+            Ok(())
+        })
+        .await
     }
 }
 

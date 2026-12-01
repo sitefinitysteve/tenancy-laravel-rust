@@ -1,0 +1,536 @@
+//! The ways one tenant's work could reach another tenant's data, or the central database's, each
+//! shown not to.
+//!
+//! The central database has a `projects` table too, so a query that strays there finds rows
+//! instead of failing.
+
+mod common;
+
+use std::panic::AssertUnwindSafe;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use common::{Explode, Project, RecordTenant, Tenant, User, here, names, tenant};
+use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
+use laravel::context::Context;
+use laravel::db;
+use laravel::model::create;
+use tenancy::testing::prelude::*;
+
+fn at(slug: &str) -> (Option<String>, String) {
+    (Some(slug.to_owned()), format!("tenant_{slug}"))
+}
+
+fn central() -> (Option<String>, String) {
+    (None, "central".to_owned())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_spawned_task_keeps_its_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    let (carried, spawned, outliving) = acme
+        .run(async {
+            let context = Context::current().expect("a context");
+            let carried = tokio::spawn(context.scope(async { here() })).await;
+            let spawned = laravel::task::spawn(async { here() }).await;
+            // Still running after `run` has returned.
+            let outliving = laravel::task::spawn(async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                create!(Project { name: "Late" }).await.map(|_| here())
+            });
+
+            (carried, spawned, outliving)
+        })
+        .await;
+
+    assert_eq!(here(), central());
+    assert_eq!(carried.expect("no panic"), at("acme"));
+    assert_eq!(spawned.expect("no panic"), at("acme"));
+    assert_eq!(outliving.await.expect("no panic")?, at("acme"));
+    assert_eq!(acme.run(names()).await?, ["Late"]);
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_task_without_a_context_reaches_nothing(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    // `tokio::spawn` leaves the application behind, and the tenant with it. Nothing there may
+    // fall back to the central database, or to a name that every tenant shares.
+    let (query, cache, storage) = acme
+        .run(async {
+            (
+                tokio::spawn(async { names().await.map(drop) }).await,
+                tokio::spawn(async { tenancy::cache::key("report") }).await,
+                tokio::spawn(async { tenancy::storage::path("logo.png") }).await,
+            )
+        })
+        .await;
+
+    assert!(query.is_err());
+    assert!(cache.is_err());
+    assert!(storage.is_err());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn tenants_interleaved_on_one_task_stay_apart(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    async fn work(slug: &str) -> laravel::Result<()> {
+        for round in 0..25 {
+            assert_eq!(here(), at(slug));
+            create!(Project {
+                name: format!("{slug}-{round}")
+            })
+            .await?;
+            tokio::task::yield_now().await;
+            tenancy::central(async {
+                assert_eq!(here(), central());
+                tokio::task::yield_now().await;
+            })
+            .await;
+        }
+
+        Ok(())
+    }
+
+    let (first, second, ()) =
+        tokio::join!(acme.run(work("acme")), globex.run(work("globex")), async {
+            for _ in 0..50 {
+                assert_eq!(here(), central());
+                tokio::task::yield_now().await;
+            }
+        });
+    first?;
+    second?;
+
+    let mut places: FuturesUnordered<_> = [
+        acme.run(async { here() }).boxed(),
+        globex.run(async { here() }).boxed(),
+        tenancy::central(async { here() }).boxed(),
+    ]
+    .into_iter()
+    .collect();
+    let mut seen = Vec::new();
+    while let Some(place) = places.next().await {
+        seen.push(place);
+    }
+    seen.sort();
+    assert_eq!(seen, [central(), at("acme"), at("globex")]);
+
+    tokio::select! {
+        place = acme.run(async { tokio::task::yield_now().await; here() }) => assert_eq!(place, at("acme")),
+        place = globex.run(async { tokio::task::yield_now().await; here() }) => assert_eq!(place, at("globex")),
+    }
+    assert_eq!(here(), central());
+
+    for (tenant, slug) in [(&acme, "acme"), (&globex, "globex")] {
+        let names = tenant.run(names()).await?;
+        assert_eq!(names.len(), 25);
+        assert!(names.iter().all(|name| name.starts_with(slug)));
+    }
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn nested_scopes_each_run_as_their_own_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    let (outer, inner, innermost, again) = acme
+        .run(async {
+            let (inner, innermost) = globex
+                .run(async { (here(), acme.run(async { here() }).await) })
+                .await;
+
+            (here(), inner, innermost, acme.run(async { here() }).await)
+        })
+        .await;
+
+    assert_eq!(outer, at("acme"));
+    assert_eq!(inner, at("globex"));
+    assert_eq!(innermost, at("acme"));
+    assert_eq!(again, at("acme"));
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn another_connection_inside_a_tenant_is_still_the_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    let (key, back) = acme
+        .run(async {
+            // Work an application sends to another connection still belongs to the tenant, and
+            // `run` brings it back to the tenant's own database.
+            db::using_connection("tenant_globex", async {
+                (tenancy::key(), acme.run(async { here() }).await)
+            })
+            .await
+        })
+        .await;
+    drop(globex);
+
+    assert_eq!(key.as_deref(), Some("acme"));
+    assert_eq!(back, at("acme"));
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_transaction_stays_in_its_own_database(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    let committed = Arc::new(Mutex::new(Vec::new()));
+
+    let rolled_back = acme
+        .run(async {
+            db::transaction(async |_| {
+                create!(Project { name: "Rolled back" }).await?;
+                globex
+                    .run(async { create!(Project { name: "Globex" }).await })
+                    .await?;
+                tenancy::central(async { create!(Project { name: "Central" }).await }).await?;
+
+                Err::<(), _>(laravel::abort_with(500, "roll back"))
+            })
+            .await
+        })
+        .await;
+
+    assert!(rolled_back.is_err());
+    assert!(acme.run(names()).await?.is_empty());
+    assert_eq!(globex.run(names()).await?, ["Globex"]);
+    assert_eq!(names().await?, ["Central"]);
+
+    let places = Arc::clone(&committed);
+    acme.run(async {
+        db::transaction(async |_| {
+            create!(Project { name: "Committed" }).await?;
+            db::after_commit(move || async move {
+                places.lock().unwrap().push(here());
+                create!(Project {
+                    name: "After commit"
+                })
+                .await
+                .map(drop)
+            })
+            .await
+        })
+        .await
+    })
+    .await?;
+
+    assert_eq!(*committed.lock().unwrap(), [at("acme")]);
+    assert_eq!(acme.run(names()).await?, ["Committed", "After commit"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_panic_or_a_cancelled_future_leaves_no_tenant_behind(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    let panicked = AssertUnwindSafe(acme.run(async {
+        tokio::task::yield_now().await;
+        panic!("inside run");
+    }))
+    .catch_unwind()
+    .await;
+    assert!(panicked.is_err());
+    assert_eq!(here(), central());
+
+    let cancelled = tokio::time::timeout(
+        Duration::from_millis(20),
+        acme.run(async {
+            create!(Project { name: "Before" }).await?;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+
+            create!(Project { name: "Never" }).await
+        }),
+    )
+    .await;
+    assert!(cancelled.is_err());
+    assert_eq!(here(), central());
+    assert!(names().await?.is_empty());
+    assert_eq!(acme.run(names()).await?, ["Before"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_body_read_after_the_request_reads_the_tenants_database(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    create!(Project { name: "Central" }).await?;
+
+    let response = app.get("/lazy.txt").for_tenant(&acme).await;
+
+    response.assert_ok();
+    assert_eq!(
+        response.text(),
+        "key=Some(\"acme\") connection=tenant_acme projects=[Rocket]"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn middleware_around_identification_are_central(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    create!(Project { name: "Central" }).await?;
+
+    // Once the rest of the request has returned to a global middleware, the middleware is back on
+    // the central database. It must not also believe it's the tenant.
+    app.get("/projects")
+        .header("x-audit", "1")
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("Rocket")
+        .assert_header("x-audit", "key=None connection=central projects=[Central]");
+
+    Ok(())
+}
+
+async fn a_session_stays_in_its_tenant(driver: &'static str) -> laravel::Result<()> {
+    let app = common::configure_with([("SESSION_DRIVER", driver)]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        let remembered = app.get("/remember").for_tenant(&acme).await;
+        remembered.assert_ok();
+        app.get("/recall")
+            .with_cookies_from(&remembered)
+            .for_tenant(&acme)
+            .await
+            .assert_see("acme");
+        // The same cookie, sent to another tenant and to the central application.
+        let elsewhere = app
+            .get("/recall")
+            .with_cookies_from(&remembered)
+            .for_tenant(&globex)
+            .await;
+        assert_eq!(elsewhere.text(), "");
+        let central = app.get("/pricing").with_cookies_from(&remembered).await;
+        central.assert_ok();
+
+        // Two tenants seeded alike: the same user ID, and the same password hash.
+        let alice = acme
+            .run(async {
+                create!(User {
+                    name: "Alice",
+                    email: "alice@acme.test",
+                    password: "secret"
+                })
+                .await
+            })
+            .await?;
+        let hash = alice.password.clone();
+        let bob = globex
+            .run(async {
+                create!(User {
+                    name: "Bob",
+                    email: "bob@globex.test",
+                    password: hash
+                })
+                .await
+            })
+            .await?;
+        assert_eq!(alice.id, bob.id);
+
+        let login = app.get("/login").for_tenant(&acme).await;
+        login.assert_ok().assert_see("alice@acme.test");
+        app.get("/me")
+            .with_cookies_from(&login)
+            .for_tenant(&acme)
+            .await
+            .assert_see("alice@acme.test");
+        app.get("/me")
+            .with_cookies_from(&login)
+            .for_tenant(&globex)
+            .await
+            .assert_see("guest");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_cookie_session_stays_in_its_tenant() -> laravel::Result<()> {
+    a_session_stays_in_its_tenant("cookie").await
+}
+
+#[laravel::test]
+async fn a_memory_session_stays_in_its_tenant() -> laravel::Result<()> {
+    a_session_stays_in_its_tenant("memory").await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_session_can_be_kept_in_the_tenant_its_path_names(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+    tenant("globex").await?;
+
+    let remembered = app.get("/scoped/acme/remember").await;
+    remembered.assert_ok();
+    app.get("/scoped/acme/recall")
+        .with_cookies_from(&remembered)
+        .await
+        .assert_see("acme");
+    let elsewhere = app
+        .get("/scoped/globex/recall")
+        .with_cookies_from(&remembered)
+        .await;
+    assert_eq!(elsewhere.text(), "");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn no_tenant_can_take_over_a_central_domain() -> laravel::Result<()> {
+    let app =
+        common::configure_with([("TENANCY_CENTRAL_DOMAINS", "example.com,admin.example.com")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("admin").await?;
+
+        app.get("/whoami")
+            .header("host", "admin.example.com")
+            .await
+            .assert_ok()
+            .assert_see("central");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_key_that_differs_only_in_case_isnt_another_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+
+    // `Acme` would share `acme`'s connection, and its database wherever names ignore case.
+    let imposter = create!(Tenant {
+        slug: "Acme",
+        name: "Imposter"
+    })
+    .await?;
+    assert!(imposter.create_database().await.is_err());
+    let ran = AssertUnwindSafe(imposter.run(names())).catch_unwind().await;
+    assert!(ran.is_err());
+
+    app.get("/Acme/dashboard").await.assert_not_found();
+    assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_header_cant_name_a_tenant_by_another_spelling() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+
+        for key in ["Acme", "acme ", "../acme", "acme/x", ""] {
+            app.get("/whoami")
+                .header("x-tenant", key)
+                .await
+                .assert_not_found();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenants_job_waits_in_the_central_database() -> laravel::Result<()> {
+    let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        // Workers look for jobs in the central database. Without the provider's setting, the
+        // database queue would follow the tenant's connection.
+        acme.run(async { RecordTenant.dispatch().await.map(drop) })
+            .await?;
+
+        assert_eq!(db::table("jobs").count().await?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_failed_hook_can_run_as_the_jobs_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    let dispatched = acme.run(async { Explode.dispatch().await.map(drop) }).await;
+
+    assert!(dispatched.is_err());
+    assert_eq!(acme.run(names()).await?, ["failed as acme"]);
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_handler_can_take_the_current_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    app.get("/settings")
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("/central/settings").await.assert_not_found();
+
+    Ok(())
+}

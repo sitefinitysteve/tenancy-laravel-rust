@@ -16,9 +16,14 @@ use crate::scope;
 ///
 /// The `database` store doesn't need this: it keeps each tenant's values in that tenant's own
 /// database.
+///
+/// # Panics
+///
+/// Panics outside the application, such as in a task spawned with `tokio::spawn`, where there's
+/// no telling which tenant the work belongs to.
 #[must_use]
 pub fn key(key: &str) -> String {
-    match scope::key() {
+    match scope::key_in("tenancy::cache::key()") {
         Some(tenant) => format!("tenant:{tenant}:{key}"),
         None => key.to_owned(),
     }
