@@ -8,7 +8,7 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy works and is tested with SQLite and PostgreSQL 18. MySQL support is written but has not been run against a real server yet.
+> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy works and is tested with SQLite, PostgreSQL 18, and MySQL 8.4.
 
 ## What it looks like
 

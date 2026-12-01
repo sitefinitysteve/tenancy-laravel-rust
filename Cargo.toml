@@ -24,6 +24,6 @@ thiserror = "2"
 tracing = "0.1"
 
 [dev-dependencies]
-laravel-rust = { version = "=0.1.3", default-features = false, features = ["database-sqlite", "database-postgres"] }
+laravel-rust = { version = "=0.1.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tempfile = "3"
