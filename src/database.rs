@@ -14,16 +14,16 @@ use crate::testing::databases;
 use crate::{framework, rows, scope};
 
 impl Tenancy {
-    /// A connection to the central database's server that isn't to any tenant's database, for the
-    /// statements that create and drop one.
-    fn server(&self, driver: Driver) -> Result<AnyConnection> {
+    /// A connection to the server at `url` that isn't to any tenant's database, for the statements
+    /// that create and drop one.
+    fn server(&self, url: &str, driver: Driver) -> Result<AnyConnection> {
         let database = match driver {
             Driver::Postgres => "postgres",
             // Every MySQL and MariaDB account can open `information_schema`.
             Driver::MySql | Driver::MariaDb => "information_schema",
             Driver::Sqlite => unreachable!("SQLite has no server"),
         };
-        let mut server = ConnectionConfig::new(tenant_url(self.central_url()?, database)?);
+        let mut server = ConnectionConfig::new(tenant_url(url, database)?);
         server.max_connections = 1;
 
         db::manager().connect(server)
@@ -50,7 +50,7 @@ impl Tenancy {
             return Ok(());
         }
 
-        let server = self.server(driver)?;
+        let server = self.server(self.central_url()?, driver)?;
         let swept = databases::sweep_server(&server, &configured).await;
         server.close().await;
 
@@ -101,13 +101,15 @@ impl Tenancy {
 
             return created;
         }
-        let driver = db::connection(&self.central.0)?.driver();
-        self.sweep(driver).await?;
+        let url = self.server_url(tenant)?;
+        let driver = driver_of(url)?;
+        self.sweep(db::connection(&self.central.0)?.driver())
+            .await?;
 
         let sql = match driver {
             Driver::Sqlite => {
                 // SQLite creates the file when a connection that may create it first opens.
-                let mut config = self.connection_config(&database)?;
+                let mut config = self.connection_config(tenant)?;
                 if let Source::Url(url) = &mut config.source
                     && !url.contains("mode=")
                 {
@@ -129,7 +131,7 @@ impl Tenancy {
             }
         };
 
-        let server = self.server(driver)?;
+        let server = self.server(url, driver)?;
         // PostgreSQL has no `IF NOT EXISTS` for databases, so look first.
         let created = if driver == Driver::Postgres && exists(&server, &database).await? {
             Ok(())
@@ -164,11 +166,12 @@ impl Tenancy {
 
             return dropped;
         }
-        let driver = db::connection(&self.central.0)?.driver();
+        let server = self.server_url(tenant)?;
+        let driver = driver_of(server)?;
 
         let sql = match driver {
             Driver::Sqlite => {
-                let url = tenant_url(self.central_url()?, &database)?;
+                let url = tenant_url(server, &database)?;
                 let path = url.split('?').next().unwrap_or_default();
                 let path = path.strip_prefix("sqlite://").unwrap_or(path);
                 let file = laravel::config().app.base_path.join(path);
@@ -194,7 +197,7 @@ impl Tenancy {
             }
         };
 
-        let server = self.server(driver)?;
+        let server = self.server(server, driver)?;
         let dropped = server.query(AssertSqlSafe(sql)).statement().await.map(drop);
         server.close().await;
 
@@ -224,6 +227,20 @@ impl Tenancy {
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
         scope::enter(self.bind_entry(tenant).await?, framework::seed(seeder)).await
+    }
+}
+
+/// The driver a database URL names.
+fn driver_of(url: &str) -> Result<Driver> {
+    match url.split(':').next().unwrap_or_default() {
+        "postgres" | "postgresql" => Ok(Driver::Postgres),
+        "mysql" => Ok(Driver::MySql),
+        "mariadb" => Ok(Driver::MariaDb),
+        "sqlite" => Ok(Driver::Sqlite),
+        scheme => Err(laravel::abort_with(
+            500,
+            format!("`{scheme}` isn't a database a tenant can be on"),
+        )),
     }
 }
 

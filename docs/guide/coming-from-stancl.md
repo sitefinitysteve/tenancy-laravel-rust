@@ -24,6 +24,10 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | Multi-database tenancy | `TENANCY_ISOLATION=database`, the default |
 | Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::belongs_to_tenant` |
 | `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
+| `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
+| Maintenance mode | [`Tenantable::is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
+| Pending tenants | [`Tenantable::is_pending`](/guide/tenants#pending-tenants) |
+| Universal routes | A route with neither `RequireTenant` nor `RequireCentral` |
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |
 | `ScopeSessions` | Installed for you for domains. [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for paths |
 | `tenants:migrate -p` | `tenants:migrate --concurrency N` |
@@ -46,4 +50,4 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 
 ## Not here yet
 
-These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy on MySQL and SQLite (it needs model scopes that Laravel Rust doesn't have yet), a tenant on another database server or with a database user of its own, pending tenants, resource syncing, user impersonation, maintenance mode, `tenants:rollback`, and `tenants:run`.
+These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy on MySQL and SQLite (it needs model scopes that Laravel Rust doesn't have yet), the commands that create and clear pending tenants, resource syncing, user impersonation, maintenance mode, `tenants:rollback`, and `tenants:run`.

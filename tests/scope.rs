@@ -117,3 +117,36 @@ async fn tenants_running_at_once_never_see_each_other(app: Application) -> larav
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_can_be_on_a_database_server_of_its_own(app: Application) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation != "database") {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let remote = tenant("remote").await?;
+    let acme = tenant("acme").await?;
+
+    remote
+        .run(async { create!(Project { name: "Far away" }).await })
+        .await?;
+
+    assert_eq!(remote.run(names()).await?, ["Far away"]);
+    assert!(acme.run(names()).await?.is_empty());
+
+    // With SQLite, the tenant's file is in its own server's directory, not the central one.
+    if let Some(path) = common::remote_server().strip_prefix("sqlite://") {
+        let directory = path.rsplit_once('/').map_or("", |(directory, _)| directory);
+        let files: Vec<_> = std::fs::read_dir(directory)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(files.iter().any(|file| file.ends_with("_remote.sqlite")));
+    }
+
+    remote.drop_database().await?;
+    remote.create_database().await?;
+    assert!(remote.run(names()).await?.is_empty());
+
+    Ok(())
+}

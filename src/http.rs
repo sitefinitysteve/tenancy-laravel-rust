@@ -8,7 +8,7 @@ use laravel::http::{Middleware, Next, Request, Response};
 
 use crate::scope;
 use crate::tenancy::Tenancy;
-use crate::tenant::Tenantable;
+use crate::tenant::{Entry, Tenantable};
 
 /// The request's tenant, as a handler argument.
 ///
@@ -77,7 +77,10 @@ impl Middleware for IdentifyTenant {
         } else if let Some(key) = tenancy.subdomain(&host) {
             Some(tenancy.find_or_404(&key).await?)
         } else {
-            (tenancy.catalog.find_by_domain)(host).await?
+            (tenancy.catalog.find_by_domain)(host)
+                .await?
+                .map(Entry::open)
+                .transpose()?
         };
         let Some(tenant) = tenant else {
             return Ok(next.run(request).await);

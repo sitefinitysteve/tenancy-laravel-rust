@@ -1,6 +1,6 @@
 mod common;
 
-use common::{Project, tenant};
+use common::{Project, Tenant, tenant};
 use laravel::model::create;
 use tenancy::testing::prelude::*;
 
@@ -226,6 +226,42 @@ async fn a_tenant_knows_its_urls_and_its_files(app: Application) -> laravel::Res
             .await,
         "tenants/acme/logo.png"
     );
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_thats_down_or_pending_takes_no_requests(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let down = create!(Tenant {
+        slug: "acme",
+        name: "Down"
+    })
+    .await?;
+    let pending = create!(Tenant {
+        slug: "globex",
+        name: "Pending"
+    })
+    .await?;
+    down.create_database().await?;
+    pending.create_database().await?;
+
+    app.get("/whoami")
+        .for_tenant(&down)
+        .await
+        .assert_status(503);
+    app.get("/whoami")
+        .for_tenant(&pending)
+        .await
+        .assert_not_found();
+    app.get("/acme/dashboard").await.assert_status(503);
+    app.get("/whoami")
+        .header("host", "acme.test")
+        .await
+        .assert_status(503);
+
+    // Their jobs and your commands still reach them.
+    assert_eq!(down.run(async { Project::query().count().await }).await?, 0);
 
     Ok(())
 }

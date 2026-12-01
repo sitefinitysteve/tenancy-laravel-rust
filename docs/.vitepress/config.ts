@@ -3,6 +3,8 @@ import { defineConfig } from 'vitepress'
 export default defineConfig({
   title: 'Tenancy for Laravel Rust',
   description: 'Multi-tenancy for Laravel Rust applications. A community package, inspired by Tenancy for Laravel.',
+  // The site is published at https://sitefinitysteve.github.io/tenancy-laravel-rust/.
+  base: '/tenancy-laravel-rust/',
   cleanUrls: true,
   lastUpdated: true,
   themeConfig: {

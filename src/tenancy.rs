@@ -30,8 +30,8 @@ pub struct Tenancy {
     pub(crate) migrations: Migrations,
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
-    /// Each registered tenant connection, and the database it points at.
-    connected: Mutex<HashMap<String, String>>,
+    /// Each registered tenant connection, and the database and server it points at.
+    connected: Mutex<HashMap<String, (String, Option<String>)>>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.
@@ -101,9 +101,11 @@ impl Tenancy {
             return Err(laravel::abort(404));
         }
 
-        (self.catalog.find)(key.to_owned())
+        let tenant = (self.catalog.find)(key.to_owned())
             .await?
-            .ok_or_else(|| laravel::abort(404))
+            .ok_or_else(|| laravel::abort(404))?;
+
+        tenant.open()
     }
 
     /// The name of the tenant's database.
@@ -185,44 +187,55 @@ impl Tenancy {
         }
     }
 
+    /// The URL of the server the tenant's database is on: the tenant's own, or the central one.
+    pub(crate) fn server_url<'a>(&'a self, tenant: &'a Entry) -> Result<&'a str> {
+        match &tenant.server {
+            Some(server) if self.isolation()? == Isolation::Database => Ok(server),
+            _ => self.central_url(),
+        }
+    }
+
     /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
     /// database or schema, with a pool of the tenant's own.
-    pub(crate) fn connection_config(&self, database: &str) -> Result<ConnectionConfig> {
-        let url = self.central_url()?;
+    pub(crate) fn connection_config(&self, tenant: &Entry) -> Result<ConnectionConfig> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let isolation = self.isolation()?;
-        if isolation != Isolation::Database {
-            let mut config = self.central.1.clone();
-            config.max_connections = self.config.max_connections;
-            config.read = None;
-            config.write = None;
-            if isolation == Isolation::Rows {
-                // Every connection in the tenant's pool names the tenant to PostgreSQL, whose
-                // row-level security policies then show it the tenant's rows and no others.
-                let tenant = format!("SET {SETTING} = {}", quote(database, '\''));
-
-                return Ok(config.initialize(AssertSqlSafe(tenant)));
-            }
-            // Every connection in the tenant's pool sees the tenant's schema and no other, so a
-            // table name with no schema in front of it can only be the tenant's.
-            let schema = format!("SET search_path TO {}", quote(database, '"'));
-
-            return Ok(config.initialize(AssertSqlSafe(schema)));
-        }
-        let tenant = tenant_url(url, database)?;
-        if tenant == url {
-            return Err(laravel::abort_with(
-                500,
-                format!("`{database}` is the central database, so it can't be a tenant's too"),
-            ));
-        }
         let mut config = self.central.1.clone();
-        config.source = Source::Url(tenant);
         config.max_connections = self.config.max_connections;
         // A tenant has one database, so the central connection's read replicas don't apply to it.
         config.read = None;
         config.write = None;
 
-        Ok(config)
+        match isolation {
+            Isolation::Rows => {
+                // Every connection in the tenant's pool names the tenant to PostgreSQL, whose
+                // row-level security policies then show it the tenant's rows and no others.
+                let tenant = format!("SET {SETTING} = {}", quote(&database, '\''));
+
+                Ok(config.initialize(AssertSqlSafe(tenant)))
+            }
+            Isolation::Schema => {
+                // Every connection in the tenant's pool sees the tenant's schema and no other, so
+                // a table name with no schema in front of it can only be the tenant's.
+                let schema = format!("SET search_path TO {}", quote(&database, '"'));
+
+                Ok(config.initialize(AssertSqlSafe(schema)))
+            }
+            Isolation::Database => {
+                let url = tenant_url(self.server_url(tenant)?, &database)?;
+                if url == self.central_url()? {
+                    return Err(laravel::abort_with(
+                        500,
+                        format!(
+                            "`{database}` is the central database, so it can't be a tenant's too"
+                        ),
+                    ));
+                }
+                config.source = Source::Url(url);
+
+                Ok(config)
+            }
+        }
     }
 
     /// The tenant's binding, with its connection registered. The connection opens on its first
@@ -231,8 +244,9 @@ impl Tenancy {
     /// # Errors
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
-    pub(crate) async fn bind(&self, key: &str, database: Option<&str>) -> Result<Bound> {
-        let database = self.database(key, database)?;
+    pub(crate) async fn bind_entry(&self, tenant: &Entry) -> Result<Bound> {
+        let key = &tenant.key;
+        let database = self.database(key, tenant.database.as_deref())?;
         if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
             // tenant would see every row, so no tenant runs until the role has been checked.
@@ -240,24 +254,21 @@ impl Tenancy {
             let _ = self.role_checked.set(());
         }
         let connection = format!("tenant_{key}");
+        let place = (database, tenant.server.clone());
         let mut connected = self
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        // A tenant whose database has changed since it was last seen connects to the new one.
-        if connected.get(&connection) != Some(&database) {
-            db::manager().add_connection(&connection, self.connection_config(&database)?);
-            connected.insert(connection.clone(), database);
+        // A tenant whose database has moved since it was last seen connects to the new one.
+        if connected.get(&connection) != Some(&place) {
+            db::manager().add_connection(&connection, self.connection_config(tenant)?);
+            connected.insert(connection.clone(), place);
         }
 
         Ok(Bound {
             key: key.to_owned(),
             connection,
         })
-    }
-
-    pub(crate) async fn bind_entry(&self, entry: &Entry) -> Result<Bound> {
-        self.bind(&entry.key, entry.database.as_deref()).await
     }
 
     /// Forgets the tenant's connection and closes its pool, as after its database is dropped.

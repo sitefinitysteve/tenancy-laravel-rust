@@ -13,6 +13,58 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > [!WARNING]
 > Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
 
+**[Read the documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/)**
+
+## Installation
+
+The package isn't on crates.io yet, so add it from GitHub. It needs Laravel Rust `0.1.3` exactly.
+
+```toml
+# Cargo.toml
+[dependencies]
+tenancy = { package = "tenancy-laravel-rust", git = "https://github.com/sitefinitysteve/tenancy-laravel-rust" }
+```
+
+1. **Make a model for your tenants**, with a migration for its table, and implement `Tenantable` for it. Pin it to your default connection, and name the column that holds each tenant's key:
+
+   ```rust
+   // src/models/tenant.rs
+   #[model(connection = "postgres", route_key = "slug")]
+   pub struct Tenant {
+       pub id: i64,
+       pub slug: String,
+       pub name: String,
+       pub created_at: Timestamp,
+       pub updated_at: Timestamp,
+   }
+
+   impl Tenantable for Tenant {}
+   ```
+
+2. **Register the provider** in `src/app.rs`:
+
+   ```rust
+   providers.add(
+       TenancyServiceProvider::<Tenant>::new()
+           .migrations(laravel::db::migrations!("database/migrations/tenant")),
+   );
+   ```
+
+3. **Choose how tenants are kept apart**, in `.env`. A database for each tenant is the default:
+
+   ```ini
+   TENANCY_ISOLATION=database   # or `schema`, or `rows` for shared tables (both PostgreSQL)
+   ```
+
+4. **Create a tenant**:
+
+   ```rust
+   let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
+   acme.create_database().await?;
+   ```
+
+A request to `acme.example.com` now runs as `acme`. There's no middleware to add. The [installation guide](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation) walks through each step, and [Shared tables, schemas, or databases](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes) explains the third.
+
 ## What it looks like
 
 ```rust
@@ -50,6 +102,7 @@ What works today:
 - Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - Sessions that stay in the tenant they began in, with every session driver
+- A tenant on a database server of its own, maintenance mode for one tenant, and tenants created ahead of time
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
 - `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, and `make:tenant-migration` console commands
 - A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores
@@ -58,7 +111,7 @@ What works today:
 
 Tenants must never see each other's data, so [how tenants are kept apart](docs/guide/isolation.md) says what is guaranteed, what is left to you, and how each guarantee is tested.
 
-Read the docs in [`docs/`](docs/), starting with [installation](docs/guide/installation.md). They also list [what isn't here yet](docs/guide/coming-from-stancl.md#not-here-yet).
+The [documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/) covers each of these, and lists [what isn't here yet](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl#not-here-yet).
 
 ## Where the ideas come from
 

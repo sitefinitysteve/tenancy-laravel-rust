@@ -48,6 +48,20 @@ The name is made of letters, digits, `-`, and `_`, is at most 63 characters long
 
 A tenant's database lives on the same server as your central database, and is reached with the same credentials. With SQLite, its file sits beside your central database's file.
 
+### A database server of the tenant's own
+
+A tenant can live on another database server, or connect with credentials of its own. Return that server's URL from `database_server`:
+
+```rust
+impl Tenantable for Tenant {
+    fn database_server(&self) -> Option<String> {
+        self.database_server.clone()   // postgres://acme:secret@db2.internal:5432
+    }
+}
+```
+
+The tenant's database on that server is still named after its key, or by `database`. This applies when each tenant has a database.
+
 ### Creating and dropping
 
 ```rust
@@ -89,3 +103,33 @@ pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
     // ...
 }
 ```
+
+## Maintenance mode
+
+To take one tenant down for maintenance, record it on the tenant, and tell the package how to read it:
+
+```rust
+impl Tenantable for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.down_since.is_some()
+    }
+}
+```
+
+A tenant that's down answers every request with a `503`. Its queued jobs still run, and so do your commands, so you can migrate it while it's down. Bring it back up by clearing the column.
+
+## Pending tenants
+
+Creating a tenant's database takes a moment, which is a long time on a sign-up form. You can create tenants ahead of time, with their databases built, and hand one to each customer who signs up.
+
+Record which tenants are waiting, and tell the package:
+
+```rust
+impl Tenantable for Tenant {
+    fn is_pending(&self) -> bool {
+        self.pending_since.is_some()
+    }
+}
+```
+
+A pending tenant answers every request with a `404`, as if it didn't exist. `tenants:migrate` still migrates it, so it's up to date when it's claimed. To claim one, give it the customer's key and name, and clear the column.

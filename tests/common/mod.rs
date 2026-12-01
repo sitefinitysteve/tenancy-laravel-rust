@@ -28,7 +28,35 @@ pub struct Tenant {
     pub updated_at: Timestamp,
 }
 
+/// Where the tenant named `remote` keeps its database: another directory, or the test server.
+pub fn remote_server() -> String {
+    static DIRECTORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+    std::env::var("TENANCY_TEST_SERVER").unwrap_or_else(|_| {
+        let directory = DIRECTORY.get_or_init(|| {
+            let directory = tempfile::tempdir().expect("a temporary directory").keep();
+
+            directory.display().to_string()
+        });
+
+        format!("sqlite://{directory}/server.sqlite?mode=rwc")
+    })
+}
+
 impl Tenantable for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.name == "Down"
+    }
+
+    fn is_pending(&self) -> bool {
+        self.name == "Pending"
+    }
+
+    /// The tenant named `remote` has a database server of its own.
+    fn database_server(&self) -> Option<String> {
+        (self.slug == "remote").then(remote_server)
+    }
+
     /// The tenant named `acme` also answers at `acme.test`.
     async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
         match domain.strip_suffix(".test") {

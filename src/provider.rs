@@ -135,7 +135,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .validate()
             .map_err(|error| laravel::abort_with(500, format!("tenant {error}")))?;
         tenancy.isolation()?;
-        tenancy.connection_config("tenant")?;
+        tenancy.central_url()?;
 
         Ok(())
     }

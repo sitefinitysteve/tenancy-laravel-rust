@@ -67,6 +67,50 @@ pub trait Tenantable: Model {
         None
     }
 
+    /// The URL of the database server the tenant's database is on, for a tenant that isn't on your
+    /// central database's server, or that connects with credentials of its own:
+    ///
+    /// ```ignore
+    /// fn database_server(&self) -> Option<String> {
+    ///     self.database_server.clone()   // postgres://acme:secret@db2.internal:5432
+    /// }
+    /// ```
+    ///
+    /// The tenant's database is still named by [`database`](Self::database), or after the tenant's
+    /// key. This applies when each tenant has a database, which is `TENANCY_ISOLATION=database`.
+    fn database_server(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether the tenant is down for maintenance. Its requests get a `503` while it is, and its
+    /// jobs and your commands still run.
+    ///
+    /// By default no tenant is. Implement it for the way you record it, such as a nullable
+    /// timestamp on the tenant:
+    ///
+    /// ```ignore
+    /// fn is_down_for_maintenance(&self) -> bool {
+    ///     self.down_since.is_some()
+    /// }
+    /// ```
+    fn is_down_for_maintenance(&self) -> bool {
+        false
+    }
+
+    /// Whether the tenant is pending: created ahead of time, with its database built, and waiting
+    /// for a customer to claim it. A pending tenant's requests get a `404`, as if it didn't exist.
+    ///
+    /// By default no tenant is. Implement it for the way you record it:
+    ///
+    /// ```ignore
+    /// fn is_pending(&self) -> bool {
+    ///     self.pending_since.is_some()
+    /// }
+    /// ```
+    fn is_pending(&self) -> bool {
+        false
+    }
+
     /// The tenant's own domain, such as `projects.acme.com`, for a tenant that has one.
     ///
     /// [`url`](Self::url) builds the tenant's URLs on it.
@@ -144,13 +188,12 @@ pub trait Tenantable: Model {
     where
         F: Future + Send,
     {
-        let key = self.tenant_key();
-        let database = self.database();
+        let tenant = Entry::of(self);
 
         async move {
             let bound = Tenancy::resolve()
                 .await
-                .bind(&key, database.as_deref())
+                .bind_entry(&tenant)
                 .await
                 .unwrap_or_else(|error| panic!("{error}"));
 
@@ -234,13 +277,32 @@ type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 pub(crate) struct Entry {
     pub key: String,
     pub database: Option<String>,
+    pub server: Option<String>,
+    pub down: bool,
+    pub pending: bool,
 }
 
 impl Entry {
+    /// The tenant, when it takes requests: a pending tenant answers `404`, and one that's down
+    /// for maintenance answers `503`.
+    pub(crate) fn open(self) -> Result<Self> {
+        if self.pending {
+            return Err(laravel::abort(404));
+        }
+        if self.down {
+            return Err(laravel::abort(503));
+        }
+
+        Ok(self)
+    }
+
     fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
             key: tenant.tenant_key(),
             database: tenant.database(),
+            server: tenant.database_server(),
+            down: tenant.is_down_for_maintenance(),
+            pending: tenant.is_pending(),
         }
     }
 }
