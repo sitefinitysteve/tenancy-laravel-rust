@@ -1,4 +1,7 @@
-<p align="center"><a href="https://laravel.com/rust" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="400" alt="Laravel Logo"></a></p>
+<p align="center">
+  <img src="docs/ltr-logo.png" width="240" alt="LTR logo">
+  <a href="https://laravel.com/rust" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="280" alt="Laravel Logo"></a>
+</p>
 
 # Tenancy for Laravel Rust
 
@@ -42,14 +45,17 @@ let projects = acme.run(async { Project::query().count().await }).await?;
 
 What works today:
 
-- A database per tenant, created and migrated from `database/migrations/tenant`
-- Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
+- A database per tenant, created, migrated, and seeded from `database/migrations/tenant`
+- Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
+- Sessions that stay in the tenant they began in, with every session driver
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
-- `tenants:list` and `tenants:migrate` console commands
+- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, and `make:tenant-migration` console commands
 - A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores
 - `tenant.url(..)` for links from jobs and commands, and `tenancy::storage::path` to keep tenants' files apart
 - Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
+
+Tenants must never see each other's data, so [how tenants are kept apart](docs/guide/isolation.md) says what is guaranteed, what is left to you, and how each guarantee is tested.
 
 Read the docs in [`docs/`](docs/), starting with [installation](docs/guide/installation.md). They also list [what isn't here yet](docs/guide/coming-from-stancl.md#not-here-yet).
 

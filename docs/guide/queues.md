@@ -37,7 +37,15 @@ The tenant is looked up again each time the job is attempted. A job for a tenant
 
 ::: danger A job without `TenantAware` runs on your central database
 Laravel has no way for a package to add middleware to every job, so this line is yours to add. A job that touches tenant data and doesn't have it runs its queries on the central database, without an error if the same table exists there.
+
+A worker writes a warning to your log each time it happens, naming the job and the tenant that dispatched it. The `sync` queue runs no worker, so your tests won't show the warning.
 :::
+
+A job that a tenant dispatches to do central work, such as recording usage for billing, is dispatched from the central context, so that it carries no tenant:
+
+```rust
+tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
+```
 
 ## Give jobs IDs, not models
 
@@ -67,14 +75,25 @@ impl ArchiveProject {
 }
 ```
 
-A job's `failed` hook doesn't run through job middleware either. To touch tenant data there, load the tenant and call `tenant.run(..)` yourself.
+::: danger A model in a tenant's job is the central row with that ID
+When your central database has a table of the same name, such as `users`, the job receives that table's row, without an error. Laravel has no hook for a package to change the order, so this rule is yours to keep.
+:::
+
+## The `failed` hook
+
+Laravel calls a job's `failed` hook without the job's middleware, so the hook starts in the central context. Wrap what it does for the tenant in `TenantAware::run`:
+
+```rust
+async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
+    TenantAware::run(async {
+        Export::find_or_fail(self.export_id).await?.mark_failed().await
+    })
+    .await
+}
+```
 
 ## Where the jobs table lives
 
-With the database queue driver, keep your jobs in the central database, where your workers look for them. Set the queue's connection to your central connection:
+Workers look for jobs in your central database, so that's where a tenant's jobs wait. The provider points the database queue, its failed jobs, and its batches at your central connection, so there's nothing to set. Keep the queue's tables in your application's own migrations, not your tenant migrations.
 
-```ini
-DB_QUEUE_CONNECTION=postgres
-```
-
-Without it, a job dispatched inside a tenant's request is written to that tenant's database, where no worker will find it.
+To keep them on another connection, set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, or the batch store's connection as you would in any application. A value you set is left alone.

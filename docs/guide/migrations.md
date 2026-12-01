@@ -24,7 +24,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
-`laravel make:migration` writes to `database/migrations`, so move a new tenant migration into the `tenant` directory yourself.
+`make:tenant-migration` creates one, the way `make:migration` does for your central database:
+
+```shell
+laravel make:tenant-migration create_projects_table
+```
 
 Cargo doesn't notice a new file in a directory it isn't watching. Add the tenant directory to your application's `build.rs`:
 

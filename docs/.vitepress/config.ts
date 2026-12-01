@@ -30,6 +30,7 @@ export default defineConfig({
           { text: 'Cache', link: '/guide/cache' },
           { text: 'Files and URLs', link: '/guide/files-and-urls' },
           { text: 'Console commands', link: '/guide/commands' },
+          { text: 'How tenants are kept apart', link: '/guide/isolation' },
         ],
       },
       {

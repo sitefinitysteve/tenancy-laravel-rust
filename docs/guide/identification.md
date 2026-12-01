@@ -21,15 +21,22 @@ With `example.com` as a central domain:
 
 The third row is the important one. A subdomain that isn't a tenant never falls through to your central routes.
 
+A central domain is always central. With both `example.com` and `admin.example.com` as central domains, a tenant whose key is `admin` doesn't take over `admin.example.com`. Reserve such names when you let people choose their own key, since that tenant couldn't be reached by its subdomain.
+
 Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy needs no [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts) configuration.
 
 ## Where identification runs
 
 The provider adds `IdentifyTenant` to the front of the `web` and `api` middleware groups. It has to be first: the `web` group starts the session, and with the database session driver, a tenant's session belongs in the tenant's database.
 
-::: warning Sessions and the database driver
-With `SESSION_DRIVER=database`, a tenant's requests read and write the `sessions` table in the tenant's database, so add a `sessions` table to your [tenant migrations](/guide/migrations). Leave `SESSION_CONNECTION` unset, or every tenant's sessions go to one database.
-:::
+## Sessions
+
+A session belongs to the tenant it began in. That holds whichever session driver you use:
+
+- With `SESSION_DRIVER=database`, a tenant's sessions are rows in the tenant's own database. Add a `sessions` table to your [tenant migrations](/guide/migrations), and leave `SESSION_CONNECTION` unset, or every tenant's sessions go to one database.
+- With the `cookie`, `redis`, and other drivers, every tenant's sessions are kept together. The package remembers in each session which tenant it began in. A request that brings a session to another tenant's domain, or to your central domain, gets a new, empty session instead, so a login at one tenant is never a login at another.
+
+The provider installs that check in the `web` group. There's nothing to add.
 
 ## Tenant routes and central routes
 
@@ -93,6 +100,20 @@ route.prefix("/{tenant}").middleware(IdentifyTenantByPath).group(|route| {
 });
 ```
 
-The tenant is the first segment of the path, and a path that names no tenant gets a `404`. Handlers in the group receive `tenant` as their first route parameter.
+The tenant is the route's `{tenant}` parameter, and a path that names no tenant gets a `404`. Handlers in the group receive `tenant` as a route parameter.
 
-Every tenant shares your central domain this way, so they share its cookies. The session starts before route middleware runs, so it's kept in the central database, not the tenant's.
+Put `IdentifyTenantByPath` ahead of any other middleware on those routes, such as `Authenticate`. Middleware that run before it run in the central context.
+
+### Sessions with path identification
+
+Every tenant shares your central domain this way, so they share its cookie and its session, which is kept in the central database. A user who signs in at `/acme` is still signed in at `/globex`.
+
+That's right when your users are central and belong to several tenants. When each tenant has users of its own, it's wrong: user `1` at `/globex` is someone else. Add `ScopeSessions` after the middleware that identifies the tenant, and a session that began under another tenant's path is replaced with a new, empty one:
+
+```rust
+use tenancy::http::{IdentifyTenantByPath, ScopeSessions};
+
+route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).group(|route| {
+    route.get("/projects", projects::index);
+});
+```

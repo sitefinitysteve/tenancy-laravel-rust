@@ -1,0 +1,48 @@
+# How tenants are kept apart
+
+This page says what the package guarantees, what it leaves to you, and how each guarantee is tested.
+
+## What's guaranteed
+
+**A piece of work runs as one tenant, from start to finish.** A request, a job, or a `run` block is bound to its tenant once and never changes. Running as another tenant starts a separate piece of work instead of switching the current one, so two tenants' work can run at the same moment, on the same thread, without seeing each other.
+
+That holds through everything async code does:
+
+- **Spawned tasks** keep their tenant when you spawn them with `laravel::task::spawn`, even after the code that spawned them has finished.
+- **Interleaved work**, with `join!`, `select!`, or a stream of futures, stays on each future's own tenant.
+- **Nested blocks**, such as `acme.run` inside `globex.run` inside `acme.run`, each run as the tenant they name.
+- **Transactions** stay in the database they began in. A `globex.run` block inside a transaction on `acme`'s database isn't part of that transaction.
+- **A panic, a timeout, or a dropped future** leaves nothing behind. The caller is back where it was.
+- **A response body read after the request**, such as a streamed export, is read on the tenant's database.
+
+**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key` and `tenancy::storage::path` panic there too, where they would otherwise return a name every tenant shares.
+
+**A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
+
+**A session stays in the tenant it began in**, with [every session driver](/guide/identification#sessions).
+
+**A tenant's jobs wait in the central database**, where your workers look for them, and a job with `TenantAware` runs as its tenant on every attempt.
+
+## What's yours to do
+
+Laravel Rust has no hook for a package to do these for you. Each one links to the page that covers it.
+
+- **Add `TenantAware` to every job that touches tenant data.** Without it, the job runs on the central database. A worker logs a warning when that happens. See [Queues](/guide/queues).
+- **Give a tenant's jobs IDs, not models.** A model in a job is reloaded from the central database before the job is on the tenant's. See [Queues](/guide/queues#give-jobs-ids-not-models).
+- **Wrap a `failed` hook's tenant work in `TenantAware::run`.** See [Queues](/guide/queues#the-failed-hook).
+- **Name the tenant in keys on a shared cache.** Redis and the other stores that aren't a database hold one value for each key. See [Cache](/guide/cache).
+- **Give each tenant a directory on a shared disk.** See [Files and URLs](/guide/files-and-urls).
+- **Add `ScopeSessions` to path-identified routes** when each tenant has users of its own. See [Tenant identification](/guide/identification#sessions-with-path-identification).
+- **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header identification](/guide/identification#a-header-that-names-the-tenant), where the caller names the tenant.
+
+## Middleware around identification
+
+Your global middleware run around the middleware that identifies the tenant. Before the request reaches a tenant, and again once the response comes back, they're in the central context: `tenancy::key()` is `None` there, and queries go to the central database.
+
+A value that such a middleware memoizes with `laravel::once` before the tenant is identified stays memoized for the rest of the request. Don't memoize anything read from the database in a global middleware.
+
+## How it's tested
+
+The package's `tests/isolation.rs` has a test for each guarantee above. The central database in those tests has a table with the same name as a tenant's, so a query that strays there finds rows and fails the test, where it would otherwise fail quietly.
+
+The suite runs on SQLite, PostgreSQL, and MySQL. One test starts a real queue worker, and checks that each tenant's job, and its `failed` hook, ran on its own database.

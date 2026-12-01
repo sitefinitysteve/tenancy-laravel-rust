@@ -26,3 +26,40 @@ async fn a_job_runs_as_the_tenant_that_dispatched_it(app: Application) -> larave
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_worker_runs_a_job_as_its_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = common::tenant("acme").await?;
+        let globex = common::tenant("globex").await?;
+
+        acme.run(async { common::RecordTenant.dispatch().await.map(drop) })
+            .await?;
+        globex
+            .run(async { common::RecordTenant.dispatch().await.map(drop) })
+            .await?;
+        common::RecordTenant.dispatch().await?;
+        acme.run(async { common::Explode.dispatch().await.map(drop) })
+            .await?;
+        acme.run(async { common::Forgetful.dispatch().await.map(drop) })
+            .await?;
+
+        app.command("queue:work --stop-when-empty").await;
+
+        assert_eq!(
+            acme.run(common::names()).await?,
+            ["ran as acme", "failed as acme"]
+        );
+        assert_eq!(globex.run(common::names()).await?, ["ran as globex"]);
+        assert_eq!(
+            common::names().await?,
+            ["ran as central", "forgetful ran as central"]
+        );
+
+        Ok(())
+    })
+    .await
+}

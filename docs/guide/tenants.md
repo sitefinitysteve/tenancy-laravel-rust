@@ -12,7 +12,11 @@ Every tenant has a key, a short name such as `acme`. The key:
 
 The key is the value of the model's route key column, so with `#[model(route_key = "slug")]` it's the tenant's `slug`. A model without a `route_key` uses its primary key.
 
-A key is made of letters, digits, `-`, and `_`, and is at most 48 characters long. Anything else is refused before it gets near a database name.
+A key is made of lowercase letters, digits, `-`, and `_`, and is at most 48 characters long. Anything else is refused before it gets near a database name. Capital letters are out because `Acme` and `acme` would be the same subdomain, and on some servers the same database.
+
+::: tip Validate the key when a tenant signs up
+When people choose their own key, validate it with those rules, and require it to be unique, before you create the tenant. A tenant whose key breaks the rules can be saved, but can't be run.
+:::
 
 To compute the key yourself, implement `tenant_key`:
 
@@ -39,6 +43,8 @@ impl Tenantable for Tenant {
     }
 }
 ```
+
+The name is made of letters, digits, `-`, and `_`, is at most 63 characters long, and can't be your central database's name.
 
 A tenant's database lives on the same server as your central database, and is reached with the same credentials. With SQLite, its file sits beside your central database's file.
 
@@ -71,3 +77,15 @@ let tenant = Tenant::current().await?;   // Option<Tenant>
 The tenant is read from your central database once for each request or job, however many times you ask. In the central context, it's `None`.
 
 When you only need the key, `tenancy::key()` returns it without a query.
+
+A handler takes the tenant as an argument with `Current<Tenant>`. A request that belongs to no tenant gets a `404`, so the handler needs no `RequireTenant` in front of it:
+
+```rust
+use tenancy::Current;
+
+pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
+    tracing::info!(tenant = %tenant.slug, "Showing settings");
+
+    // ...
+}
+```

@@ -1,6 +1,6 @@
 # Console commands
 
-The package adds two commands to your application.
+The package adds these commands to your application. Each one that changes tenants' databases asks for confirmation in production, as `migrate` does. Pass `--force` to skip the question.
 
 ## `tenants:list`
 
@@ -18,6 +18,35 @@ Runs the tenant migrations that haven't run yet. The [migrations guide](/guide/m
 laravel tenants:migrate
 laravel tenants:migrate --tenant acme --tenant globex
 laravel tenants:migrate --concurrency 8
+laravel tenants:migrate --seed
+```
+
+## `tenants:migrate-fresh`
+
+Drops each tenant's database and builds it again from your tenant migrations. It takes the same options as `tenants:migrate`:
+
+```shell
+laravel tenants:migrate-fresh --tenant acme --seed
+```
+
+## `tenants:seed`
+
+Runs a [seeder](https://laravel.com/rust/docs/seeding) on each tenant's database: your default seeder, or the one you name.
+
+```shell
+laravel tenants:seed
+laravel tenants:seed demo_projects --tenant acme
+```
+
+The seeder runs as the tenant, so the models it creates go to the tenant's database. `db:seed` still seeds your central database, with the same seeders. Give your tenants a seeder of their own and name it, when the two should differ.
+
+## `make:tenant-migration`
+
+Creates a migration in `database/migrations/tenant`. It takes the same arguments as `make:migration`:
+
+```shell
+laravel make:tenant-migration create_projects_table
+laravel make:tenant-migration add_status_to_projects_table
 ```
 
 ## Writing a command of your own

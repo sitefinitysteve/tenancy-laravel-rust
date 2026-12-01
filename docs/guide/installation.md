@@ -118,4 +118,6 @@ pub async fn index() -> laravel::Result<Json<Vec<Project>>> {
 }
 ```
 
+A handler that needs the tenant itself takes it as an argument, with [`Current<Tenant>`](/guide/tenants#the-current-tenant).
+
 `Project::query()` has no idea about tenants. It runs on the default connection, and inside a tenant's request, the default connection is that tenant's database.

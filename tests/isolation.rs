@@ -204,7 +204,10 @@ async fn a_transaction_stays_in_its_own_database(app: Application) -> laravel::R
     let rolled_back = acme
         .run(async {
             db::transaction(async |_| {
-                create!(Project { name: "Rolled back" }).await?;
+                create!(Project {
+                    name: "Rolled back"
+                })
+                .await?;
                 globex
                     .run(async { create!(Project { name: "Globex" }).await })
                     .await?;
@@ -450,15 +453,18 @@ async fn a_key_that_differs_only_in_case_isnt_another_tenant(
     acme.run(async { create!(Project { name: "Rocket" }).await })
         .await?;
 
-    // `Acme` would share `acme`'s connection, and its database wherever names ignore case.
+    // `Acme` would share `acme`'s connection, and its database wherever names ignore case. MySQL's
+    // unique index refuses the row itself. Where the row can exist, the package refuses to run it.
     let imposter = create!(Tenant {
         slug: "Acme",
         name: "Imposter"
     })
-    .await?;
-    assert!(imposter.create_database().await.is_err());
-    let ran = AssertUnwindSafe(imposter.run(names())).catch_unwind().await;
-    assert!(ran.is_err());
+    .await;
+    if let Ok(imposter) = imposter {
+        assert!(imposter.create_database().await.is_err());
+        let ran = AssertUnwindSafe(imposter.run(names())).catch_unwind().await;
+        assert!(ran.is_err());
+    }
 
     app.get("/Acme/dashboard").await.assert_not_found();
     assert_eq!(acme.run(names()).await?, ["Rocket"]);

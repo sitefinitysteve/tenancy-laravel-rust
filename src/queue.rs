@@ -1,5 +1,7 @@
 //! Running queued jobs as the tenant that dispatched them.
 
+use laravel::event::{Event, listener};
+use laravel::queue::events::JobProcessed;
 use laravel::queue::{Attempt, Middleware, Next};
 
 use crate::scope;
@@ -67,12 +69,37 @@ impl TenantAware {
             ));
         };
 
-        scope::enter(tenancy.bind_entry(&tenant)?, future).await
+        let output = scope::enter(tenancy.bind_entry(&tenant)?, future).await;
+        // Noted once the tenant's work is done, so the jobs it dispatched don't carry the note.
+        laravel::context::add_hidden(RAN, true);
+
+        output
     }
 }
 
 impl Middleware for TenantAware {
     async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
         Self::run(next.run()).await
+    }
+}
+
+/// The hidden context value that says the job ran as its tenant.
+const RAN: &str = "tenancy.ran";
+
+/// Warns about a job that a tenant dispatched and that then ran in the central context, which is
+/// what a job without [`TenantAware`] does. A job that's meant to do central work is dispatched
+/// inside `tenancy::central`, and carries no tenant.
+#[listener]
+pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcessed>) {
+    let Some(tenant) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
+        return;
+    };
+    if laravel::context::get_hidden::<bool>(RAN) != Some(true) {
+        tracing::warn!(
+            job = %event.job.name,
+            %tenant,
+            "a job dispatched by a tenant ran in the central context: add the `TenantAware` middleware \
+             to the job, or dispatch it inside `tenancy::central` when it's meant to do central work",
+        );
     }
 }

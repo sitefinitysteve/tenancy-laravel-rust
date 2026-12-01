@@ -21,7 +21,8 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `CacheTenancyBootstrapper` | The [database cache store](/guide/cache), or `tenancy::cache::key` |
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | The same directory |
-| `tenants:migrate`, `tenants:list` | The same commands |
+| `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |
+| `ScopeSessions` | Installed for you for domains. [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for paths |
 | `tenants:migrate -p` | `tenants:migrate --concurrency N` |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
@@ -42,4 +43,4 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 
 ## Not here yet
 
-These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy and PostgreSQL RLS, pending tenants, resource syncing, user impersonation, maintenance mode, and `tenants:run`.
+These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy and PostgreSQL RLS, pending tenants, resource syncing, user impersonation, maintenance mode, `tenants:rollback`, and `tenants:run`.

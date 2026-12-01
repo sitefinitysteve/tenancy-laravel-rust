@@ -7,6 +7,7 @@ use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, Driver};
 
+use crate::framework::Seeder;
 use crate::tenancy::{Tenancy, tenant_url};
 use crate::tenant::Entry;
 use crate::testing::databases;
@@ -164,6 +165,11 @@ impl Tenancy {
             framework::migrate(db::connection(&connection)?, &self.migrations, starting).await
         })
         .await
+    }
+
+    /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
+    pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
+        scope::enter(self.bind_entry(tenant)?, framework::seed(seeder)).await
     }
 }
 

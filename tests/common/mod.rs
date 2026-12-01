@@ -148,6 +148,9 @@ pub fn configure() -> ApplicationBuilder {
         .with_routing(|routing, _| {
             routing.web(routes);
         })
+        .with_seeders(|seeders, _| {
+            seeders.discover(env!("CARGO_CRATE_NAME"));
+        })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
         })
@@ -202,12 +205,15 @@ fn routes(route: &mut Router) {
         route.get("/recall", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()
         });
-        route.get("/login", async |auth: Auth<User>| -> laravel::Result<String> {
-            let user = User::query().first_or_fail().await?;
-            auth.login(&user).await?;
+        route.get(
+            "/login",
+            async |auth: Auth<User>| -> laravel::Result<String> {
+                let user = User::query().first_or_fail().await?;
+                auth.login(&user).await?;
 
-            Ok(user.email)
-        });
+                Ok(user.email)
+            },
+        );
         route.get("/me", async |auth: Auth<User>| -> laravel::Result<String> {
             Ok(auth
                 .user()
@@ -315,6 +321,31 @@ impl Explode {
         })
         .await
     }
+}
+
+/// A job that touches tenant data and forgets `TenantAware`.
+#[derive(Queueable)]
+pub struct Forgetful;
+
+#[job]
+impl Forgetful {
+    async fn handle(self) -> laravel::Result<()> {
+        let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+        create!(Project {
+            name: format!("forgetful ran as {name}")
+        })
+        .await?;
+
+        Ok(())
+    }
+}
+
+/// What every tenant starts with.
+#[laravel::db::seeder(default)]
+pub async fn database() -> laravel::Result<()> {
+    create!(Project { name: "Welcome" }).await?;
+
+    Ok(())
 }
 
 /// Creates a tenant, with its database.

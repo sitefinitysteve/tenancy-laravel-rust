@@ -71,3 +71,13 @@ pub(crate) fn read_body_in_current_context(mut response: Response) -> Response {
 
     response
 }
+
+/// A seeder the application registered with `#[seeder]`.
+pub(crate) type Seeder = laravel_internals::db::__Seeder;
+
+/// Runs `seeder`, and the seeders it calls, in one transaction on the current connection.
+pub(crate) async fn seed(seeder: &'static Seeder) -> Result<()> {
+    laravel_internals::db::seeders::run((seeder.run)(), std::collections::BTreeSet::new(), None)
+        .await
+        .map(drop)
+}
