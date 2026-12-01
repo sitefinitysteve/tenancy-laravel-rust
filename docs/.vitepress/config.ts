@@ -28,6 +28,7 @@ export default defineConfig({
           { text: 'Migrations', link: '/guide/migrations' },
           { text: 'Queues', link: '/guide/queues' },
           { text: 'Cache', link: '/guide/cache' },
+          { text: 'Files and URLs', link: '/guide/files-and-urls' },
           { text: 'Console commands', link: '/guide/commands' },
         ],
       },

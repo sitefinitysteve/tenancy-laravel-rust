@@ -193,3 +193,39 @@ async fn a_cache_key_names_the_tenant(app: Application) -> laravel::Result<()> {
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_path_names_the_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+
+    app.get("/acme/dashboard")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("/nobody/dashboard").await.assert_not_found();
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_knows_its_urls_and_its_files(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let central = laravel::config().app.url.clone();
+    let (scheme, host) = central.split_once("://").expect("APP_URL has a scheme");
+
+    assert_eq!(
+        acme.url("/invoices/42"),
+        format!("{scheme}://acme.{host}/invoices/42")
+    );
+
+    assert_eq!(tenancy::storage::path("logo.png"), "logo.png");
+    assert_eq!(
+        acme.run(async { tenancy::storage::path("/logo.png") })
+            .await,
+        "tenants/acme/logo.png"
+    );
+
+    Ok(())
+}

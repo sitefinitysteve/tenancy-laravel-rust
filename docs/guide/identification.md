@@ -81,6 +81,18 @@ A request to a central domain with `X-Tenant: acme` then runs as `acme`, and a r
 Anyone can send any header. Identifying the tenant only chooses the database. Your routes still have to check that the caller is allowed to act for that tenant, such as by authenticating a token that belongs to it.
 :::
 
-## Not yet supported
+## A path that names the tenant
 
-Identifying a tenant by a path segment, such as `/acme/projects`, isn't implemented yet.
+To carry the tenant in the path, as in `/acme/projects`, add `IdentifyTenantByPath` to those routes yourself:
+
+```rust
+use tenancy::http::IdentifyTenantByPath;
+
+route.prefix("/{tenant}").middleware(IdentifyTenantByPath).group(|route| {
+    route.get("/projects", projects::index);
+});
+```
+
+The tenant is the first segment of the path, and a path that names no tenant gets a `404`. Handlers in the group receive `tenant` as their first route parameter.
+
+Every tenant shares your central domain this way, so they share its cookies. The session starts before route middleware runs, so it's kept in the central database, not the tenant's.

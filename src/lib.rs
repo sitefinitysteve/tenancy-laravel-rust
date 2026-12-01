@@ -11,6 +11,7 @@ pub mod http;
 mod provider;
 pub mod queue;
 mod scope;
+pub mod storage;
 mod tenancy;
 mod tenant;
 pub mod testing;

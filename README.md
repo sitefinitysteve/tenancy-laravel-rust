@@ -43,11 +43,12 @@ let projects = acme.run(async { Project::query().count().await }).await?;
 What works today:
 
 - A database per tenant, created and migrated from `database/migrations/tenant`
-- Requests identified by subdomain, by a tenant's own domain, or by a header, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
+- Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
 - `tenants:list` and `tenants:migrate` console commands
 - A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores
+- `tenant.url(..)` for links from jobs and commands, and `tenancy::storage::path` to keep tenants' files apart
 - Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
 
 Read the docs in [`docs/`](docs/), starting with [installation](docs/guide/installation.md). They also list [what isn't here yet](docs/guide/coming-from-stancl.md#not-here-yet).

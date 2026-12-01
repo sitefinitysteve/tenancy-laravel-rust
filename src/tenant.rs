@@ -67,6 +67,43 @@ pub trait Tenantable: Model {
         None
     }
 
+    /// The tenant's own domain, such as `projects.acme.com`, for a tenant that has one.
+    ///
+    /// [`url`](Self::url) builds the tenant's URLs on it.
+    fn domain(&self) -> Option<String> {
+        None
+    }
+
+    /// Returns the URL of `path` on the tenant's domain: its [own](Self::domain), or its subdomain
+    /// of your first central domain.
+    ///
+    /// Inside a tenant's request, Laravel's URL helpers already build URLs on the tenant's domain.
+    /// A job or a command has no request, so its URLs start with `APP_URL`. Use this there, such as
+    /// for a link in an email:
+    ///
+    /// ```ignore
+    /// let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
+    /// ```
+    fn url(&self, path: &str) -> String {
+        let config = laravel::config();
+        let app = &config.app.url;
+        let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme);
+        let host = self.domain().unwrap_or_else(|| {
+            let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
+            let port = crate::tenancy::port_of(app)
+                .map(|port| format!(":{port}"))
+                .unwrap_or_default();
+
+            format!(
+                "{}.{}{port}",
+                self.tenant_key(),
+                central.first().map(String::as_str).unwrap_or_default()
+            )
+        });
+
+        format!("{scheme}://{host}/{}", path.trim_start_matches('/'))
+    }
+
     /// Finds the tenant that owns `domain`, for a tenant with a domain of its own.
     ///
     /// Requests to a host that isn't one of your central domains, or a subdomain of one, are

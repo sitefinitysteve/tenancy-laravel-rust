@@ -12,7 +12,7 @@ use laravel::queue::{Queueable, job};
 use laravel::routing::Router;
 use laravel::time::Timestamp;
 use laravel::time::ToSpan;
-use tenancy::http::{RequireCentral, RequireTenant};
+use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant};
 use tenancy::queue::TenantAware;
 use tenancy::{TenancyServiceProvider, Tenantable};
 
@@ -132,6 +132,12 @@ fn routes(route: &mut Router) {
             Ok("Queued")
         });
     });
+    route
+        .prefix("/{tenant}")
+        .middleware(IdentifyTenantByPath)
+        .group(|route| {
+            route.get("/dashboard", async || tenancy::key().unwrap_or_default());
+        });
     route.middleware(RequireCentral).group(|route| {
         route.get("/pricing", async || "Pricing");
     });

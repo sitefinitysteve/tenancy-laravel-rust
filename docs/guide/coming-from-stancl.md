@@ -15,6 +15,9 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `InitializeTenancyBySubdomain` | `IdentifyTenant`, installed for you |
 | `InitializeTenancyByDomain` | [`Tenantable::find_by_domain`](/guide/identification#a-domain-of-the-tenants-own) |
 | `InitializeTenancyByRequestData` | [`TENANCY_HEADER`](/guide/identification#a-header-that-names-the-tenant) |
+| `InitializeTenancyByPath` | [`IdentifyTenantByPath`](/guide/identification#a-path-that-names-the-tenant) |
+| `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
+| `RootUrlBootstrapper` | [`tenant.url(..)`](/guide/files-and-urls#urls) |
 | `CacheTenancyBootstrapper` | The [database cache store](/guide/cache), or `tenancy::cache::key` |
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | The same directory |
@@ -39,4 +42,4 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 
 ## Not here yet
 
-These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy and PostgreSQL RLS, path identification, tenant-aware filesystem and URL generation, pending tenants, resource syncing, user impersonation, maintenance mode, and `tenants:run`.
+These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy and PostgreSQL RLS, pending tenants, resource syncing, user impersonation, maintenance mode, and `tenants:run`.

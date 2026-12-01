@@ -55,6 +55,42 @@ impl Middleware for IdentifyTenant {
     }
 }
 
+/// Identifies the request's tenant from the first segment of its path, as in `/acme/projects`.
+///
+/// Unlike [`IdentifyTenant`], this one is yours to add, to the routes that carry the tenant in
+/// their path:
+///
+/// ```ignore
+/// use tenancy::http::IdentifyTenantByPath;
+///
+/// route.prefix("/{tenant}").middleware(IdentifyTenantByPath).group(|route| {
+///     route.get("/projects", projects::index);
+/// });
+/// ```
+///
+/// A path that names no tenant gets a `404`. Every tenant shares your central domain this way, so
+/// they share its cookies, and the session, which starts before route middleware runs, is kept in
+/// the central database.
+#[derive(Debug, Clone, Copy)]
+pub struct IdentifyTenantByPath;
+
+impl Middleware for IdentifyTenantByPath {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        let tenancy = Tenancy::resolve().await;
+        let key = request
+            .path()
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or_default();
+        let Some(tenant) = (tenancy.catalog.find)(key.to_owned()).await? else {
+            return Err(laravel::abort(404));
+        };
+
+        Ok(scope::bind(tenancy.bind_entry(&tenant), next.run(request)).await)
+    }
+}
+
 /// Lets a request through only when it belongs to a tenant, and answers `404` otherwise.
 ///
 /// ```ignore

@@ -183,6 +183,17 @@ fn host_of(url: &str) -> &str {
         .map_or(host, |(host, _)| host)
 }
 
+/// The port of a URL such as `http://localhost:8000`, when it names one.
+pub(crate) fn port_of(url: &str) -> Option<&str> {
+    let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
+    let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
+
+    authority
+        .rsplit_once(':')
+        .map(|(_, port)| port)
+        .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
 pub(crate) fn is_key(key: &str) -> bool {
     !key.is_empty()
         && key.len() <= 48
