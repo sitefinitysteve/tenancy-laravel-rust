@@ -22,7 +22,7 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | The same directory |
 | Multi-database tenancy | `TENANCY_ISOLATION=database`, the default |
-| Single-database tenancy with PostgreSQL RLS, `BelongsToTenant`, `BelongsToPrimaryModel` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::belongs_to_tenant` |
+| Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::belongs_to_tenant` |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` |
 | `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
