@@ -1,0 +1,34 @@
+# Cache
+
+Whether tenants share cached values depends on where your cache keeps them.
+
+## The database store
+
+With `CACHE_STORE=database`, there's nothing to do. The store keeps its values in the `cache` table of the default connection, and inside a tenant's request, that's the tenant's database. Each tenant has a cache of its own, and so does the central application.
+
+Add the cache tables to your tenant migrations, the same way your application's own migration does:
+
+```rust
+// database/migrations/tenant/2026_12_01_000001_create_cache_table.rs
+laravel::cache::tables!();
+```
+
+Leave `DB_CACHE_CONNECTION` and `DB_CACHE_LOCK_CONNECTION` unset. Setting them sends every tenant's values to one database.
+
+## Stores every tenant shares
+
+Redis, and the other stores that aren't a database, hold one value for each key. Two tenants that cache `"report"` would share it. Put the tenant in the key with `tenancy::cache::key`:
+
+```rust
+use laravel::cache;
+
+let report: Option<Report> = cache::get(tenancy::cache::key("report")).await?;
+
+cache::put(tenancy::cache::key("report"), &report, 10.minutes()).await?;
+```
+
+Inside the `acme` tenant, the key is `tenant:acme:report`. In the central context, it's `report`, unchanged. Use it for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names in the same way.
+
+::: warning This one is on you
+Nothing stops a key without `tenancy::cache::key` from being shared between tenants on these stores. If every tenant must have a cache of its own without any code remembering to ask, use the database store.
+:::

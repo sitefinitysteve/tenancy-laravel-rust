@@ -1,4 +1,4 @@
-//! The two things this package needs that Laravel doesn't export to packages yet.
+//! The things this package needs that Laravel doesn't export to packages yet.
 //!
 //! Everything here reaches into `laravel-rust-database`, a crate Laravel marks as internal. That is
 //! why `Cargo.toml` pins the framework to one exact version. Nothing outside this module touches

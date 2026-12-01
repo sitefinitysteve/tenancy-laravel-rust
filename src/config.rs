@@ -18,6 +18,11 @@ pub struct TenancyConfig {
     #[env("TENANCY_CENTRAL_DOMAINS", separator = ",")]
     pub central_domains: Vec<String>,
 
+    /// A request header that names the tenant, such as `X-Tenant`, for API clients that call a
+    /// central domain. Without one, headers never identify a tenant.
+    #[env("TENANCY_HEADER")]
+    pub header: Option<String>,
+
     /// The most connections each tenant's pool may open. A tenant that's idle holds none.
     #[env("TENANCY_MAX_CONNECTIONS", default = 5)]
     pub max_connections: u32,

@@ -52,24 +52,11 @@ app.command("tenants:migrate").await.assert_successful();
 
 ## Tenant databases in tests
 
-::: warning Tenant databases aren't rolled back
-Laravel's `refresh_database` gives each test a copy of your central database and rolls the test's changes back. A tenant's database is a real database created during the test. Nothing rolls it back or removes it.
-:::
+Laravel's `refresh_database` gives each test a copy of your central database and rolls the test's changes back. A tenant's database is created while the test runs, so the package looks after those itself. In the `testing` environment:
 
-Until the package manages this for you, give each test a place of its own. With SQLite that's a temporary directory, since a tenant's file sits beside the central database's file:
+- Every test names its tenants' databases with a prefix of its own, such as `tenant_test_4821_3_acme`. Two tests that both create an `acme` tenant never share a database, so your tests can run in parallel.
+- The first tenant database a test run creates also drops the ones that earlier, finished runs left behind.
 
-```rust
-fn app() -> Application {
-    let directory = tempfile::tempdir().expect("a temporary directory").keep();
-    let url = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
+There's nothing to set up, and no cleanup to write. The databases of the most recent run stay until the next one, which is useful when you want to look at what a failing test left.
 
-    app::testing::configure().with_env("DATABASE_URL", url).create()
-}
-
-#[laravel::test(app = app)]
-async fn a_tenant_can_be_created(app: Application) -> laravel::Result<()> {
-    // ...
-}
-```
-
-With PostgreSQL or MySQL, give each test's tenants keys no other test uses, and drop their databases with `drop_database` when the test is done.
+The database user your tests connect as needs permission to create and drop databases, as it does for `refresh_database`.

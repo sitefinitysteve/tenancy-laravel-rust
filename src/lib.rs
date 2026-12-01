@@ -2,6 +2,7 @@
 //!
 //! A community package, inspired by Tenancy for Laravel. It isn't an official Laravel package.
 
+pub mod cache;
 mod commands;
 mod config;
 mod database;

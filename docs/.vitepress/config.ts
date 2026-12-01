@@ -27,6 +27,7 @@ export default defineConfig({
           { text: 'Tenant identification', link: '/guide/identification' },
           { text: 'Migrations', link: '/guide/migrations' },
           { text: 'Queues', link: '/guide/queues' },
+          { text: 'Cache', link: '/guide/cache' },
           { text: 'Console commands', link: '/guide/commands' },
         ],
       },

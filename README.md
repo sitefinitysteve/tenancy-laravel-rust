@@ -8,7 +8,7 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy with subdomain identification works and is tested with SQLite. PostgreSQL and MySQL support is written but has not been run against a real server yet.
+> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy works and is tested with SQLite and PostgreSQL 18. MySQL support is written but has not been run against a real server yet.
 
 ## What it looks like
 
@@ -43,11 +43,12 @@ let projects = acme.run(async { Project::query().count().await }).await?;
 What works today:
 
 - A database per tenant, created and migrated from `database/migrations/tenant`
-- Requests identified by subdomain, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
+- Requests identified by subdomain, by a tenant's own domain, or by a header, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
 - `tenants:list` and `tenants:migrate` console commands
-- A `for_tenant` helper for test requests
+- A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores
+- Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
 
 Read the docs in [`docs/`](docs/), starting with [installation](docs/guide/installation.md). They also list [what isn't here yet](docs/guide/coming-from-stancl.md#not-here-yet).
 

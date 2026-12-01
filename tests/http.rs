@@ -72,3 +72,124 @@ async fn a_subdomain_that_isnt_a_tenant_reaches_nothing(app: Application) -> lar
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_answers_at_a_domain_of_its_own(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+
+    app.get("/whoami")
+        .header("host", "acme.test")
+        .await
+        .assert_ok()
+        .assert_see("acme");
+    app.get("/whoami")
+        .header("host", "nobody.test")
+        .await
+        .assert_ok()
+        .assert_see("central");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_header_names_the_tenant_when_one_is_configured() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+
+        app.get("/whoami")
+            .header("x-tenant", "acme")
+            .await
+            .assert_ok()
+            .assert_see("acme");
+        app.get("/whoami")
+            .header("x-tenant", "nobody")
+            .await
+            .assert_not_found();
+        app.get("/whoami").await.assert_ok().assert_see("central");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_header_is_ignored_unless_one_is_configured(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+
+    app.get("/whoami")
+        .header("x-tenant", "acme")
+        .await
+        .assert_ok()
+        .assert_see("central");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_streamed_response_reads_the_tenants_database(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+
+    app.get("/projects.json")
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("Rocket");
+    app.get("/projects.txt")
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("Rocket")
+        .assert_see("as acme");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_database_cache_keeps_each_tenants_values_apart() -> laravel::Result<()> {
+    let app = common::configure_with([("CACHE_STORE", "database")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        app.get("/visits")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("1");
+        app.get("/visits")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("2");
+        app.get("/visits")
+            .for_tenant(&globex)
+            .await
+            .assert_ok()
+            .assert_see("1");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_cache_key_names_the_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    assert_eq!(tenancy::cache::key("report"), "report");
+    assert_eq!(
+        acme.run(async { tenancy::cache::key("report") }).await,
+        "tenant:acme:report"
+    );
+
+    Ok(())
+}

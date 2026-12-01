@@ -67,6 +67,26 @@ pub trait Tenantable: Model {
         None
     }
 
+    /// Finds the tenant that owns `domain`, for a tenant with a domain of its own.
+    ///
+    /// Requests to a host that isn't one of your central domains, or a subdomain of one, are
+    /// matched with this. By default no tenant has a domain of its own. Implement it for the way
+    /// you store domains, such as a column on the tenant:
+    ///
+    /// ```ignore
+    /// async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
+    ///     Tenant::query().filter(Tenant::domain.eq(domain)).first().await
+    /// }
+    /// ```
+    ///
+    /// The query runs on your central database. In production, add those domains to your
+    /// application's trusted hosts too, or Laravel rejects their requests before they get here.
+    fn find_by_domain(domain: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
+        let _ = domain;
+
+        async { Ok(None) }
+    }
+
     /// Runs `future` as this tenant: its queries, and its models', go to the tenant's database, its
     /// log lines carry the tenant's key, and the jobs it dispatches run as the tenant.
     ///
@@ -189,6 +209,7 @@ impl Entry {
 pub(crate) struct Catalog {
     pub model: &'static str,
     pub find: fn(String) -> Boxed<Option<Entry>>,
+    pub find_by_domain: fn(String) -> Boxed<Option<Entry>>,
     pub all: fn() -> Boxed<Vec<Entry>>,
 }
 
@@ -197,6 +218,13 @@ impl Catalog {
         Self {
             model: T::META.name,
             find: |key| Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(Entry::of)) }),
+            find_by_domain: |domain| {
+                Box::pin(async move {
+                    let tenant = scope::central(async { T::find_by_domain(&domain).await }).await?;
+
+                    Ok(tenant.as_ref().map(Entry::of))
+                })
+            },
             all: || {
                 Box::pin(async {
                     let tenants = scope::central(framework::all::<T>()).await?;

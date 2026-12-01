@@ -45,7 +45,7 @@ laravel migrate
 laravel tenants:migrate
 ```
 
-`tenants:migrate` runs the migrations each tenant hasn't run yet, four tenants at a time. One tenant's failure doesn't stop the others: each tenant's result is printed, and the command exits with status `1` if any failed.
+`tenants:migrate` runs the migrations each tenant hasn't run yet, four tenants at a time. A tenant whose database doesn't exist yet gets one first. One tenant's failure doesn't stop the others: each tenant's result is printed, and the command exits with status `1` if any failed.
 
 | Option | Does |
 | --- | --- |
