@@ -69,21 +69,22 @@ impl TenantAware {
             ));
         };
 
-        let output = scope::enter(tenancy.bind_entry(&tenant).await?, future).await;
+        scope::enter(tenancy.bind_entry(&tenant).await?, future).await
+    }
+}
+
+impl Middleware for TenantAware {
+    async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        let output = Self::run(next.run()).await;
         // Noted once the tenant's work is done, so the jobs it dispatched don't carry the note.
-        laravel::context::add_hidden(RAN, true);
+        // It names the job, because the next job of a chain starts with this job's values.
+        laravel::context::add_hidden(RAN, attempt.name());
 
         output
     }
 }
 
-impl Middleware for TenantAware {
-    async fn handle(self, _attempt: &Attempt, next: Next) -> laravel::Result<()> {
-        Self::run(next.run()).await
-    }
-}
-
-/// The hidden context value that says the job ran as its tenant.
+/// The hidden context value that names the job that ran as its tenant.
 const RAN: &str = "tenancy.ran";
 
 /// Warns about a job that a tenant dispatched and that then ran in the central context, which is
@@ -94,7 +95,7 @@ pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcess
     let Some(tenant) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
         return;
     };
-    if laravel::context::get_hidden::<bool>(RAN) != Some(true) {
+    if laravel::context::get_hidden::<String>(RAN).as_deref() != Some(event.job.name.as_str()) {
         tracing::warn!(
             job = %event.job.name,
             %tenant,

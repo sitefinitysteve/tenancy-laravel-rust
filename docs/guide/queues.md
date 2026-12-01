@@ -92,6 +92,17 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 }
 ```
 
+## Chains and batches
+
+A chain's `catch` callback and a batch's `then`, `catch`, and `finally` callbacks run without job middleware, like the `failed` hook, so they start in the central context. Wrap their tenant work in `TenantAware::run` too.
+
+## Debounced jobs
+
+Laravel keeps a debounced job's claim in your cache, under a key that doesn't name the tenant.
+
+- On a cache every tenant shares, such as Redis, two tenants that debounce the same job with the same `debounce_id` cancel each other's. Put the tenant in the ID: `tenancy::cache::key(&self.order_id)`.
+- With the database cache store, the claim is written to the tenant's database when the job is dispatched, and read from the central one when the worker picks it up, so debouncing doesn't take effect. Use a shared cache store for debounced jobs.
+
 ## Where the jobs table lives
 
 Workers look for jobs in your central database, so that's where a tenant's jobs wait. The provider points the database queue, its failed jobs, and its batches at your central connection, so there's nothing to set. Keep the queue's tables in your application's own migrations, not your tenant migrations.

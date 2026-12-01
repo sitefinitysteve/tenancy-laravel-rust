@@ -136,7 +136,11 @@ impl Tenancy {
         let created = if driver == Driver::Postgres && exists(&server, &database).await? {
             Ok(())
         } else {
-            server.query(AssertSqlSafe(sql)).statement().await.map(drop)
+            match server.query(AssertSqlSafe(sql)).statement().await {
+                // Another worker may have created it since the look.
+                Err(_) if driver == Driver::Postgres && exists(&server, &database).await? => Ok(()),
+                created => created.map(drop),
+            }
         };
         server.close().await;
 

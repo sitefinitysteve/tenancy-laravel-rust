@@ -321,6 +321,11 @@ async fn middleware_around_identification_are_central(app: Application) -> larav
         .assert_see("Rocket")
         .assert_header("x-audit", "key=None connection=central projects=[Central]");
 
+    // The job that middleware dispatched inside `tenancy::central` ran centrally, though the
+    // request's context still named the tenant.
+    assert_eq!(names().await?, ["Central", "ran as central"]);
+    assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
     Ok(())
 }
 
@@ -346,8 +351,12 @@ async fn a_session_stays_in_its_tenant(driver: &'static str) -> laravel::Result<
             .for_tenant(&globex)
             .await;
         assert_eq!(elsewhere.text(), "");
-        let central = app.get("/pricing").with_cookies_from(&remembered).await;
+        let central = app
+            .get("/central/recall")
+            .with_cookies_from(&remembered)
+            .await;
         central.assert_ok();
+        assert_eq!(central.text(), "");
 
         // Two tenants seeded alike: the same user ID, and the same password hash.
         let alice = acme
@@ -420,6 +429,13 @@ async fn a_session_can_be_kept_in_the_tenant_its_path_names(
         .with_cookies_from(&remembered)
         .await;
     assert_eq!(elsewhere.text(), "");
+    // Nor does it follow its cookie to a central route.
+    let central = app
+        .get("/central/recall")
+        .with_cookies_from(&remembered)
+        .await;
+    central.assert_ok();
+    assert_eq!(central.text(), "");
 
     Ok(())
 }
@@ -480,7 +496,14 @@ async fn a_header_cant_name_a_tenant_by_another_spelling() -> laravel::Result<()
         app.command("migrate --force").await.assert_successful();
         tenant("acme").await?;
 
-        for key in ["Acme", "acme ", "../acme", "acme/x", ""] {
+        // A row whose key breaks the rules exists, so only the rules keep the header from it.
+        create!(Tenant {
+            slug: "Loud",
+            name: "Loud"
+        })
+        .await?;
+
+        for key in ["Loud", "Acme", "acme ", "../acme", "acme/x", ""] {
             app.get("/whoami")
                 .header("x-tenant", key)
                 .await
@@ -576,6 +599,133 @@ async fn a_tenants_schema_is_all_its_connection_sees(app: Application) -> larave
     acme.drop_database().await?;
     let gone = acme.run(names()).await;
     assert!(gone.is_err());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn central_leaves_the_tenant_behind_from_anywhere(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    acme.run(async {
+        // On the central connection by hand, the context is still the tenant's.
+        db::using_connection("central", async {
+            tenancy::central(async {
+                assert_eq!(here(), central());
+                RecordTenant.dispatch().await.map(drop)
+            })
+            .await
+        })
+        .await
+    })
+    .await?;
+    // On another tenant's connection by hand, `central` still means central.
+    let place = db::using_connection("tenant_globex", tenancy::central(async { here() })).await;
+    drop(globex);
+
+    assert_eq!(place, central());
+    assert_eq!(names().await?, ["ran as central"]);
+    assert!(acme.run(names()).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenants_domain_cant_be_asked_for_another_tenants_path(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    tenant("globex").await?;
+
+    app.get("/globex/dashboard")
+        .for_tenant(&acme)
+        .await
+        .assert_not_found();
+    app.get("/acme/dashboard")
+        .for_tenant(&acme)
+        .await
+        .assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_host_with_a_trailing_dot_is_the_same_host(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let host = format!(
+        "{}.{}.",
+        acme.slug,
+        laravel::config()
+            .app
+            .url
+            .split_once("://")
+            .map_or("", |(_, host)| host)
+    );
+
+    app.get("/whoami")
+        .header("host", host)
+        .await
+        .assert_ok()
+        .assert_see("acme");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn no_tenant_can_be_given_the_central_database(app: Application) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // The harness names the central database after the test run there.
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    create!(Project { name: "Central" }).await?;
+
+    for (number, database) in ["db:central", "db:Central", "db:CENTRAL"]
+        .into_iter()
+        .enumerate()
+    {
+        let imposter = create!(Tenant {
+            slug: format!("imposter{number}"),
+            name: database
+        })
+        .await?;
+
+        assert!(imposter.create_database().await.is_err());
+        assert!(imposter.drop_database().await.is_err());
+        let ran = AssertUnwindSafe(imposter.run(names())).catch_unwind().await;
+        assert!(ran.is_err());
+    }
+
+    // The central database is still there, with its row.
+    assert_eq!(names().await?, ["Central"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_test_can_seed_a_tenants_session(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    // A seeded session says which tenant it belongs to, as a real one does.
+    let recalled = app
+        .get("/recall")
+        .with_session(serde_json::json!({ "_tenant": "acme", "secret": "seeded" }))
+        .for_tenant(&acme)
+        .await;
+    assert_eq!(recalled.text(), "seeded");
+
+    // One that doesn't say is taken for a session from somewhere else.
+    let replaced = app
+        .get("/recall")
+        .with_session(serde_json::json!({ "secret": "seeded" }))
+        .for_tenant(&acme)
+        .await;
+    assert_eq!(replaced.text(), "");
 
     Ok(())
 }

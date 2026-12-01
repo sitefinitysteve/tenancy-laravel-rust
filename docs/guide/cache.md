@@ -32,3 +32,14 @@ Inside the `acme` tenant, the key is `tenant:acme:report`. In the central contex
 ::: warning This one is on you
 Nothing stops a key without `tenancy::cache::key` from being shared between tenants on these stores. If every tenant must have a cache of its own without any code remembering to ask, use the database store.
 :::
+
+## What Laravel keeps in the cache for you
+
+Some of Laravel's own features keep their state in your default cache store, under keys that don't name the tenant. On a store every tenant shares, they're shared too:
+
+- **Password resets.** A reset token is kept under the user's ID. Where two tenants each have a user `1`, a token issued at one tenant is accepted at the other.
+- **Rate limits and debounced jobs**, unless you put the tenant in their keys.
+
+With the database store these are kept in each tenant's own database, so use it when tenants have users of their own.
+
+`laravel::cache::memo()` remembers what it reads for the rest of the request. A value a global middleware reads before the tenant is identified is the central one, and the tenant's handler gets it back. Don't read the memoized cache in a global middleware.

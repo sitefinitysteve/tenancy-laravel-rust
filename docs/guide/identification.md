@@ -104,6 +104,12 @@ The tenant is the route's `{tenant}` parameter, and a path that names no tenant 
 
 Put `IdentifyTenantByPath` ahead of any other middleware on those routes, such as `Authenticate`. Middleware that run before it run in the central context.
 
+A request to one tenant's domain for a path that names another tenant gets a `404`.
+
+::: warning Middleware in the `web` group run before the tenant is known
+The `web` group runs before route middleware, so with path identification it runs in the central context. A `web` middleware that reads the signed-in user, as an Inertia middleware that shares it does, reads the central user, and Laravel remembers that user for the rest of the request. When each tenant has users of its own, read the user in your handlers instead, or identify tenants by subdomain.
+:::
+
 ### Sessions with path identification
 
 Every tenant shares your central domain this way, so they share its cookie and its session, which is kept in the central database. A user who signs in at `/acme` is still signed in at `/globex`.
@@ -117,3 +123,5 @@ route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).grou
     route.get("/projects", projects::index);
 });
 ```
+
+Such a session is also refused on every route whose `{tenant}` parameter isn't its tenant, which includes your central routes. Keep the name `{tenant}` for the routes this middleware identifies, and call the parameter something else on central routes, such as `/admin/tenants/{account}`.

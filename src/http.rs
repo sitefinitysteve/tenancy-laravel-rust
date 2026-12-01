@@ -63,7 +63,8 @@ pub struct IdentifyTenant;
 impl Middleware for IdentifyTenant {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let tenancy = Tenancy::resolve().await;
-        let host = request.host().to_ascii_lowercase();
+        // `acme.example.com.` is the same host as `acme.example.com`.
+        let host = request.host().trim_end_matches('.').to_ascii_lowercase();
 
         // A central domain is central even when it's also a subdomain of another central domain,
         // so no tenant can take it over by having its first label as a key.
@@ -86,7 +87,7 @@ impl Middleware for IdentifyTenant {
             return Ok(next.run(request).await);
         };
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await)
+        scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await
     }
 }
 
@@ -119,7 +120,7 @@ impl Middleware for IdentifyTenantByPath {
             .ok_or_else(|| laravel::abort(404))?;
         let tenant = tenancy.find_or_404(&key).await?;
 
-        Ok(scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await)
+        scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await
     }
 }
 
@@ -169,6 +170,9 @@ const HOST_OWNER: &str = "_tenant";
 /// The session value that names the tenant whose path the session began under.
 const PATH_OWNER: &str = "_tenant_path";
 
+/// The session value every session has, which says nothing about where it began.
+const TOKEN: &str = "_token";
+
 /// Starts a new, empty session when the request's session belongs to another tenant than `owner`
 /// names, and names the current tenant there.
 fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
@@ -177,7 +181,8 @@ fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
     };
     let tenant = scope::key();
     if session.get::<String>(owner) != tenant {
-        if !session.all().is_empty() {
+        // A session that holds nothing yet has nothing to keep from anyone.
+        if session.all().keys().any(|key| key != TOKEN) {
             session.invalidate()?;
         }
         if let Some(tenant) = &tenant {
@@ -194,13 +199,28 @@ fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
 /// together. Without a check, a session that began at one tenant, with its login, would be
 /// honoured at another tenant, or at your central domain, by anyone who sends its cookie there.
 ///
-/// The provider adds this to the `web` group, after the session starts.
+/// The provider adds this to the `web` group, after the session starts and before the request
+/// forgery check, so one tenant's forgery token isn't accepted at another either.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct ScopeSessionsToDomain;
 
 impl Middleware for ScopeSessionsToDomain {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         scope_session(&request, HOST_OWNER)?;
+
+        // A session kept under one tenant's path, with [`ScopeSessions`], belongs to the routes
+        // under that path and nowhere else. This runs before the path's tenant is identified, so
+        // it goes by the route's `{tenant}` parameter, which is what identifies it.
+        if let Ok(session) = request.session()
+            && let Some(owner) = session.get::<String>(PATH_OWNER)
+        {
+            let named = request
+                .current_route()
+                .and_then(|route| route.param("tenant").map(str::to_owned));
+            if named.as_deref() != Some(owner.as_str()) {
+                session.invalidate()?;
+            }
+        }
 
         Ok(next.run(request).await)
     }

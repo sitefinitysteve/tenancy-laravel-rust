@@ -108,6 +108,9 @@ pub async fn migrate(
     /// Seed each tenant's database afterwards, with the default seeder.
     #[arg(long)]
     seed: bool,
+    /// Seed each tenant's database afterwards, with this seeder.
+    #[arg(long, value_name = "SEEDER")]
+    seeder: Option<String>,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -115,7 +118,9 @@ pub async fn migrate(
     seeders: Inject<Seeders>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let seeder = seed.then(|| seeders.find(None)).transpose()?;
+    let seeder = (seed || seeder.is_some())
+        .then(|| seeders.find(seeder.as_deref()))
+        .transpose()?;
     if !confirmed(force, console).await? {
         return Ok(1);
     }
@@ -153,6 +158,9 @@ pub async fn fresh(
     /// Seed each tenant's database afterwards, with the default seeder.
     #[arg(long)]
     seed: bool,
+    /// Seed each tenant's database afterwards, with this seeder.
+    #[arg(long, value_name = "SEEDER")]
+    seeder: Option<String>,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -160,7 +168,9 @@ pub async fn fresh(
     seeders: Inject<Seeders>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let seeder = seed.then(|| seeders.find(None)).transpose()?;
+    let seeder = (seed || seeder.is_some())
+        .then(|| seeders.find(seeder.as_deref()))
+        .transpose()?;
     if !confirmed(force, console).await? {
         return Ok(1);
     }

@@ -17,7 +17,9 @@ That holds through everything async code does:
 - **A panic, a timeout, or a dropped future** leaves nothing behind. The caller is back where it was.
 - **A response body read after the request**, such as a streamed export, is read on the tenant's database.
 
-**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key` and `tenancy::storage::path` panic there too, where they would otherwise return a name every tenant shares.
+**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key` and `tenancy::storage::path` panic there too, where they would otherwise return a name every tenant shares. `tenancy::key()` and `Tenant::current()` only answer a question, so there they answer `None`.
+
+**No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, and a tenant's schema can't be `public`. Creating, connecting to, and dropping a tenant's database all refuse.
 
 **A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
 
@@ -35,13 +37,18 @@ Laravel Rust has no hook for a package to do these for you. Each one links to th
 - **Name the tenant in keys on a shared cache.** Redis and the other stores that aren't a database hold one value for each key. See [Cache](/guide/cache).
 - **Give each tenant a directory on a shared disk.** See [Files and URLs](/guide/files-and-urls).
 - **Add `ScopeSessions` to path-identified routes** when each tenant has users of its own. See [Tenant identification](/guide/identification#sessions-with-path-identification).
+- **Use the database cache store when tenants have users of their own.** Laravel keeps password reset tokens in the cache under the user's ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
 - **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header identification](/guide/identification#a-header-that-names-the-tenant), where the caller names the tenant.
 
 ## Middleware around identification
 
-Your global middleware run around the middleware that identifies the tenant. Before the request reaches a tenant, and again once the response comes back, they're in the central context: `tenancy::key()` is `None` there, and queries go to the central database.
+Your global middleware run around the middleware that identifies the tenant. Before the request reaches a tenant, and again once the response comes back, they're on the central database, and `tenancy::key()` is `None` there.
 
-A value that such a middleware memoizes with `laravel::once` before the tenant is identified stays memoized for the rest of the request. Don't memoize anything read from the database in a global middleware.
+They still share the request's context with the tenant's part of the request, and three things follow:
+
+- **A job dispatched there still carries the request's tenant.** Wrap central work in `tenancy::central(..)`, which leaves the tenant behind entirely.
+- **Memoized values cross over.** A value memoized with `laravel::once`, or read through `laravel::cache::memo()`, before the tenant is identified is served to the tenant's handler, and one memoized by the tenant is served to the middleware afterwards. Don't memoize anything read from the database in a global middleware.
+- **Log lines there still name the tenant**, which is what you want from a request log.
 
 ## How it's tested
 

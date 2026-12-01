@@ -19,6 +19,7 @@ laravel tenants:migrate
 laravel tenants:migrate --tenant acme --tenant globex
 laravel tenants:migrate --concurrency 8
 laravel tenants:migrate --seed
+laravel tenants:migrate --seeder demo_projects
 ```
 
 ## `tenants:migrate-fresh`

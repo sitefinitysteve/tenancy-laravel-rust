@@ -44,7 +44,7 @@ impl Tenantable for Tenant {
 }
 ```
 
-The name is made of letters, digits, `-`, and `_`, is at most 63 characters long, and can't be your central database's name.
+The name is made of lowercase letters, digits, `-`, and `_`, is at most 63 characters long, and can't be your central database's name.
 
 A tenant's database lives on the same server as your central database, and is reached with the same credentials. With SQLite, its file sits beside your central database's file.
 

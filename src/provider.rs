@@ -6,6 +6,7 @@ use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::db::Migrations;
 use laravel::foundation::ServiceProvider;
+use laravel::http::middleware::PreventRequestForgery;
 
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
@@ -93,8 +94,14 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // Ahead of the session, so a tenant's session is read from the tenant's database.
         app.middleware().web(|web| {
             web.prepend(IdentifyTenant);
-            // After the session starts, so a session can't follow its cookie to another tenant.
+            // After the session starts, so a session can't follow its cookie to another tenant,
+            // and ahead of the request forgery check, so its forgery token can't either.
+            let forgery = web.contains::<PreventRequestForgery>();
+            web.remove::<PreventRequestForgery>();
             web.append(ScopeSessionsToDomain);
+            if forgery {
+                web.append(PreventRequestForgery::default());
+            }
         });
         app.middleware().api(|api| {
             api.prepend(IdentifyTenant);

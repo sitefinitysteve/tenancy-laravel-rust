@@ -45,6 +45,11 @@ pub fn remote_server() -> String {
 }
 
 impl Tenantable for Tenant {
+    /// A tenant named `db:<name>` keeps its data in the database `<name>`.
+    fn database(&self) -> Option<String> {
+        self.name.strip_prefix("db:").map(str::to_owned)
+    }
+
     fn is_down_for_maintenance(&self) -> bool {
         self.name == "Down"
     }
@@ -120,6 +125,8 @@ pub async fn audit(request: Request, next: Next) -> Response {
 
     let (key, connection) = here();
     let projects = names().await.unwrap_or_default().join(",");
+    // Work for the central application, done after a tenant's request.
+    let _ = tenancy::central(async { RecordTenant.dispatch().await.map(drop) }).await;
 
     response.with_header(
         "x-audit",
@@ -300,6 +307,9 @@ fn routes(route: &mut Router) {
     });
     route.middleware(RequireCentral).group(|route| {
         route.get("/pricing", async || "Pricing");
+        route.get("/central/recall", async |session: Session| {
+            session.get::<String>("secret").unwrap_or_default()
+        });
     });
 }
 

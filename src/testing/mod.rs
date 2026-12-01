@@ -31,14 +31,17 @@ pub mod prelude {
 
 /// Sends a test request to a tenant.
 pub trait ForTenant {
-    /// Sends the request to the tenant's subdomain of your first central domain, the way the
-    /// tenant's own browser would.
+    /// Sends the request to the tenant's own domain, or its subdomain of your first central
+    /// domain, the way the tenant's own browser would.
     #[must_use]
     fn for_tenant(self, tenant: &impl Tenantable) -> Self;
 }
 
 impl ForTenant for TestRequest {
     fn for_tenant(self, tenant: &impl Tenantable) -> Self {
+        if let Some(domain) = tenant.domain() {
+            return self.header("host", domain);
+        }
         let config = laravel::config();
         let central = central_domains(config.section::<TenancyConfig>())
             .into_iter()

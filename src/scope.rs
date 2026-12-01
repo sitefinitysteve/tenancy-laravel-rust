@@ -88,24 +88,23 @@ pub(crate) fn key_in(helper: &str) -> Option<String> {
 /// A request is identified this way: its context already belongs to it alone, and holds its
 /// session and cookies, which a new context wouldn't.
 ///
-/// # Panics
 ///
-/// Panics when the context is already bound to another tenant.
-pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> Response {
+/// # Errors
+///
+/// Returns a `404` when the request already runs as another tenant, as when a tenant's domain is
+/// asked for a path that names a different tenant.
+pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel::Result<Response> {
     let context = context("tenancy");
     let slot = framework::local::<Slot>(&context);
     let held = slot.0.get_or_init(|| Arc::new(bound.clone()));
-    assert!(
-        **held == bound,
-        "this request already runs as the tenant `{}`, so it can't also run as `{}`",
-        held.key,
-        bound.key,
-    );
+    if **held != bound {
+        return Err(laravel::abort(404));
+    }
 
     laravel::context::add(VALUE, &bound.key);
     laravel::context::add_hidden(HIDDEN, &bound.key);
 
-    db::using_connection(bound.connection, async {
+    let response = db::using_connection(bound.connection, async {
         let response = next.run(request).await;
 
         // The response's body can be read after this middleware returns, by code that's no longer
@@ -113,7 +112,9 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> Response
         // read, such as a streamed export, on the tenant's database.
         framework::read_body_in_current_context(response)
     })
-    .await
+    .await;
+
+    Ok(response)
 }
 
 /// Runs `future` as the tenant `bound`, in a context of its own.
@@ -154,20 +155,28 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
 /// The future runs in a context of its own, as [`Tenantable::run`](crate::Tenantable::run)
 /// describes. In the central context already, it runs as it is.
 ///
+/// A global middleware that works after the rest of the request has returned is on the central
+/// database, in the request's context, which still names the request's tenant to the jobs it
+/// dispatches. Wrap that work in `central` to leave the tenant behind entirely.
+///
 /// # Panics
 ///
 /// Panics outside the application.
 pub async fn central<F: Future>(future: F) -> F::Output {
     let context = context("tenancy::central()");
-    if current().is_none() {
+    let (mut logged, mut hidden) = framework::values(&context);
+    // Central already means no tenant anywhere: none bound to the context, none named in the
+    // values a dispatched job would carry, and queries going to the central database. Anything
+    // less, and the work moves to a context that has all three.
+    if held(&context).is_none() && !hidden.contains_key(HIDDEN) && on_central() {
         return future.await;
     }
 
     let fresh = framework::fresh(&context);
-    let (mut logged, mut hidden) = framework::values(&context);
     logged.remove(VALUE);
     hidden.remove(HIDDEN);
     framework::restore_values(&fresh, logged, hidden);
+    let central = laravel::config().database.default.clone();
 
-    fresh.scope(future).await
+    fresh.scope(db::using_connection(central, future)).await
 }

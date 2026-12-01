@@ -138,8 +138,22 @@ impl Tenancy {
                 500,
                 format!(
                     "`{name}` can't be the database of the tenant `{key}`: a database name is made of \
-                     letters, digits, `-`, and `_`, and is at most 63 characters long"
+                     lowercase letters, digits, `-`, and `_`, and is at most 63 characters long"
                 ),
+            ));
+        }
+        // Checked here, where creating, connecting to, and dropping a tenant's database all get
+        // the name, so none of them can be pointed at the central application's own data.
+        let reserved = match self.isolation()? {
+            Isolation::Schema => {
+                name == "public" || name == "information_schema" || name.starts_with("pg_")
+            }
+            _ => central_database(self.central_url()?) == name,
+        };
+        if reserved {
+            return Err(laravel::abort_with(
+                500,
+                format!("`{name}` holds the central application's data, so it can't be a tenant's"),
             ));
         }
 
@@ -254,6 +268,19 @@ impl Tenancy {
             let _ = self.role_checked.set(());
         }
         let connection = format!("tenant_{key}");
+        if laravel::config()
+            .database
+            .connections
+            .contains_key(&connection)
+        {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "the tenant `{key}` would use the connection `{connection}`, which your application \
+                     already configures: rename that connection"
+                ),
+            ));
+        }
         let place = (database, tenant.server.clone());
         let mut connected = self
             .connected
@@ -336,13 +363,28 @@ pub(crate) fn is_key(key: &str) -> bool {
 }
 
 /// Whether `name` can be a tenant's database. PostgreSQL cuts longer names short, which could make
-/// two tenants' names the same.
+/// two tenants' names the same, and some servers and file systems ignore the case of a name,
+/// which could do the same.
 pub(crate) fn is_database(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= 63
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+        && name.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+        })
+}
+
+/// The name of the database a URL points at, in lowercase: the last part of its path, without a
+/// SQLite file's extension.
+pub(crate) fn central_database(url: &str) -> String {
+    let location = url.split(['?', '#']).next().unwrap_or_default();
+    let name = location
+        .trim_end_matches('/')
+        .rsplit(['/', ':'])
+        .next()
+        .unwrap_or_default();
+    let name = name.strip_suffix(".sqlite").unwrap_or(name);
+
+    name.to_ascii_lowercase()
 }
 
 /// The central connection's URL, pointed at the database `database` instead.
@@ -399,7 +441,7 @@ pub(crate) fn quote(name: &str, quote: char) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_key, tenant_url};
+    use super::{central_database, is_database, is_key, tenant_url};
 
     #[test]
     fn a_tenant_url_points_at_the_tenants_database() {
@@ -444,5 +486,28 @@ mod tests {
         assert!(!is_key("acme.example"));
         assert!(!is_key("acme\"; DROP DATABASE central; --"));
         assert!(!is_key("../acme"));
+    }
+
+    #[test]
+    fn the_central_databases_name_is_found_however_its_url_is_written() {
+        for url in [
+            "sqlite://storage/central.sqlite?mode=rwc",
+            "sqlite:storage/central.sqlite",
+            "sqlite:/var/data/Central.sqlite",
+            "sqlite:central.sqlite",
+            "postgres://user:secret@localhost:5432/central",
+            "postgres://user:secret@localhost/central/",
+            "mysql://root@127.0.0.1:3306/CENTRAL?ssl-mode=disabled",
+        ] {
+            assert_eq!(central_database(url), "central", "{url}");
+        }
+    }
+
+    #[test]
+    fn a_database_name_has_no_capitals_to_be_confused_by() {
+        assert!(is_database("tenant_acme"));
+        assert!(!is_database("Tenant_Acme"));
+        assert!(!is_database("tenant acme"));
+        assert!(!is_database(&"a".repeat(64)));
     }
 }

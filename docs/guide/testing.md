@@ -60,3 +60,15 @@ Laravel's `refresh_database` gives each test a copy of your central database and
 There's nothing to set up, and no cleanup to write. The databases of the most recent run stay until the next one, which is useful when you want to look at what a failing test left.
 
 The database user your tests connect as needs permission to create and drop databases, as it does for `refresh_database`.
+
+## Seeding a tenant's session
+
+A session belongs to the tenant it began in, so a session you seed with `with_session` for a tenant's request has to say so, or the package replaces it with an empty one. Name the tenant under `_tenant`:
+
+```rust
+app.get("/projects")
+    .with_session(json!({ "_tenant": "acme", "locale": "fr" }))
+    .for_tenant(&acme)
+    .await
+    .assert_ok();
+```
