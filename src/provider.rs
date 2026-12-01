@@ -134,6 +134,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .migrations
             .validate()
             .map_err(|error| laravel::abort_with(500, format!("tenant {error}")))?;
+        tenancy.isolation()?;
         tenancy.connection_config("tenant")?;
 
         Ok(())

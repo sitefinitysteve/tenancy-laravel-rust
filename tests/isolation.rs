@@ -540,3 +540,44 @@ async fn a_handler_can_take_the_current_tenant(app: Application) -> laravel::Res
 
     Ok(())
 }
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test(app = common::create)]
+async fn a_tenants_schema_is_all_its_connection_sees(app: Application) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    async fn place() -> laravel::Result<(String, String)> {
+        let rows = db::manager()
+            .default_connection()?
+            .query("select current_database(), current_schema()")
+            .select()
+            .await?;
+        let row = rows.iter().next().expect("a row");
+
+        Ok((row.try_get(0)?, row.try_get(1)?))
+    }
+
+    let (central_database, central_schema) = place().await?;
+    let (database, schema) = acme.run(place()).await?;
+    // The tenant shares the central database, and has a schema of its own there.
+    assert_eq!(database, central_database);
+    assert_eq!(central_schema, "public");
+    assert!(schema.starts_with("tenant_test_") && schema.ends_with("_acme"));
+
+    // The central application's tables aren't on the tenant's search path, so a table name with
+    // no schema in front of it can't reach them.
+    let tenants = acme
+        .run(async { db::table("tenants").count().await })
+        .await;
+    assert!(tenants.is_err());
+
+    acme.drop_database().await?;
+    let gone = acme.run(names()).await;
+    assert!(gone.is_err());
+
+    Ok(())
+}

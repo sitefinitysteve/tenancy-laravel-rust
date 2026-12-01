@@ -9,7 +9,12 @@ use laravel::config::Section;
 /// ```
 #[derive(Debug, Clone, Section)]
 pub struct TenancyConfig {
-    /// What a tenant's database name starts with. The tenant's key follows it.
+    /// How tenants' data is kept apart: `database` for a database each, or `schema` for a schema
+    /// each inside your central PostgreSQL database.
+    #[env("TENANCY_ISOLATION", default = "database")]
+    pub isolation: String,
+
+    /// What a tenant's database or schema name starts with. The tenant's key follows it.
     #[env("TENANCY_DATABASE_PREFIX", default = "tenant_")]
     pub database_prefix: String,
 

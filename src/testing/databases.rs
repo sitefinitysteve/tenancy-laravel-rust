@@ -77,6 +77,22 @@ pub(crate) async fn sweep_server(server: &AnyConnection, configured: &str) -> Re
     Ok(())
 }
 
+/// Drops the test schemas in `central`'s database that finished test runs left behind.
+pub(crate) async fn sweep_schemas(central: &AnyConnection, configured: &str) -> Result<()> {
+    let list = "SELECT schema_name FROM information_schema.schemata";
+
+    for row in central.query(list).select().await?.iter() {
+        let name: String = row.try_get(0)?;
+        if is_stale(&name, configured) {
+            let name = name.replace('"', "\"\"");
+            let sql = format!("DROP SCHEMA IF EXISTS \"{name}\" CASCADE");
+            central.query(AssertSqlSafe(sql)).statement().await?;
+        }
+    }
+
+    Ok(())
+}
+
 /// Removes the SQLite test databases in `directory` that finished test runs left behind.
 pub(crate) fn sweep_directory(directory: &std::path::Path, configured: &str) {
     let Ok(entries) = std::fs::read_dir(directory) else {

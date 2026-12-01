@@ -4,11 +4,21 @@ use std::sync::{Mutex, PoisonError};
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::container::Inject;
+use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, Migrations};
 
 use crate::config::TenancyConfig;
 use crate::scope::Bound;
 use crate::tenant::{Catalog, Entry};
+
+/// How tenants' data is kept apart.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Isolation {
+    /// Each tenant has a database.
+    Database,
+    /// Each tenant has a schema in the central PostgreSQL database.
+    Schema,
+}
 
 /// The package's service: the application's tenants, and the database connection of each.
 pub struct Tenancy {
@@ -124,20 +134,59 @@ impl Tenancy {
         Ok(name)
     }
 
-    /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
-    /// database, with a pool of the tenant's own.
-    pub(crate) fn connection_config(&self, database: &str) -> Result<ConnectionConfig> {
-        let Source::Url(url) = &self.central.1.source else {
-            return Err(laravel::abort_with(
+    /// How the application keeps its tenants apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `TENANCY_ISOLATION` names no kind of isolation, or one the central
+    /// database can't provide.
+    pub(crate) fn isolation(&self) -> Result<Isolation> {
+        match self.config.isolation.trim().to_ascii_lowercase().as_str() {
+            "database" => Ok(Isolation::Database),
+            "schema" if self.central_url()?.starts_with("postgres") => Ok(Isolation::Schema),
+            "schema" => Err(laravel::abort_with(
+                500,
+                "`TENANCY_ISOLATION=schema` needs a PostgreSQL central database: \
+                 other databases have no schemas to give each tenant",
+            )),
+            other => Err(laravel::abort_with(
+                500,
+                format!("`TENANCY_ISOLATION` is `{other}`: it can be `database` or `schema`"),
+            )),
+        }
+    }
+
+    /// The central connection's URL, which each tenant's connection starts from.
+    pub(crate) fn central_url(&self) -> Result<&str> {
+        match &self.central.1.source {
+            Source::Url(url) => Ok(url),
+            _ => Err(laravel::abort_with(
                 500,
                 format!(
                     "the `{}` connection must be configured with a URL for tenants to connect",
                     self.central.0
                 ),
-            ));
-        };
+            )),
+        }
+    }
+
+    /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
+    /// database or schema, with a pool of the tenant's own.
+    pub(crate) fn connection_config(&self, database: &str) -> Result<ConnectionConfig> {
+        let url = self.central_url()?;
+        if self.isolation()? == Isolation::Schema {
+            let mut config = self.central.1.clone();
+            config.max_connections = self.config.max_connections;
+            config.read = None;
+            config.write = None;
+            // Every connection in the tenant's pool sees the tenant's schema and no other, so a
+            // table name with no schema in front of it can only be the tenant's.
+            let schema = format!("SET search_path TO {}", quote(database, '"'));
+
+            return Ok(config.initialize(AssertSqlSafe(schema)));
+        }
         let tenant = tenant_url(url, database)?;
-        if tenant == *url {
+        if tenant == url {
             return Err(laravel::abort_with(
                 500,
                 format!("`{database}` is the central database, so it can't be a tenant's too"),
@@ -296,6 +345,13 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         Some(query) => format!("{location}?{query}"),
         None => location,
     })
+}
+
+/// Quotes `name` as an identifier.
+pub(crate) fn quote(name: &str, quote: char) -> String {
+    let doubled = name.replace(quote, &format!("{quote}{quote}"));
+
+    format!("{quote}{doubled}{quote}")
 }
 
 #[cfg(test)]

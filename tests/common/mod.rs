@@ -127,8 +127,13 @@ pub fn configure_with<const N: usize>(envs: [(&'static str, &'static str); N]) -
         TESTS.fetch_add(1, Ordering::Relaxed)
     );
 
+    // `TENANCY_TEST_ISOLATION=schema` runs the tests with a schema for each tenant.
+    let isolation =
+        std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_else(|_| "database".to_owned());
+
     configure()
         .with_envs(envs)
+        .with_env("TENANCY_ISOLATION", isolation)
         .with_env(
             "DATABASE_URL",
             format!("{}/{name}", server.trim_end_matches('/')),

@@ -8,21 +8,12 @@ use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, Driver};
 
 use crate::framework::Seeder;
-use crate::tenancy::{Tenancy, tenant_url};
+use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
 use crate::tenant::Entry;
 use crate::testing::databases;
 use crate::{framework, scope};
 
 impl Tenancy {
-    fn central_url(&self) -> &str {
-        match &self.central.1.source {
-            Source::Url(url) => url,
-            _ => unreachable!(
-                "the provider checks the central connection has a URL when the application boots"
-            ),
-        }
-    }
-
     /// A connection to the central database's server that isn't to any tenant's database, for the
     /// statements that create and drop one.
     fn server(&self, driver: Driver) -> Result<AnyConnection> {
@@ -32,7 +23,7 @@ impl Tenancy {
             Driver::MySql | Driver::MariaDb => "information_schema",
             Driver::Sqlite => unreachable!("SQLite has no server"),
         };
-        let mut server = ConnectionConfig::new(tenant_url(self.central_url(), database)?);
+        let mut server = ConnectionConfig::new(tenant_url(self.central_url()?, database)?);
         server.max_connections = 1;
 
         db::manager().connect(server)
@@ -49,7 +40,7 @@ impl Tenancy {
             return Ok(());
         };
         if driver == Driver::Sqlite {
-            let url = tenant_url(self.central_url(), "tenant")?;
+            let url = tenant_url(self.central_url()?, "tenant")?;
             let path = url.split('?').next().unwrap_or_default();
             let path = path.strip_prefix("sqlite://").unwrap_or(path);
             if let Some(directory) = laravel::config().app.base_path.join(path).parent() {
@@ -66,9 +57,37 @@ impl Tenancy {
         swept
     }
 
-    /// Creates the tenant's database. A database that already exists is left as it is.
+    /// A connection of its own to the central database, for the statements that create and drop
+    /// a schema. They mustn't join a transaction the caller has open on the central connection,
+    /// which the tenant's own connection couldn't see into.
+    fn schemas(&self) -> Result<AnyConnection> {
+        let mut central = self.central.1.clone();
+        central.max_connections = 1;
+        central.read = None;
+        central.write = None;
+
+        db::manager().connect(central)
+    }
+
+    /// Creates the tenant's database, or its schema. One that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        if self.isolation()? == Isolation::Schema {
+            let central = self.schemas()?;
+            let swept = self.sweep.lock().unwrap_or_else(PoisonError::into_inner).take();
+            let created = async {
+                if let Some(configured) = swept {
+                    databases::sweep_schemas(&central, &configured).await?;
+                }
+                let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&database, '"'));
+
+                central.query(AssertSqlSafe(sql)).statement().await.map(drop)
+            }
+            .await;
+            central.close().await;
+
+            return created;
+        }
         let driver = db::connection(&self.central.0)?.driver();
         self.sweep(driver).await?;
 
@@ -112,13 +131,20 @@ impl Tenancy {
     /// Drops the tenant's database, and closes the application's connections to it first.
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        let central = db::connection(&self.central.0)?;
-        let driver = central.driver();
         self.disconnect(&tenant.key);
+        if self.isolation()? == Isolation::Schema {
+            let central = self.schemas()?;
+            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", quote(&database, '"'));
+            let dropped = central.query(AssertSqlSafe(sql)).statement().await.map(drop);
+            central.close().await;
+
+            return dropped;
+        }
+        let driver = db::connection(&self.central.0)?.driver();
 
         let sql = match driver {
             Driver::Sqlite => {
-                let url = tenant_url(self.central_url(), &database)?;
+                let url = tenant_url(self.central_url()?, &database)?;
                 let path = url.split('?').next().unwrap_or_default();
                 let path = path.strip_prefix("sqlite://").unwrap_or(path);
                 let file = laravel::config().app.base_path.join(path);
@@ -179,10 +205,4 @@ async fn exists(server: &AnyConnection, database: &str) -> Result<bool> {
     let rows = server.query(AssertSqlSafe(sql)).select().await?;
 
     Ok(!rows.is_empty())
-}
-
-fn quote(name: &str, quote: char) -> String {
-    let doubled = name.replace(quote, &format!("{quote}{quote}"));
-
-    format!("{quote}{doubled}{quote}")
 }
