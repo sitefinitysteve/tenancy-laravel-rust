@@ -8,7 +8,48 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Work in progress. Laravel Rust is in beta and this package does not have a usable release yet. The repository currently holds the project skeleton, the docs site, and the stock application the package is tested against.
+> Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). Multi-database tenancy with subdomain identification works and is tested with SQLite. PostgreSQL and MySQL support is written but has not been run against a real server yet.
+
+## What it looks like
+
+```rust
+// src/app.rs
+providers.add(
+    TenancyServiceProvider::<Tenant>::new()
+        .migrations(laravel::db::migrations!("database/migrations/tenant")),
+);
+```
+
+```rust
+// Your tenants are rows of your own model.
+#[model(connection = "postgres", route_key = "slug")]
+pub struct Tenant {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+}
+
+impl Tenantable for Tenant {}
+```
+
+```rust
+let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
+acme.create_database().await?;
+
+// A request to acme.example.com already runs as acme. Anywhere else:
+let projects = acme.run(async { Project::query().count().await }).await?;
+```
+
+What works today:
+
+- A database per tenant, created and migrated from `database/migrations/tenant`
+- Requests identified by subdomain, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware
+- `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
+- Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
+- `tenants:list` and `tenants:migrate` console commands
+- A `for_tenant` helper for test requests
+
+Read the docs in [`docs/`](docs/), starting with [installation](docs/guide/installation.md). They also list [what isn't here yet](docs/guide/coming-from-stancl.md#not-here-yet).
 
 ## Where the ideas come from
 
@@ -20,10 +61,10 @@ It is not a port. A PHP process handles one request at a time, so Tenancy for La
 
 | Path | What it is |
 | --- | --- |
+| `src/` | The package. |
+| `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | A stock application made with `laravel new example-app --rust`. The package is installed into it to prove it works in a real app. |
-
-The package's own source will live at the repository root.
+| `example-app/` | A stock application made with `laravel new example-app --rust`. The package is not installed into it yet. |
 
 ## License
 

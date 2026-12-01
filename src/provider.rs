@@ -65,6 +65,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let central = config.database.connections.get(&name).cloned();
         let settings = config.section::<TenancyConfig>().clone();
 
+        app.discover(env!("CARGO_CRATE_NAME"));
+
         // Ahead of the session, so a tenant's session is read from the tenant's database.
         app.middleware().web(|web| {
             web.prepend(IdentifyTenant);

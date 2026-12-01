@@ -2,11 +2,13 @@
 //!
 //! A community package, inspired by Tenancy for Laravel. It isn't an official Laravel package.
 
+mod commands;
 mod config;
 mod database;
 mod framework;
 pub mod http;
 mod provider;
+pub mod queue;
 mod scope;
 mod tenancy;
 mod tenant;

@@ -14,6 +14,10 @@ use crate::framework;
 /// The context value that names the tenant in logs and travels with queued jobs.
 pub(crate) const VALUE: &str = "tenant";
 
+/// The hidden context value a queued job reads its tenant from. Unlike [`VALUE`], which is there
+/// to be read in logs, nothing else has a reason to write this one.
+pub(crate) const HIDDEN: &str = "tenancy.tenant";
+
 /// The tenant a context is bound to, and the database connection its queries use.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Bound {
@@ -73,6 +77,7 @@ pub(crate) async fn bind<F: Future>(bound: Bound, future: F) -> F::Output {
     );
 
     laravel::context::add(VALUE, &bound.key);
+    laravel::context::add_hidden(HIDDEN, &bound.key);
 
     db::using_connection(bound.connection, future).await
 }
@@ -88,8 +93,9 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
     }
 
     let fresh = framework::fresh(&context);
-    let (mut logged, hidden) = framework::values(&context);
+    let (mut logged, mut hidden) = framework::values(&context);
     logged.insert(VALUE.to_owned(), bound.key.clone().into());
+    hidden.insert(HIDDEN.to_owned(), bound.key.clone().into());
     framework::restore_values(&fresh, logged, hidden);
 
     let connection = bound.connection.clone();
@@ -119,8 +125,9 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     }
 
     let fresh = framework::fresh(&context);
-    let (mut logged, hidden) = framework::values(&context);
+    let (mut logged, mut hidden) = framework::values(&context);
     logged.remove(VALUE);
+    hidden.remove(HIDDEN);
     framework::restore_values(&fresh, logged, hidden);
 
     fresh.scope(future).await

@@ -75,7 +75,10 @@ impl Tenancy {
 
     /// The name of the tenant's database.
     pub(crate) fn database(&self, key: &str, database: Option<&str>) -> String {
-        database.map_or_else(|| format!("{}{key}", self.config.database_prefix), str::to_owned)
+        database.map_or_else(
+            || format!("{}{key}", self.config.database_prefix),
+            str::to_owned,
+        )
     }
 
     /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
@@ -114,7 +117,10 @@ impl Tenancy {
         );
         let key = &key.to_ascii_lowercase();
         let connection = format!("tenant_{key}");
-        let mut connected = self.connected.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if !connected.contains(&connection) {
             let config = self
                 .connection_config(&self.database(key, database))
@@ -164,7 +170,9 @@ pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
 fn host_of(url: &str) -> &str {
     let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
-    let host = authority.rsplit_once('@').map_or(authority, |(_, host)| host);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
 
     host.rsplit_once(':')
         .filter(|(_, port)| port.bytes().all(|byte| byte.is_ascii_digit()))
@@ -203,9 +211,14 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         }
     } else {
         let Some((scheme, rest)) = location.split_once("://") else {
-            return Err(laravel::abort_with(500, "the central database URL has no scheme"));
+            return Err(laravel::abort_with(
+                500,
+                "the central database URL has no scheme",
+            ));
         };
-        let authority = rest.split_once('/').map_or(rest, |(authority, _)| authority);
+        let authority = rest
+            .split_once('/')
+            .map_or(rest, |(authority, _)| authority);
 
         format!("{scheme}://{authority}/{database}")
     };
@@ -224,12 +237,30 @@ mod tests {
     fn a_tenant_url_points_at_the_tenants_database() {
         let url = |url| tenant_url(url, "tenant_acme").unwrap();
 
-        assert_eq!(url("postgres://app:secret@db.internal:5432/laravel"), "postgres://app:secret@db.internal:5432/tenant_acme");
-        assert_eq!(url("postgres://postgres@127.0.0.1/laravel?sslmode=require"), "postgres://postgres@127.0.0.1/tenant_acme?sslmode=require");
-        assert_eq!(url("mysql://root@127.0.0.1"), "mysql://root@127.0.0.1/tenant_acme");
-        assert_eq!(url("sqlite://storage/app/database.sqlite?mode=rwc"), "sqlite://storage/app/tenant_acme.sqlite?mode=rwc");
-        assert_eq!(url("sqlite:///var/data/central.sqlite"), "sqlite:///var/data/tenant_acme.sqlite");
-        assert_eq!(url("sqlite://database.sqlite"), "sqlite://tenant_acme.sqlite");
+        assert_eq!(
+            url("postgres://app:secret@db.internal:5432/laravel"),
+            "postgres://app:secret@db.internal:5432/tenant_acme"
+        );
+        assert_eq!(
+            url("postgres://postgres@127.0.0.1/laravel?sslmode=require"),
+            "postgres://postgres@127.0.0.1/tenant_acme?sslmode=require"
+        );
+        assert_eq!(
+            url("mysql://root@127.0.0.1"),
+            "mysql://root@127.0.0.1/tenant_acme"
+        );
+        assert_eq!(
+            url("sqlite://storage/app/database.sqlite?mode=rwc"),
+            "sqlite://storage/app/tenant_acme.sqlite?mode=rwc"
+        );
+        assert_eq!(
+            url("sqlite:///var/data/central.sqlite"),
+            "sqlite:///var/data/tenant_acme.sqlite"
+        );
+        assert_eq!(
+            url("sqlite://database.sqlite"),
+            "sqlite://tenant_acme.sqlite"
+        );
     }
 
     #[test]

@@ -42,14 +42,12 @@ pub(crate) async fn migrate(
     migrations: &Migrations,
     starting: impl FnMut(&str),
 ) -> Result<usize> {
-    Migrator { connection, migrations }.migrate(starting).await
-}
-
-/// Returns the names of the migrations that have run on `connection`.
-pub(crate) async fn ran(connection: AnyConnection, migrations: &Migrations) -> Result<Vec<String>> {
-    let ran = Migrator { connection, migrations }.ran().await?;
-
-    Ok(ran.into_iter().map(|ran| ran.name).collect())
+    Migrator {
+        connection,
+        migrations,
+    }
+    .migrate(starting)
+    .await
 }
 
 /// Finds the `M` whose route key is `key`.

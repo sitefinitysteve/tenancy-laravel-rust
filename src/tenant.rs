@@ -42,7 +42,12 @@ pub trait Tenantable: Model {
             .columns
             .iter()
             .find(|field| field.name == column)
-            .unwrap_or_else(|| panic!("`{}` has no `{column}` column to use as its tenant key", Self::META.name));
+            .unwrap_or_else(|| {
+                panic!(
+                    "`{}` has no `{column}` column to use as its tenant key",
+                    Self::META.name
+                )
+            });
 
         match (field.value)(self) {
             Value::Text(Some(key)) => key.into_owned(),
@@ -183,7 +188,6 @@ impl Entry {
 #[derive(Clone, Copy)]
 pub(crate) struct Catalog {
     pub model: &'static str,
-    pub connection: Option<&'static str>,
     pub find: fn(String) -> Boxed<Option<Entry>>,
     pub all: fn() -> Boxed<Vec<Entry>>,
 }
@@ -192,10 +196,7 @@ impl Catalog {
     pub fn of<T: Tenantable>() -> Self {
         Self {
             model: T::META.name,
-            connection: T::META.connection,
-            find: |key| {
-                Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(Entry::of)) })
-            },
+            find: |key| Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(Entry::of)) }),
             all: || {
                 Box::pin(async {
                     let tenants = scope::central(framework::all::<T>()).await?;

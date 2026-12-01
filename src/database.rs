@@ -13,7 +13,9 @@ impl Tenancy {
     fn central_url(&self) -> &str {
         match &self.central.1.source {
             Source::Url(url) => url,
-            _ => unreachable!("the provider checks the central connection has a URL when the application boots"),
+            _ => unreachable!(
+                "the provider checks the central connection has a URL when the application boots"
+            ),
         }
     }
 
@@ -44,7 +46,11 @@ impl Tenancy {
                 if let Source::Url(url) = &mut config.source
                     && !url.contains("mode=")
                 {
-                    url.push_str(if url.contains('?') { "&mode=rwc" } else { "?mode=rwc" });
+                    url.push_str(if url.contains('?') {
+                        "&mode=rwc"
+                    } else {
+                        "?mode=rwc"
+                    });
                 }
                 let connection = db::manager().connect(config)?;
                 let created = connection.query("SELECT 1").statement().await.map(drop);
@@ -53,7 +59,9 @@ impl Tenancy {
                 return created;
             }
             Driver::Postgres => format!("CREATE DATABASE {}", quote(&database, '"')),
-            Driver::MySql | Driver::MariaDb => format!("CREATE DATABASE IF NOT EXISTS {}", quote(&database, '`')),
+            Driver::MySql | Driver::MariaDb => {
+                format!("CREATE DATABASE IF NOT EXISTS {}", quote(&database, '`'))
+            }
         };
 
         let server = self.server(driver)?;
@@ -87,15 +95,22 @@ impl Tenancy {
                     let mut file = file.clone().into_os_string();
                     file.push(suffix);
                     match std::fs::remove_file(&file) {
-                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error.into()),
+                        Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
+                            return Err(error.into());
+                        }
                         _ => {}
                     }
                 }
 
                 return Ok(());
             }
-            Driver::Postgres => format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", quote(&database, '"')),
-            Driver::MySql | Driver::MariaDb => format!("DROP DATABASE IF EXISTS {}", quote(&database, '`')),
+            Driver::Postgres => format!(
+                "DROP DATABASE IF EXISTS {} WITH (FORCE)",
+                quote(&database, '"')
+            ),
+            Driver::MySql | Driver::MariaDb => {
+                format!("DROP DATABASE IF EXISTS {}", quote(&database, '`'))
+            }
         };
 
         let server = self.server(driver)?;
@@ -107,7 +122,11 @@ impl Tenancy {
 
     /// Runs the tenant migrations that haven't run on the tenant's database yet, as the tenant, and
     /// returns how many ran.
-    pub(crate) async fn migrate(&self, tenant: &Entry, starting: impl FnMut(&str) + Send) -> Result<usize> {
+    pub(crate) async fn migrate(
+        &self,
+        tenant: &Entry,
+        starting: impl FnMut(&str) + Send,
+    ) -> Result<usize> {
         let bound = self.bind_entry(tenant);
         let connection = bound.connection.clone();
 
@@ -115,13 +134,6 @@ impl Tenancy {
             framework::migrate(db::connection(&connection)?, &self.migrations, starting).await
         })
         .await
-    }
-
-    /// Returns the names of the tenant migrations that have run on the tenant's database.
-    pub(crate) async fn migrated(&self, tenant: &Entry) -> Result<Vec<String>> {
-        let bound = self.bind_entry(tenant);
-
-        framework::ran(db::connection(&bound.connection)?, &self.migrations).await
     }
 }
 

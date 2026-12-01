@@ -1,0 +1,41 @@
+# Coming from Tenancy for Laravel
+
+If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps what you know onto this package, and says where the two differ on purpose.
+
+## What maps across
+
+| Tenancy for Laravel | Here |
+| --- | --- |
+| `$tenant->run(fn () => ...)` | `tenant.run(async { ... }).await` |
+| `tenancy()->central(fn () => ...)` | `tenancy::central(async { ... }).await` |
+| `tenant()` / `Tenant::current()` | `Tenant::current().await?` |
+| `tenant('id')` | `tenancy::key()` |
+| The `Tenant` base model | Your own model, with `impl Tenantable` |
+| `CentralConnection` trait | `#[model(connection = "..")]` |
+| `InitializeTenancyBySubdomain` | `IdentifyTenant`, installed for you |
+| `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
+| `database/migrations/tenant` | The same directory |
+| `tenants:migrate`, `tenants:list` | The same commands |
+| `tenants:migrate -p` | `tenants:migrate --concurrency N` |
+| `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
+| `Jobs\DeleteDatabase` | `tenant.drop_database()` |
+
+## What's different
+
+**There's no `tenancy()->initialize()` and no `end()`.** A PHP process handles one request at a time, so it can switch the whole application to a tenant and switch it back. A Laravel Rust server handles many requests at once on the same threads, so a switch would be visible to all of them. Here a tenant is a scope around a piece of work, and the scope ends when the work does.
+
+**There are no bootstrappers.** Bootstrappers exist to change shared state when tenancy starts and change it back when it ends. Without the switch, there's nothing to bootstrap. The database connection follows the scope, and log lines carry the tenant because Laravel's context does.
+
+**Tenants have no `data` column.** Your tenant model is an ordinary model, with ordinary typed columns.
+
+**Creating a tenant doesn't create its database.** There's no event pipeline behind your model. You call `create_database` when you want it to happen.
+
+**Early identification isn't a setting.** It exists in PHP because a controller's constructor can run before route middleware. Handlers here are functions, so that problem doesn't arise. The one ordering that matters, identifying the tenant before the session starts, is handled by where the provider installs the middleware.
+
+**Queued jobs opt in.** `QueueTenancyBootstrapper` makes every job tenant-aware. Laravel Rust has no hook for a package to do that, so each job that needs it declares the [`TenantAware`](/guide/queues) middleware.
+
+## Not here yet
+
+These parts of Tenancy for Laravel have no counterpart yet: single-database tenancy and PostgreSQL RLS, domain, path, and request data identification, tenant-aware cache, filesystem, and URL generation, pending tenants, resource syncing, user impersonation, maintenance mode, and `tenants:run`.
+
+Until the cache is tenant-aware, give cache keys a tenant prefix yourself, such as `format!("{}:report", tenancy::key().unwrap_or_default())`. Without one, two tenants that cache the same key share the value.
