@@ -1,14 +1,21 @@
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
+use tenancy::TenancyServiceProvider;
 
 use crate::http::middleware::{HandleInertiaRequests, example_middleware};
-use crate::models::User;
+use crate::models::{Tenant, User};
 use crate::routes;
 
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .with_migrations(laravel::db::migrations!("database/migrations"))
         .with_schema(laravel::db::schema!("database/schema"))
+        .with_providers(|providers| {
+            providers.add(
+                TenancyServiceProvider::<Tenant>::new()
+                    .migrations(laravel::db::migrations!("database/migrations/tenant")),
+            );
+        })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();
         })

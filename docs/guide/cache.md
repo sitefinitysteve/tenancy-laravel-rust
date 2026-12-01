@@ -22,9 +22,9 @@ Redis, and the other stores that aren't a database, hold one value for each key.
 ```rust
 use laravel::cache;
 
-let report: Option<Report> = cache::get(tenancy::cache::key("report")).await?;
+let key = tenancy::cache::key("report");
 
-cache::put(tenancy::cache::key("report"), &report, 10.minutes()).await?;
+let report: Option<Report> = cache::get(&key).await?;
 ```
 
 Inside the `acme` tenant, the key is `tenant:acme:report`. In the central context, it's `report`, unchanged. Use it for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names in the same way.

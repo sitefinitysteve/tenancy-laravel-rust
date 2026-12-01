@@ -11,7 +11,7 @@ use crate::scope;
 /// ```ignore
 /// use laravel::cache;
 ///
-/// let report: Option<Report> = cache::get(tenancy::cache::key("report")).await?;
+/// let report: Option<Report> = cache::get(&tenancy::cache::key("report")).await?;
 /// ```
 ///
 /// The `database` store doesn't need this: it keeps each tenant's values in that tenant's own

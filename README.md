@@ -65,7 +65,7 @@ It is not a port. A PHP process handles one request at a time, so Tenancy for La
 | `src/` | The package. |
 | `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | A stock application made with `laravel new example-app --rust`. The package is not installed into it yet. |
+| `example-app/` | A stock application made with `laravel new example-app --rust`, with the package installed: a `Tenant` model, a tenant migration, a tenant route, a `tenants:create` command, and a test. |
 
 ## License
 

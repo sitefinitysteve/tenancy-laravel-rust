@@ -1,4 +1,5 @@
 mod inspire;
+mod tenants;
 
 use laravel::schedule::{self, Schedule};
 
