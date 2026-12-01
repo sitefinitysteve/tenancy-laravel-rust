@@ -39,11 +39,11 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 - **Your models don't change.** `Project` needs no `tenant_id` field. `Project::query().get()` returns the current tenant's projects, with no `where` clause, and `create!(Project { .. })` fills the column in.
 - **The rule is the database's, not your code's.** A query that forgets the tenant can't see another tenant's rows, and neither can raw SQL. A tenant can't update or delete another tenant's rows, insert a row as another tenant, or move a row to one.
-- **The central context sees every tenant's rows**, which is what an admin screen or a report needs. It can't insert one: a row with no tenant would belong to nobody. To write a tenant's rows from the central context, use `tenant.run(..)`.
+- **The central context sees every tenant's rows**, which is what an admin screen or a report needs. It can delete them, and it can't insert or change one: a row with no tenant would belong to nobody. To write a tenant's rows from the central context, use `tenant.run(..)`.
 
 These migrations are your application's ordinary ones, run with `migrate`. There's no `database/migrations/tenant` directory, and `tenants:migrate` has nothing to do. Don't pass `.migrations(..)` to the provider.
 
-`tenant.create_database()` creates nothing here. It checks the tenant's key, and that row-level security applies. `tenant.drop_database()` deletes the tenant's rows from every table that belongs to tenants.
+`tenant.create_database()` creates nothing here. It checks the tenant's key, and that row-level security applies. `tenant.drop_database()` deletes the tenant's rows from every table that belongs to tenants, in an order that respects the foreign keys between them.
 
 ::: danger Connect as an ordinary role
 PostgreSQL doesn't apply row-level security to a superuser, or to a role with `BYPASSRLS`. With either, every tenant would see every row. The package checks the role before any tenant runs and refuses with an error, so this fails loudly. Give your application a role of its own, as you would in production anyway.
@@ -73,4 +73,6 @@ In every mode, a tenant has a small connection pool of its own, of at most `TENA
 
 ## Testing
 
-The package's own tests run every mode on PostgreSQL. Tests of your application that use Laravel's `refresh_database` haven't been tried with `rows` yet.
+The package's own tests run every mode on PostgreSQL. With Laravel's `refresh_database`, a test runs on a numbered copy of your central database, and tenants that share your central database, with `rows` or `schema`, share that copy.
+
+Each tenant's connection has a transaction of its own in such a test, which is rolled back when the test ends. So in a `rows` test, what a tenant writes is seen by that tenant, and not by the central context or another connection until it would have been committed.

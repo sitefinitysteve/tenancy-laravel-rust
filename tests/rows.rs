@@ -56,6 +56,10 @@ impl Record {
 
 /// An application on `server`, with a central database of its own.
 fn application(server: &str, queue: &'static str) -> Application {
+    configure(server, queue).create()
+}
+
+fn configure(server: &str, queue: &'static str) -> laravel::foundation::ApplicationBuilder {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let name = format!(
@@ -89,7 +93,6 @@ fn application(server: &str, queue: &'static str) -> Application {
         .with_providers(|providers| {
             providers.add(TenancyServiceProvider::<Tenant>::new());
         })
-        .create()
 }
 
 /// The server to test on, with an ordinary role.
@@ -265,9 +268,26 @@ async fn dropping_a_tenant_deletes_its_rows_and_no_others() -> laravel::Result<(
             .run(async { create!(Project { name: "Reactor" }).await })
             .await?;
 
+        // Rows that refer to each other, in tables that can't be emptied in just any order.
+        for tenant in [&acme, &globex] {
+            tenant
+                .run(async {
+                    execute(
+                        "insert into assignments (project_id, title) \
+                         select id, 'Build' from projects",
+                    )
+                    .await?;
+                    execute("insert into zz_notes (assignment_id) select id from assignments").await
+                })
+                .await?;
+        }
+
         acme.drop_database().await?;
 
         assert_eq!(names().await?, ["Reactor"]);
+        // `globex` still has its note, and it's the only one left in the table.
+        assert_eq!(globex.run(execute("delete from zz_notes")).await?, 1);
+        assert_eq!(execute("delete from zz_notes").await?, 0);
 
         Ok(())
     })
@@ -322,6 +342,39 @@ async fn a_role_that_bypasses_row_level_security_is_refused() -> laravel::Result
             .for_tenant(&acme)
             .await
             .assert_status(500);
+
+        Ok(())
+    })
+    .await
+}
+
+/// With `refresh_database`, a test runs on a numbered copy of the central database, and tenants
+/// that share the central database have to share the copy.
+#[laravel::test]
+async fn tenants_share_a_refreshed_test_database() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync").refresh_database().create();
+
+    app.scope(async || {
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+        app.get("/projects")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("Rocket")
+            .assert_dont_see("Reactor");
 
         Ok(())
     })

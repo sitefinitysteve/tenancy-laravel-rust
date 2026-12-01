@@ -97,16 +97,39 @@ pub(crate) async fn delete_all() -> Result<()> {
         format!("SELECT schemaname, tablename FROM pg_policies WHERE policyname = '{POLICY}'");
     let tables = connection.query(AssertSqlSafe(sql)).select().await?;
 
+    let mut statements = Vec::new();
     for table in tables.iter() {
         let (schema, name): (String, String) = (table.try_get(0)?, table.try_get(1)?);
         // The policy already limits the statement to the tenant's rows. The `where` says so again.
-        let sql = format!(
+        statements.push(format!(
             "DELETE FROM {}.{} WHERE {} = current_setting('{SETTING}')",
             quote(&schema, '"'),
             quote(&name, '"'),
             quote(COLUMN, '"'),
-        );
-        connection.query(AssertSqlSafe(sql)).statement().await?;
+        ));
+    }
+
+    // A table whose rows other tables refer to can't be emptied until they are, so the tables
+    // that fail are tried again after the ones that didn't, for as long as that gets anywhere.
+    while !statements.is_empty() {
+        let mut blocked = Vec::new();
+        let mut failure = None;
+        for sql in &statements {
+            if let Err(error) = connection
+                .query(AssertSqlSafe(sql.clone()))
+                .statement()
+                .await
+            {
+                blocked.push(sql.clone());
+                failure = Some(error);
+            }
+        }
+        if blocked.len() == statements.len()
+            && let Some(error) = failure
+        {
+            return Err(error);
+        }
+        statements = blocked;
     }
 
     Ok(())

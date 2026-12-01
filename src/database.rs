@@ -61,7 +61,7 @@ impl Tenancy {
     /// a schema. They mustn't join a transaction the caller has open on the central connection,
     /// which the tenant's own connection couldn't see into.
     fn schemas(&self) -> Result<AnyConnection> {
-        let mut central = self.central.1.clone();
+        let mut central = self.shared_database()?;
         central.max_connections = 1;
         central.read = None;
         central.write = None;

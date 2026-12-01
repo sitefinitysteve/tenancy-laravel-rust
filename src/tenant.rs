@@ -201,6 +201,34 @@ pub trait Tenantable: Model {
         }
     }
 
+    /// Runs `future` as this tenant, like [`run`](Self::run), and returns an error where `run`
+    /// would panic. Use it where one bad tenant mustn't stop the rest, such as in a loop over all
+    /// of them:
+    ///
+    /// ```ignore
+    /// for tenant in Tenant::query().get().await? {
+    ///     if let Err(error) = tenant.try_run(send_digest()).await {
+    ///         laravel::report(error);
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant's key or database name isn't one a tenant may have.
+    fn try_run<F>(&self, future: F) -> impl Future<Output = Result<F::Output>> + Send
+    where
+        F: Future + Send,
+    {
+        let tenant = Entry::of(self);
+
+        async move {
+            let bound = Tenancy::resolve().await.bind_entry(&tenant).await?;
+
+            Ok(scope::enter(bound, future).await)
+        }
+    }
+
     /// Creates the tenant's database, then runs your tenant migrations on it.
     ///
     /// Call it after you create the tenant:

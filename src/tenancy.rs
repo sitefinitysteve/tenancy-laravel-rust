@@ -1,5 +1,6 @@
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock, PoisonError};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
@@ -8,8 +9,18 @@ use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, Migrations};
 
 use crate::config::TenancyConfig;
-use crate::scope::Bound;
+use crate::scope::{Bound, Lease};
 use crate::tenant::{Catalog, Entry};
+
+/// A tenant's registered connection.
+struct Open {
+    /// The database and server it points at.
+    place: (String, Option<String>),
+    /// How much work is bound to the tenant right now.
+    leased: Arc<AtomicUsize>,
+    /// When it was last used, as a count of uses.
+    used: u64,
+}
 
 /// How tenants' data is kept apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -30,8 +41,13 @@ pub struct Tenancy {
     pub(crate) migrations: Migrations,
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
-    /// Each registered tenant connection, and the database and server it points at.
-    connected: Mutex<HashMap<String, (String, Option<String>)>>,
+    /// Each registered tenant connection.
+    connected: Mutex<HashMap<String, Open>>,
+    /// Counts the uses of tenants' connections, to tell which has gone unused longest.
+    uses: AtomicU64,
+    /// In tests, the database the central connection is really on, once it has been asked.
+    test_database: OnceLock<String>,
+    testing: bool,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.
@@ -56,12 +72,16 @@ impl Tenancy {
         central: (String, ConnectionConfig),
         sweep: Option<String>,
     ) -> Self {
+        let testing = sweep.is_some();
         Self {
             config,
             catalog,
             migrations,
             central,
             connected: Mutex::default(),
+            uses: AtomicU64::new(0),
+            test_database: OnceLock::new(),
+            testing,
             sweep: Mutex::new(sweep),
             role_checked: OnceLock::new(),
         }
@@ -201,6 +221,17 @@ impl Tenancy {
         }
     }
 
+    /// The central connection's settings, for the tenants that share its database. In a test, they
+    /// point at the copy of the database the test runs on.
+    pub(crate) fn shared_database(&self) -> Result<ConnectionConfig> {
+        let mut config = self.central.1.clone();
+        if let Some(database) = self.test_database.get() {
+            config.source = Source::Url(tenant_url(self.central_url()?, database)?);
+        }
+
+        Ok(config)
+    }
+
     /// The URL of the server the tenant's database is on: the tenant's own, or the central one.
     pub(crate) fn server_url<'a>(&'a self, tenant: &'a Entry) -> Result<&'a str> {
         match &tenant.server {
@@ -214,7 +245,7 @@ impl Tenancy {
     pub(crate) fn connection_config(&self, tenant: &Entry) -> Result<ConnectionConfig> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let isolation = self.isolation()?;
-        let mut config = self.central.1.clone();
+        let mut config = self.shared_database()?;
         config.max_connections = self.config.max_connections;
         // A tenant has one database, so the central connection's read replicas don't apply to it.
         config.read = None;
@@ -281,21 +312,73 @@ impl Tenancy {
                 ),
             ));
         }
+        if self.testing
+            && self.isolation()? != Isolation::Database
+            && self.test_database.get().is_none()
+        {
+            // A test that uses `refresh_database` runs on a numbered copy of the central
+            // database. Tenants that share the central database have to share that copy.
+            let rows = db::connection(&self.central.0)?
+                .query("select current_database()")
+                .select()
+                .await?;
+            if let Some(row) = rows.first() {
+                let _ = self.test_database.set(row.try_get(0)?);
+            }
+        }
         let place = (database, tenant.server.clone());
         let mut connected = self
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         // A tenant whose database has moved since it was last seen connects to the new one.
-        if connected.get(&connection) != Some(&place) {
+        if connected.get(&connection).map(|open| &open.place) != Some(&place) {
+            self.make_room(&mut connected);
             db::manager().add_connection(&connection, self.connection_config(tenant)?);
-            connected.insert(connection.clone(), place);
+            let leased = connected
+                .remove(&connection)
+                .map(|open| open.leased)
+                .unwrap_or_default();
+            connected.insert(
+                connection.clone(),
+                Open {
+                    place,
+                    leased,
+                    used: 0,
+                },
+            );
         }
+        let open = connected
+            .get_mut(&connection)
+            .expect("the connection was just registered");
+        open.used = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
+        // Leased while the lock is held, so the connection can't be closed in between.
+        let lease = Lease::of(&open.leased);
 
         Ok(Bound {
             key: key.to_owned(),
             connection,
+            _lease: lease,
         })
+    }
+
+    /// Closes the connections of the tenants that have gone unused longest, until there's room for
+    /// one more under `TENANCY_MAX_OPEN_TENANTS`. A tenant that any work is bound to keeps its
+    /// connection, so the limit is passed, for a while, when every tenant is busy.
+    fn make_room(&self, connected: &mut HashMap<String, Open>) {
+        let limit = self.config.max_open_tenants;
+        while limit > 0 && connected.len() >= limit {
+            let idle = connected
+                .iter()
+                .filter(|(_, open)| open.leased.load(Ordering::SeqCst) == 0)
+                .min_by_key(|(_, open)| open.used)
+                .map(|(connection, _)| connection.clone());
+            let Some(connection) = idle else {
+                break;
+            };
+            connected.remove(&connection);
+            db::manager().remove_connection(&connection);
+        }
     }
 
     /// Forgets the tenant's connection and closes its pool, as after its database is dropped.

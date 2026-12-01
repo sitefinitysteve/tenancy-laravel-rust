@@ -729,3 +729,79 @@ async fn a_test_can_seed_a_tenants_session(app: Application) -> laravel::Result<
 
     Ok(())
 }
+
+#[laravel::test]
+async fn only_so_many_tenants_keep_a_connection_open() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "2")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let open = || {
+            db::manager()
+                .connection_names()
+                .into_iter()
+                .filter(|name| name.starts_with("tenant_"))
+                .collect::<Vec<_>>()
+        };
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // Work that's still running as `acme` while other tenants come and go.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let busy = acme.run(async {
+            let task = laravel::task::spawn(async {
+                let _ = started.send(());
+                let _ = finished.await;
+
+                names().await
+            });
+
+            task
+        });
+        let busy = busy.await;
+        let _ = waiting.await;
+
+        for slug in ["globex", "initech", "umbrella", "hooli"] {
+            let other = tenant(slug).await?;
+            assert!(other.run(names()).await?.is_empty());
+            assert!(open().len() <= 2, "{:?}", open());
+            // The tenant with work in flight is never the one whose connection closes.
+            assert!(open().contains(&"tenant_acme".to_owned()));
+        }
+
+        let _ = finish.send(());
+        assert_eq!(busy.await.expect("no panic")?, ["Rocket"]);
+
+        // A tenant whose connection was closed opens it again when it's next used.
+        let globex = common::Tenant::query()
+            .filter(common::Tenant::slug.eq("globex"))
+            .first_or_fail()
+            .await?;
+        assert!(globex.run(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn one_bad_tenant_neednt_stop_the_rest(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+    create!(Tenant {
+        slug: "Not A Key",
+        name: "Broken"
+    })
+    .await?;
+
+    let mut outcomes = Vec::new();
+    for tenant in Tenant::query().order_by(Tenant::id).get().await? {
+        outcomes.push(tenant.try_run(async { here() }).await.is_ok());
+    }
+
+    assert_eq!(outcomes, [true, false]);
+
+    Ok(())
+}

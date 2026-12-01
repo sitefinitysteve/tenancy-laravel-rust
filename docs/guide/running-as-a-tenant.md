@@ -44,6 +44,16 @@ let counts = task::map(tenants, 8, async |tenant| {
 
 Each tenant's work is isolated from the others, even though they run at the same time.
 
+`run` panics for a tenant it can't run, such as one whose key breaks [the rules](/guide/tenants#the-tenant-key). Where one bad tenant mustn't stop the rest, use `try_run`, which returns an error instead:
+
+```rust
+for tenant in Tenant::query().get().await? {
+    if let Err(error) = tenant.try_run(send_digest()).await {
+        laravel::report(error);
+    }
+}
+```
+
 ## What a switch leaves behind
 
 Running as a different tenant than the caller, or stepping out to central, starts the block in a fresh context. This is what keeps one tenant's work from seeing another's, and it has three consequences:

@@ -4,6 +4,7 @@
 //! tenant, once, and never changes. Running as another tenant, or as central, starts a new context
 //! instead of changing the current one, so work that's already running can't see the switch.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use laravel::context::Context;
@@ -20,10 +21,37 @@ pub(crate) const VALUE: &str = "tenant";
 pub(crate) const HIDDEN: &str = "tenancy.tenant";
 
 /// The tenant a context is bound to, and the database connection its queries use.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub(crate) struct Bound {
     pub key: String,
     pub connection: String,
+    /// Held for as long as any work is bound to the tenant, so its connection stays open.
+    pub _lease: Arc<Lease>,
+}
+
+impl PartialEq for Bound {
+    fn eq(&self, other: &Self) -> bool {
+        self.key == other.key && self.connection == other.connection
+    }
+}
+
+/// A count of the work that's using a tenant's connection, which falls when the work is done:
+/// when its context, and every task that shares the context, has finished.
+#[derive(Debug)]
+pub(crate) struct Lease(Arc<AtomicUsize>);
+
+impl Lease {
+    pub(crate) fn of(count: &Arc<AtomicUsize>) -> Arc<Self> {
+        count.fetch_add(1, Ordering::SeqCst);
+
+        Arc::new(Self(Arc::clone(count)))
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Default)]

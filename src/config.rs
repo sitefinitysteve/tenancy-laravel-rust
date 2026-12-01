@@ -28,6 +28,12 @@ pub struct TenancyConfig {
     #[env("TENANCY_HEADER")]
     pub header: Option<String>,
 
+    /// The most tenants that keep a connection pool at once. Past it, the pool of the tenant that
+    /// has gone unused longest, and that nothing is using, is closed, and opens again the next
+    /// time that tenant is used. `0` sets no limit.
+    #[env("TENANCY_MAX_OPEN_TENANTS", default = 100)]
+    pub max_open_tenants: usize,
+
     /// The most connections each tenant's pool may open. A tenant that's idle holds none.
     #[env("TENANCY_MAX_CONNECTIONS", default = 5)]
     pub max_connections: u32,

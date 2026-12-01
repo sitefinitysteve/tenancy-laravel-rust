@@ -78,6 +78,8 @@ Creating a tenant's row doesn't create its database. That's deliberate: creating
 
 Each tenant has a connection pool of its own, opened the first time the tenant is used. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (5 by default), and an idle tenant's connections close after the same idle timeout as your central connection, so a tenant nobody is using holds no connections at all.
 
+At most `TENANCY_MAX_OPEN_TENANTS` tenants (100 by default) keep a pool at once. When one more tenant is used, the pool of the tenant that has gone unused longest is closed, and opens again the next time that tenant is used. A tenant with a request, a job, or a spawned task still running never loses its pool, so when every tenant is busy the limit is passed for a while. Set it to `0` for no limit.
+
 ## The current tenant
 
 Inside a tenant's request, job, or `run` call, `Tenant::current()` returns the tenant:

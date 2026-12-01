@@ -38,6 +38,7 @@ Laravel Rust has no hook for a package to do these for you. Each one links to th
 - **Give each tenant a directory on a shared disk.** See [Files and URLs](/guide/files-and-urls).
 - **Add `ScopeSessions` to path-identified routes** when each tenant has users of its own. See [Tenant identification](/guide/identification#sessions-with-path-identification).
 - **Use the database cache store when tenants have users of their own.** Laravel keeps password reset tokens in the cache under the user's ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
+- **Don't copy users between tenants with their password hashes.** Two tenants whose `users` rows are the same, hash and all, share a password, and whoever has it at one can sign in at the other. That's true of any application, and no session check can change it.
 - **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header identification](/guide/identification#a-header-that-names-the-tenant), where the caller names the tenant.
 
 ## Middleware around identification
