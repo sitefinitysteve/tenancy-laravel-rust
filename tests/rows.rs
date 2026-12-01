@@ -60,6 +60,18 @@ fn application(server: &str, queue: &'static str) -> Application {
 }
 
 fn configure(server: &str, queue: &'static str) -> laravel::foundation::ApplicationBuilder {
+    configure_with(
+        server,
+        queue,
+        laravel::db::migrations!("tests/database/rows"),
+    )
+}
+
+fn configure_with(
+    server: &str,
+    queue: &'static str,
+    migrations: laravel::db::Migrations,
+) -> laravel::foundation::ApplicationBuilder {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let name = format!(
@@ -80,7 +92,7 @@ fn configure(server: &str, queue: &'static str) -> laravel::foundation::Applicat
             "DATABASE_URL",
             format!("{}/{name}", server.trim_end_matches('/')),
         )
-        .with_migrations(laravel::db::migrations!("tests/database/rows"))
+        .with_migrations(migrations)
         .with_routing(|routing, _| {
             routing.web(|route: &mut Router| {
                 route.middleware(RequireTenant).group(|route| {
@@ -158,10 +170,34 @@ async fn tenants_share_tables_and_see_only_their_own_rows() -> laravel::Result<(
             .assert_see("Rocket")
             .assert_dont_see("Reactor");
 
-        // The central application sees every tenant's rows, and can't add one of its own, since
-        // a row with no tenant would belong to nobody.
-        assert_eq!(names().await?, ["Rocket", "Reactor"]);
+        // With no tenant there's nothing to see, and nothing can be added: a query that strays
+        // from its tenant finds no rows, instead of every tenant's.
+        assert!(names().await?.is_empty());
         assert!(create!(Project { name: "Nobody's" }).await.is_err());
+        assert_eq!(execute("delete from projects").await?, 0);
+
+        // Reading across tenants is deliberate: a connection whose role bypasses row-level
+        // security, used by name.
+        if let Ok(superuser) = std::env::var("TENANCY_TEST_SERVER") {
+            let database = db::manager()
+                .default_connection()?
+                .query("select current_database()")
+                .select()
+                .await?;
+            let database: String = database.first().expect("a row").try_get(0)?;
+            db::manager().add_connection(
+                "reports",
+                laravel::config::database::ConnectionConfig::new(format!(
+                    "{}/{database}",
+                    superuser.trim_end_matches('/')
+                )),
+            );
+
+            assert_eq!(
+                db::using_connection("reports", names()).await?,
+                ["Rocket", "Reactor"]
+            );
+        }
 
         Ok(())
     })
@@ -244,7 +280,8 @@ async fn tenants_interleaved_on_one_task_see_their_own_rows() -> laravel::Result
 
         assert_eq!(acme.run(names()).await?.len(), 20);
         assert_eq!(globex.run(names()).await?.len(), 20);
-        assert_eq!(names().await?.len(), 40);
+        // With no tenant, there's nothing to see.
+        assert!(names().await?.is_empty());
 
         Ok(())
     })
@@ -284,7 +321,7 @@ async fn dropping_a_tenant_deletes_its_rows_and_no_others() -> laravel::Result<(
 
         acme.drop_database().await?;
 
-        assert_eq!(names().await?, ["Reactor"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
         // `globex` still has its note, and it's the only one left in the table.
         assert_eq!(globex.run(execute("delete from zz_notes")).await?, 1);
         assert_eq!(execute("delete from zz_notes").await?, 0);
@@ -379,4 +416,97 @@ async fn tenants_share_a_refreshed_test_database() -> laravel::Result<()> {
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn a_value_is_unique_within_a_tenant_and_not_across_them() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let add = || execute("insert into users (email) values ('sam@example.com')");
+
+        assert_eq!(acme.run(add()).await?, 1);
+        // Another tenant may have the same email, and isn't told that someone else does.
+        assert_eq!(globex.run(add()).await?, 1);
+        assert!(acme.run(add()).await.is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_row_cant_refer_to_another_tenants_row() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let theirs = globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+        let ours = acme
+            .run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        assert_eq!((theirs.id, ours.id), (1, 2));
+
+        // PostgreSQL checks a foreign key without row-level security, so only the tenant in the
+        // key itself keeps `acme` from pointing at `globex`'s project.
+        let crossed = acme
+            .run(execute(
+                "insert into assignments (project_id, title) values (1, 'Theirs')",
+            ))
+            .await;
+        let own = acme
+            .run(execute(
+                "insert into assignments (project_id, title) values (2, 'Ours')",
+            ))
+            .await;
+
+        assert!(crossed.is_err());
+        assert_eq!(own?, 1);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_unique_index_or_foreign_key_that_spans_tenants_is_refused() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+
+    for (migrations, expected) in [
+        (
+            laravel::db::migrations!("tests/database/rows_spanning_unique"),
+            "tenancy::rows::unique",
+        ),
+        (
+            laravel::db::migrations!("tests/database/rows_crossing_key"),
+            "tenancy::rows::foreign_key",
+        ),
+    ] {
+        let app = configure_with(&server, "sync", migrations).create();
+
+        app.scope(async || {
+            app.command("migrate --force")
+                .await
+                .assert_failed()
+                .assert_error_output_contains(expected);
+        })
+        .await;
+    }
+
+    Ok(())
 }

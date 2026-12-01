@@ -187,7 +187,9 @@ pub fn configure() -> ApplicationBuilder {
         ])
         .with_migrations(laravel::db::migrations!("tests/database/migrations"))
         .with_routing(|routing, _| {
-            routing.web(routes);
+            routing.web(routes).api(|route: &mut Router| {
+                route.get("/whoami", whoami);
+            });
         })
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));

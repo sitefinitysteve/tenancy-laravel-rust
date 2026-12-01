@@ -93,7 +93,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
         // Ahead of the session, so a tenant's session is read from the tenant's database.
         app.middleware().web(|web| {
-            web.prepend(IdentifyTenant);
+            web.prepend(IdentifyTenant::WEB);
             // After the session starts, so a session can't follow its cookie to another tenant,
             // and ahead of the request forgery check, so its forgery token can't either.
             let forgery = web.contains::<PreventRequestForgery>();
@@ -104,7 +104,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             }
         });
         app.middleware().api(|api| {
-            api.prepend(IdentifyTenant);
+            api.prepend(IdentifyTenant::API);
         });
 
         if let Some(central) = central {
@@ -142,6 +142,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .validate()
             .map_err(|error| laravel::abort_with(500, format!("tenant {error}")))?;
         tenancy.isolation()?;
+        tenancy.search_path()?;
         tenancy.central_url()?;
 
         Ok(())

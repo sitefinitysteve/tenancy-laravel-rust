@@ -14,6 +14,8 @@ The key is the value of the model's route key column, so with `#[model(route_key
 
 A key is made of lowercase letters, digits, `-`, and `_`, and is at most 48 characters long. Anything else is refused before it gets near a database name. Capital letters are out because `Acme` and `acme` would be the same subdomain, and on some servers the same database.
 
+Don't give a deleted tenant's key to a new tenant. The key names the tenant's database, its files, and its cache entries, and anything left behind would become the new tenant's. A queued job is the exception the package covers for you: it carries its tenant's primary key too, and fails instead of running as a later tenant with the same key.
+
 ::: tip Validate the key when a tenant signs up
 When people choose their own key, validate it with those rules, and require it to be unique, before you create the tenant. A tenant whose key breaks the rules can be saved, but can't be run.
 :::
@@ -76,9 +78,9 @@ Creating a tenant's row doesn't create its database. That's deliberate: creating
 
 ### Connections
 
-Each tenant has a connection pool of its own, opened the first time the tenant is used. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (5 by default), and an idle tenant's connections close after the same idle timeout as your central connection, so a tenant nobody is using holds no connections at all.
+Each tenant has a connection pool of its own, opened the first time the tenant is used. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (3 by default), and an idle tenant's connections close after the same idle timeout as your central connection, so a tenant nobody is using holds no connections at all.
 
-At most `TENANCY_MAX_OPEN_TENANTS` tenants (100 by default) keep a pool at once. When one more tenant is used, the pool of the tenant that has gone unused longest is closed, and opens again the next time that tenant is used. A tenant with a request, a job, or a spawned task still running never loses its pool, so when every tenant is busy the limit is passed for a while. Set it to `0` for no limit.
+At most `TENANCY_MAX_OPEN_TENANTS` tenants (20 by default) keep a pool at once. When one more tenant is used, the pool of the tenant that has gone unused longest is closed, and opens again the next time that tenant is used. A tenant with a request, a job, or a spawned task still running never loses its pool, so when every tenant is busy the limit is passed for a while. Set it to `0` for no limit.
 
 ## The current tenant
 

@@ -8,7 +8,7 @@ use laravel::http::{Middleware, Next, Request, Response};
 
 use crate::scope;
 use crate::tenancy::Tenancy;
-use crate::tenant::{Entry, Tenantable};
+use crate::tenant::Tenantable;
 
 /// The request's tenant, as a handler argument.
 ///
@@ -54,11 +54,23 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
 ///   a tenant gets a `404`, and never reaches a central route.
 /// - A request to any other host runs as the tenant that
 ///   [`find_by_domain`](crate::Tenantable::find_by_domain) returns for it, if you've implemented it.
-/// - A request to a central domain that carries the header named by `TENANCY_HEADER` runs as the
-///   tenant whose key is the header's value, and gets a `404` when there's no such tenant.
+/// - A request to an `api` route on a central domain that carries the header named by
+///   `TENANCY_HEADER` runs as the tenant whose key is the header's value, and gets a `404` when
+///   there's no such tenant. A header never names the tenant on a `web` route, where a browser's
+///   cookies and session come along with it.
 /// - Any other request runs in the central context.
 #[derive(Debug, Clone, Copy)]
-pub struct IdentifyTenant;
+pub struct IdentifyTenant {
+    header: bool,
+}
+
+impl IdentifyTenant {
+    /// For the `web` group, where a header never names the tenant.
+    pub(crate) const WEB: Self = Self { header: false };
+
+    /// For the `api` group.
+    pub(crate) const API: Self = Self { header: true };
+}
 
 impl Middleware for IdentifyTenant {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
@@ -69,7 +81,7 @@ impl Middleware for IdentifyTenant {
         // A central domain is central even when it's also a subdomain of another central domain,
         // so no tenant can take it over by having its first label as a key.
         let tenant = if tenancy.central_domains().contains(&host) {
-            let header = tenancy.config.header.as_deref();
+            let header = tenancy.config.header.as_deref().filter(|_| self.header);
 
             match header.and_then(|header| request.header(header)) {
                 Some(key) => Some(tenancy.find_or_404(key).await?),
@@ -78,10 +90,7 @@ impl Middleware for IdentifyTenant {
         } else if let Some(key) = tenancy.subdomain(&host) {
             Some(tenancy.find_or_404(&key).await?)
         } else {
-            (tenancy.catalog.find_by_domain)(host)
-                .await?
-                .map(Entry::open)
-                .transpose()?
+            tenancy.find_by_domain(&host).await?
         };
         let Some(tenant) = tenant else {
             return Ok(next.run(request).await);

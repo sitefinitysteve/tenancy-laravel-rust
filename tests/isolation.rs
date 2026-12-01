@@ -504,7 +504,7 @@ async fn a_header_cant_name_a_tenant_by_another_spelling() -> laravel::Result<()
         .await?;
 
         for key in ["Loud", "Acme", "acme ", "../acme", "acme/x", ""] {
-            app.get("/whoami")
+            app.get("/api/whoami")
                 .header("x-tenant", key)
                 .await
                 .assert_not_found();
@@ -804,4 +804,123 @@ async fn one_bad_tenant_neednt_stop_the_rest(app: Application) -> laravel::Resul
     assert_eq!(outcomes, [true, false]);
 
     Ok(())
+}
+
+/// Runs `sql` on the caller's connection, and returns its first value as text.
+async fn value(sql: String) -> laravel::Result<String> {
+    let rows = db::manager()
+        .default_connection()?
+        .query(db::sqlx::AssertSqlSafe(sql))
+        .select()
+        .await?;
+
+    rows.first().expect("a row").try_get(0)
+}
+
+async fn execute(sql: &'static str) -> laravel::Result<()> {
+    db::manager()
+        .default_connection()?
+        .query(sql)
+        .statement()
+        .await
+        .map(drop)
+}
+
+#[laravel::test]
+async fn the_public_schema_cant_be_on_a_tenants_search_path() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_SEARCH_PATH", "extensions,public")]);
+
+    // A tenant that's missing a table would read the central table of the same name, so the
+    // application doesn't start.
+    let booted = AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    Ok(())
+}
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test]
+async fn a_tenant_sees_the_schemas_added_to_its_search_path() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SEARCH_PATH", "extensions")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // What an extension installed in a schema of its own would provide.
+        execute("create schema extensions").await?;
+        execute(
+            "create function extensions.shout(text) returns text language sql \
+             as 'select upper($1)'",
+        )
+        .await?;
+        let acme = tenant("acme").await?;
+
+        let shouted = acme.run(value("select shout('rocket')".to_owned())).await?;
+        assert_eq!(shouted, "ROCKET");
+        // The central tables are still out of reach by name.
+        let tenants = acme.run(async { db::table("tenants").count().await }).await;
+        assert!(tenants.is_err());
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test]
+async fn a_tenants_own_role_cant_reach_another_schema() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let schema = |tenant| async move {
+            let tenant: &Tenant = tenant;
+
+            tenant
+                .run(value("select current_schema()".to_owned()))
+                .await
+        };
+        let (ours, theirs) = (schema(&acme).await?, schema(&globex).await?);
+
+        // The tenant's connection runs as a role named after its schema.
+        assert_eq!(
+            acme.run(value("select current_user".to_owned())).await?,
+            ours
+        );
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        // Naming another tenant's schema, or the central one, outright is refused by PostgreSQL.
+        let other = acme
+            .run(value(format!("select name from \"{theirs}\".projects")))
+            .await;
+        let central = acme
+            .run(value("select slug from public.tenants".to_owned()))
+            .await;
+        assert!(other.is_err());
+        assert!(central.is_err());
+
+        // The role goes with the schema.
+        acme.drop_database().await?;
+        let roles = value(format!(
+            "select count(*)::text from pg_roles where rolname = '{ours}'"
+        ))
+        .await?;
+        assert_eq!(roles, "0");
+
+        Ok(())
+    })
+    .await
 }

@@ -298,12 +298,34 @@ pub(crate) async fn find<T: Tenantable>(key: String) -> Result<Option<T>> {
     scope::central(framework::find_by_route_key::<T>(key)).await
 }
 
+/// The tenant's primary key, as text.
+fn primary_key<T: Tenantable>(tenant: &T) -> String {
+    let column = T::META.key.name();
+    let value = T::META
+        .columns
+        .iter()
+        .find(|field| field.name == column)
+        .map(|field| (field.value)(tenant));
+
+    match value {
+        Some(Value::Text(Some(key))) => key.into_owned(),
+        Some(Value::SmallInteger(Some(key))) => key.to_string(),
+        Some(Value::Integer(Some(key))) => key.to_string(),
+        Some(Value::BigInteger(Some(key))) => key.to_string(),
+        Some(Value::UnsignedInteger(Some(key))) => key.to_string(),
+        Some(other) => format!("{other:?}"),
+        None => String::new(),
+    }
+}
+
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
 /// What the package knows about a tenant without knowing the application's model.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
     pub key: String,
+    /// The tenant's primary key, as text.
+    pub id: String,
     pub database: Option<String>,
     pub server: Option<String>,
     pub down: bool,
@@ -327,6 +349,7 @@ impl Entry {
     fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
             key: tenant.tenant_key(),
+            id: primary_key(tenant),
             database: tenant.database(),
             server: tenant.database_server(),
             down: tenant.is_down_for_maintenance(),

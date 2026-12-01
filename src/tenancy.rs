@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
+use std::time::{Duration, Instant};
 
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
@@ -45,6 +46,10 @@ pub struct Tenancy {
     connected: Mutex<HashMap<String, Open>>,
     /// Counts the uses of tenants' connections, to tell which has gone unused longest.
     uses: AtomicU64,
+    /// The tenants that requests named lately, for `TENANCY_CACHE_SECONDS`.
+    found: Mutex<HashMap<String, (Entry, Instant)>>,
+    /// Set once the connections tenants may open have been compared with the server's limit.
+    budget_checked: OnceLock<()>,
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
     testing: bool,
@@ -80,6 +85,8 @@ impl Tenancy {
             central,
             connected: Mutex::default(),
             uses: AtomicU64::new(0),
+            found: Mutex::default(),
+            budget_checked: OnceLock::new(),
             test_database: OnceLock::new(),
             testing,
             sweep: Mutex::new(sweep),
@@ -121,11 +128,59 @@ impl Tenancy {
             return Err(laravel::abort(404));
         }
 
-        let tenant = (self.catalog.find)(key.to_owned())
-            .await?
-            .ok_or_else(|| laravel::abort(404))?;
+        let tenant = match self.remembered(key) {
+            Some(tenant) => tenant,
+            None => {
+                let tenant = (self.catalog.find)(key.to_owned())
+                    .await?
+                    .ok_or_else(|| laravel::abort(404))?;
+                self.remember(key, &tenant);
+
+                tenant
+            }
+        };
 
         tenant.open()
+    }
+
+    /// The tenant that owns the domain `host`, when one does and it takes requests.
+    pub(crate) async fn find_by_domain(&self, host: &str) -> Result<Option<Entry>> {
+        let name = format!("domain:{host}");
+        let tenant = match self.remembered(&name) {
+            Some(tenant) => Some(tenant),
+            None => {
+                let tenant = (self.catalog.find_by_domain)(host.to_owned()).await?;
+                if let Some(tenant) = &tenant {
+                    self.remember(&name, tenant);
+                }
+
+                tenant
+            }
+        };
+
+        tenant.map(Entry::open).transpose()
+    }
+
+    /// The tenant a request named with `name` within the last `TENANCY_CACHE_SECONDS`.
+    fn remembered(&self, name: &str) -> Option<Entry> {
+        let lifetime = Duration::from_secs(self.config.cache_seconds);
+        let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+
+        found
+            .get(name)
+            .filter(|(_, at)| at.elapsed() < lifetime)
+            .map(|(tenant, _)| tenant.clone())
+    }
+
+    fn remember(&self, name: &str, tenant: &Entry) {
+        if self.config.cache_seconds == 0 {
+            return;
+        }
+        let lifetime = Duration::from_secs(self.config.cache_seconds);
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        // Requests can name any number of hosts, so what's out of date goes before more comes in.
+        found.retain(|_, (_, at)| at.elapsed() < lifetime);
+        found.insert(name.to_owned(), (tenant.clone(), Instant::now()));
     }
 
     /// The name of the tenant's database.
@@ -207,6 +262,42 @@ impl Tenancy {
         }
     }
 
+    /// The schemas a tenant's connection sees after its own, with `schema` isolation.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `TENANCY_SEARCH_PATH` names a schema that can't be named safely, or
+    /// one that holds the central application's tables.
+    pub(crate) fn search_path(&self) -> Result<Vec<&str>> {
+        let mut path = Vec::new();
+        for schema in &self.config.search_path {
+            let schema = schema.trim();
+            if schema.is_empty() {
+                continue;
+            }
+            if schema == "public" {
+                return Err(laravel::abort_with(
+                    500,
+                    "`TENANCY_SEARCH_PATH` can't include `public`: a tenant that's missing a table would read \
+                     your central table of the same name. Move your extensions to a schema of their own, \
+                     such as `extensions`, and name that one",
+                ));
+            }
+            if !is_database(schema) {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "`{schema}` in `TENANCY_SEARCH_PATH` can't be a schema: a name is made of lowercase \
+                         letters, digits, `-`, and `_`"
+                    ),
+                ));
+            }
+            path.push(schema);
+        }
+
+        Ok(path)
+    }
+
     /// The central connection's URL, which each tenant's connection starts from.
     pub(crate) fn central_url(&self) -> Result<&str> {
         match &self.central.1.source {
@@ -260,11 +351,23 @@ impl Tenancy {
                 Ok(config.initialize(AssertSqlSafe(tenant)))
             }
             Isolation::Schema => {
-                // Every connection in the tenant's pool sees the tenant's schema and no other, so
-                // a table name with no schema in front of it can only be the tenant's.
-                let schema = format!("SET search_path TO {}", quote(&database, '"'));
+                // Every connection in the tenant's pool sees the tenant's schema, then the schemas
+                // of `TENANCY_SEARCH_PATH`, and no other. A table name with no schema in front of
+                // it can only be the tenant's, or one you put in those schemas on purpose.
+                let schema = quote(&database, '"');
+                let mut path = vec![schema.clone()];
+                path.extend(self.search_path()?.iter().map(|extra| quote(extra, '"')));
+                let config = config.initialize(AssertSqlSafe(format!(
+                    "SET search_path TO {}",
+                    path.join(", ")
+                )));
+                if !self.config.schema_roles {
+                    return Ok(config);
+                }
 
-                Ok(config.initialize(AssertSqlSafe(schema)))
+                // The tenant's own role can use the tenant's schema and no other tenant's, so a
+                // statement that names another schema outright is refused by PostgreSQL.
+                Ok(config.initialize(AssertSqlSafe(format!("SET ROLE {schema}"))))
             }
             Isolation::Database => {
                 let url = tenant_url(self.server_url(tenant)?, &database)?;
@@ -326,6 +429,9 @@ impl Tenancy {
                 let _ = self.test_database.set(row.try_get(0)?);
             }
         }
+        if self.budget_checked.set(()).is_ok() {
+            self.warn_when_over_budget().await;
+        }
         let place = (database, tenant.server.clone());
         let mut connected = self
             .connected
@@ -357,9 +463,52 @@ impl Tenancy {
 
         Ok(Bound {
             key: key.to_owned(),
+            id: tenant.id.clone(),
             connection,
             _lease: lease,
         })
+    }
+
+    /// Warns, once, when tenants may open more connections than the central PostgreSQL server
+    /// accepts. Every tenant's pool is on that server unless the tenant has one of its own.
+    async fn warn_when_over_budget(&self) {
+        if !self
+            .central_url()
+            .is_ok_and(|url| url.starts_with("postgres"))
+        {
+            return;
+        }
+        let limit = async {
+            let rows = db::connection(&self.central.0)?
+                .query("select current_setting('max_connections')")
+                .select()
+                .await?;
+            let limit: Option<String> = rows.first().map(|row| row.try_get(0)).transpose()?;
+
+            Ok::<_, laravel::Error>(limit.and_then(|limit| limit.parse::<u64>().ok()))
+        };
+        let Ok(Some(limit)) = limit.await else {
+            return;
+        };
+        let most = connection_budget(
+            self.config.max_open_tenants,
+            self.config.max_connections,
+            self.central.1.max_connections,
+        );
+        match most {
+            Some(most) if most <= limit => {}
+            Some(most) => tracing::warn!(
+                most,
+                limit,
+                "this process may open {most} database connections, and PostgreSQL accepts {limit} in all: \
+                 lower `TENANCY_MAX_OPEN_TENANTS` or `TENANCY_MAX_CONNECTIONS`, or raise `max_connections`",
+            ),
+            None => tracing::warn!(
+                limit,
+                "`TENANCY_MAX_OPEN_TENANTS=0` sets no limit on tenants' connection pools, and PostgreSQL \
+                 accepts {limit} connections in all",
+            ),
+        }
     }
 
     /// Closes the connections of the tenants that have gone unused longest, until there's room for
@@ -431,6 +580,12 @@ pub(crate) fn port_of(url: &str) -> Option<&str> {
         .rsplit_once(':')
         .map(|(_, port)| port)
         .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The most connections one process may hold: each open tenant's pool, full, and the central
+/// pool. `None` when there's no limit on open tenants.
+pub(crate) fn connection_budget(open_tenants: usize, each: u32, central: u32) -> Option<u64> {
+    (open_tenants > 0).then(|| open_tenants as u64 * u64::from(each) + u64::from(central))
 }
 
 /// Whether `key` can be a tenant's key.
@@ -524,7 +679,7 @@ pub(crate) fn quote(name: &str, quote: char) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{central_database, is_database, is_key, tenant_url};
+    use super::{central_database, connection_budget, is_database, is_key, tenant_url};
 
     #[test]
     fn a_tenant_url_points_at_the_tenants_database() {
@@ -592,5 +747,13 @@ mod tests {
         assert!(!is_database("Tenant_Acme"));
         assert!(!is_database("tenant acme"));
         assert!(!is_database(&"a".repeat(64)));
+    }
+
+    #[test]
+    fn a_process_may_hold_every_open_tenants_pool_and_the_central_one() {
+        assert_eq!(connection_budget(20, 3, 10), Some(70));
+        assert_eq!(connection_budget(100, 5, 10), Some(510));
+        // No limit on open tenants is no limit on connections.
+        assert_eq!(connection_budget(0, 3, 10), None);
     }
 }

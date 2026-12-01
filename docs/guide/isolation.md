@@ -25,7 +25,7 @@ That holds through everything async code does:
 
 **A session stays in the tenant it began in**, with [every session driver](/guide/identification#sessions).
 
-**A tenant's jobs wait in the central database**, where your workers look for them, and a job with `TenantAware` runs as its tenant on every attempt.
+**A tenant's jobs wait in the central database**, where your workers look for them, and a job with `TenantAware` runs as its tenant on every attempt, and never as a later tenant that was given the same key.
 
 ## What's yours to do
 

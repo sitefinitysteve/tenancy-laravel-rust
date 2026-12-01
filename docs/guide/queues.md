@@ -33,7 +33,7 @@ impl ExportProjects {
 
 Dispatch it as usual. Inside a tenant's request, or inside `tenant.run(..)`, the job runs as that tenant. Dispatched from the central context, it runs there.
 
-The tenant is looked up again each time the job is attempted. A job for a tenant that has been deleted fails, instead of running against nothing.
+The tenant is looked up again each time the job is attempted. A job for a tenant that has been deleted fails, instead of running against nothing. So does a job whose tenant was deleted and whose key has since been given to another tenant: the job remembers its tenant's primary key, and the new tenant's is different.
 
 ::: danger A job without `TenantAware` runs on your central database
 Laravel has no way for a package to add middleware to every job, so this line is yours to add. A job that touches tenant data and doesn't have it runs its queries on the central database, without an error if the same table exists there.

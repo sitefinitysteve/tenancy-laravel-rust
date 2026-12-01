@@ -39,19 +39,55 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 - **Your models don't change.** `Project` needs no `tenant_id` field. `Project::query().get()` returns the current tenant's projects, with no `where` clause, and `create!(Project { .. })` fills the column in.
 - **The rule is the database's, not your code's.** A query that forgets the tenant can't see another tenant's rows, and neither can raw SQL. A tenant can't update or delete another tenant's rows, insert a row as another tenant, or move a row to one.
-- **The central context sees every tenant's rows**, which is what an admin screen or a report needs. It can delete them, and it can't insert or change one: a row with no tenant would belong to nobody. To write a tenant's rows from the central context, use `tenant.run(..)`.
+- **With no tenant, there are no rows.** In the central context, a tenants' table looks empty, and nothing can be added to it. A job that forgets `TenantAware`, or a query that strays from its tenant, finds nothing, where it would otherwise find every tenant's data.
 
 These migrations are your application's ordinary ones, run with `migrate`. There's no `database/migrations/tenant` directory, and `tenants:migrate` has nothing to do. Don't pass `.migrations(..)` to the provider.
 
 `tenant.create_database()` creates nothing here. It checks the tenant's key, and that row-level security applies. `tenant.drop_database()` deletes the tenant's rows from every table that belongs to tenants, in an order that respects the foreign keys between them.
 
+### Reading across tenants
+
+An admin screen or a report that reads every tenant's rows does it on purpose, through a connection whose PostgreSQL role has `BYPASSRLS`. Configure that connection beside your default one, and name it where you need it:
+
+```rust
+let projects = db::using_connection("reports", async { Project::query().count().await }).await?;
+```
+
+To write one tenant's rows from the central context, use `tenant.run(..)`.
+
 ::: danger Connect as an ordinary role
-PostgreSQL doesn't apply row-level security to a superuser, or to a role with `BYPASSRLS`. With either, every tenant would see every row. The package checks the role before any tenant runs and refuses with an error, so this fails loudly. Give your application a role of its own, as you would in production anyway.
+PostgreSQL doesn't apply row-level security to a superuser, or to a role with `BYPASSRLS`. With either as your default connection's role, every tenant would see every row. The package checks the role before any tenant runs and refuses with an error, so this fails loudly. Give your application a role of its own, as you would in production anyway.
 :::
 
-::: warning Unique indexes span every tenant
-A unique index on `users.email` allows one such email across all your tenants. To allow one for each tenant, make the index on `tenant_id` and `email` together.
-:::
+### Unique values
+
+A unique index made with the table allows each value once across every tenant, and its error tells one tenant that another has the value. `belongs_to_tenant` refuses a table that has one. Leave `unique()` out of the table, and add the index afterwards with `tenancy::rows::unique`, which makes the values unique within each tenant:
+
+```rust
+tx.schema()
+    .create("users", |table| {
+        table.id();
+        table.string("email");
+        table.timestamps();
+    })
+    .await?;
+
+tenancy::belongs_to_tenant(tx, "users").await?;
+tenancy::rows::unique(tx, "users", &["email"]).await
+```
+
+### Foreign keys
+
+PostgreSQL doesn't apply row-level security when it checks a foreign key. A plain foreign key from `tasks.project_id` to `projects.id` would let one tenant's task point at another tenant's project. `belongs_to_tenant` refuses a table that has one to a tenants' table. Leave the constraint out of the table, and add it afterwards with `tenancy::rows::foreign_key`, which ties the row to a row of the same tenant:
+
+```rust
+tenancy::belongs_to_tenant(tx, "tasks").await?;
+tenancy::rows::foreign_key(tx, "tasks", "project_id", "projects").await
+```
+
+### Never give a tenant's key to another tenant
+
+Rows are tagged with the tenant's key. Delete a tenant's row from your `tenants` table only after `tenant.drop_database()` has succeeded, or a later tenant given the same key inherits what's left. The simplest rule is to never reuse a key.
 
 A table that already has rows can't be given to tenants with `belongs_to_tenant`, because those rows have no tenant to belong to.
 
@@ -61,7 +97,38 @@ With `schema`, your central PostgreSQL database holds a schema for each tenant, 
 
 Everything in the [migrations guide](/guide/migrations) applies as written: your tenant migrations live in `database/migrations/tenant`, `tenant.create_database()` creates the schema and runs them, `tenants:migrate` migrates every tenant, and `tenant.drop_database()` drops the schema with everything in it.
 
-A tenant's connection doesn't see the `public` schema, so a table name can't reach your central tables by accident. That also hides anything an extension installs in `public`, such as the `citext` type. Name those with their schema in a tenant migration: `public.citext`.
+### Extensions
+
+A tenant's connection doesn't see the `public` schema, so a table name can't reach your central tables by accident. That also hides what an extension installs there, such as `pg_trgm`'s `similarity()`.
+
+Put your extensions in a schema of their own, and add it to every tenant's search path:
+
+```sql
+CREATE SCHEMA extensions;
+CREATE EXTENSION pg_trgm SCHEMA extensions;   -- or: ALTER EXTENSION pg_trgm SET SCHEMA extensions;
+```
+
+```ini
+TENANCY_SEARCH_PATH=extensions
+```
+
+The schemas you list come after the tenant's own, so the tenant's tables win. `public` can't be listed, and the application won't start if it is: a tenant that's missing a table would silently read your central table of the same name.
+
+### What a schema doesn't stop
+
+The search path decides what a name with no schema in front of it means. It isn't a permission. Every tenant's connection signs in as the same PostgreSQL role, which owns every schema, so SQL that names another schema outright, such as `tenant_globex.projects` or `public.tenants`, is allowed. Your models and query builder never write that, so this matters for raw SQL, and for SQL injection.
+
+To have PostgreSQL refuse it, give each tenant a role of its own:
+
+```ini
+TENANCY_SCHEMA_ROLES=true
+```
+
+`tenant.create_database()` then creates a role named after the schema, makes it the schema's owner, and lets it use the schemas of `TENANCY_SEARCH_PATH`. The tenant's connections run as that role, which can't use another tenant's schema or your central tables. `tenant.drop_database()` drops the role with the schema.
+
+- Your application's role needs `CREATEROLE`.
+- Turn it on before you create tenants. A schema made without it stays owned by your application's role.
+- It stops mistakes, and SQL injection that can only read or write rows. Injected SQL that can run any statement can run `RESET ROLE`, so it isn't a substitute for a separate database per tenant.
 
 ## A database for each tenant
 
@@ -69,7 +136,18 @@ With `database`, the default, each tenant has a database of its own on your cent
 
 ## Connections
 
-In every mode, a tenant has a small connection pool of its own, of at most `TENANCY_MAX_CONNECTIONS` connections, opened on the tenant's first query and closed again when the tenant is idle. That holds for shared tables too: it's how PostgreSQL knows which tenant a connection speaks for. An application with a great many tenants active at once should put a pooler such as PgBouncer, in session mode, in front of PostgreSQL.
+In every mode, a tenant has a small connection pool of its own, opened on the tenant's first query and closed again when the tenant is idle. That holds for shared tables and schemas too: it's how PostgreSQL knows which tenant a connection speaks for.
+
+Two settings bound what one process can open:
+
+| Setting | Default | What it limits |
+| --- | --- | --- |
+| `TENANCY_MAX_CONNECTIONS` | `3` | The connections in each tenant's pool |
+| `TENANCY_MAX_OPEN_TENANTS` | `20` | The tenants that keep a pool at once |
+
+With the defaults, one process holds at most 60 tenant connections, plus your central pool. PostgreSQL accepts 100 connections in all by default, and every web server, worker, and scheduler you run is a process of its own. Work out `TENANCY_MAX_OPEN_TENANTS` × `TENANCY_MAX_CONNECTIONS` + your central pool, times your processes, and keep it under the server's `max_connections`. The first time a tenant is used, the package compares one process's share with the server's limit, and writes a warning to your log when it's over.
+
+The limit on open tenants gives way while tenants are busy: a tenant with work in flight never loses its pool. For many tenants active at once, put a pooler such as PgBouncer, in session mode, in front of PostgreSQL.
 
 ## Testing
 

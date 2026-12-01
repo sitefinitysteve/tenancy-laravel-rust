@@ -18,23 +18,38 @@ pub struct TenancyConfig {
     #[env("TENANCY_DATABASE_PREFIX", default = "tenant_")]
     pub database_prefix: String,
 
+    /// With `schema` isolation, the schemas a tenant's connection sees after its own, such as one
+    /// that holds your PostgreSQL extensions: `TENANCY_SEARCH_PATH=extensions`.
+    #[env("TENANCY_SEARCH_PATH", separator = ",")]
+    pub search_path: Vec<String>,
+
+    /// With `schema` isolation, whether each tenant's connection runs as a PostgreSQL role of the
+    /// tenant's own, which can use the tenant's schema and no other tenant's.
+    #[env("TENANCY_SCHEMA_ROLES", default = false)]
+    pub schema_roles: bool,
+
+    /// How long, in seconds, the tenant a request names is remembered before it's looked up
+    /// again. `0`, the default, looks it up on every request.
+    #[env("TENANCY_CACHE_SECONDS", default = 0)]
+    pub cache_seconds: u64,
+
     /// The hosts that serve the central application. Without any, the host of `APP_URL` is the
     /// only central host.
     #[env("TENANCY_CENTRAL_DOMAINS", separator = ",")]
     pub central_domains: Vec<String>,
 
     /// A request header that names the tenant, such as `X-Tenant`, for API clients that call a
-    /// central domain. Without one, headers never identify a tenant.
+    /// central domain on your `api` routes. Without one, headers never identify a tenant.
     #[env("TENANCY_HEADER")]
     pub header: Option<String>,
 
     /// The most tenants that keep a connection pool at once. Past it, the pool of the tenant that
     /// has gone unused longest, and that nothing is using, is closed, and opens again the next
     /// time that tenant is used. `0` sets no limit.
-    #[env("TENANCY_MAX_OPEN_TENANTS", default = 100)]
+    #[env("TENANCY_MAX_OPEN_TENANTS", default = 20)]
     pub max_open_tenants: usize,
 
     /// The most connections each tenant's pool may open. A tenant that's idle holds none.
-    #[env("TENANCY_MAX_CONNECTIONS", default = 5)]
+    #[env("TENANCY_MAX_CONNECTIONS", default = 3)]
     pub max_connections: u32,
 }

@@ -87,6 +87,9 @@ pub(crate) async fn sweep_schemas(central: &AnyConnection, configured: &str) -> 
             let name = name.replace('"', "\"\"");
             let sql = format!("DROP SCHEMA IF EXISTS \"{name}\" CASCADE");
             central.query(AssertSqlSafe(sql)).statement().await?;
+            // The schema's own role, when it had one. A role with grants left elsewhere stays.
+            let sql = format!("DROP ROLE IF EXISTS \"{name}\"");
+            let _ = central.query(AssertSqlSafe(sql)).statement().await;
         }
     }
 

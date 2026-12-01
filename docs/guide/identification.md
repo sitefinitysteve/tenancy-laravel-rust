@@ -29,6 +29,16 @@ Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy needs 
 
 The provider adds `IdentifyTenant` to the front of the `web` and `api` middleware groups. It has to be first: the `web` group starts the session, and with the database session driver, a tenant's session belongs in the tenant's database.
 
+## Remembering the tenant
+
+Each request looks its tenant up in your central database. To skip that query for a while, set how many seconds a tenant is remembered:
+
+```ini
+TENANCY_CACHE_SECONDS=30
+```
+
+Each process remembers the tenants its requests named, so a change to a tenant, such as taking it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it, takes up to that long to reach every process. Queued jobs always look their tenant up afresh.
+
 ## Sessions
 
 A session belongs to the tenant it began in. That holds whichever session driver you use:
@@ -82,7 +92,9 @@ An API client that calls your central domain can name its tenant in a request he
 TENANCY_HEADER=X-Tenant
 ```
 
-A request to a central domain with `X-Tenant: acme` then runs as `acme`, and a request that names a tenant that doesn't exist gets a `404`. Without the setting, headers never identify a tenant.
+A request to an `api` route on a central domain with `X-Tenant: acme` then runs as `acme`, and a request that names a tenant that doesn't exist gets a `404`. Without the setting, headers never identify a tenant.
+
+The header is read on your `api` routes only. On a `web` route, a browser sends its cookies and session along, and a header that chose the tenant there would let any page that can set one choose whose data that session acts on.
 
 ::: danger A header is a claim, not proof
 Anyone can send any header. Identifying the tenant only chooses the database. Your routes still have to check that the caller is allowed to act for that tenant, such as by authenticating a token that belongs to it.

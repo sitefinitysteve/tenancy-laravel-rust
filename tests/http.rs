@@ -99,16 +99,25 @@ async fn a_header_names_the_tenant_when_one_is_configured() -> laravel::Result<(
         app.command("migrate --force").await.assert_successful();
         tenant("acme").await?;
 
-        app.get("/whoami")
+        app.get("/api/whoami")
             .header("x-tenant", "acme")
             .await
             .assert_ok()
             .assert_see("acme");
-        app.get("/whoami")
+        app.get("/api/whoami")
             .header("x-tenant", "nobody")
             .await
             .assert_not_found();
-        app.get("/whoami").await.assert_ok().assert_see("central");
+        app.get("/api/whoami")
+            .await
+            .assert_ok()
+            .assert_see("central");
+        // On a `web` route, where a browser's session comes along, a header names nobody.
+        app.get("/whoami")
+            .header("x-tenant", "acme")
+            .await
+            .assert_ok()
+            .assert_see("central");
 
         Ok(())
     })
@@ -120,7 +129,7 @@ async fn a_header_is_ignored_unless_one_is_configured(app: Application) -> larav
     app.command("migrate --force").await.assert_successful();
     tenant("acme").await?;
 
-    app.get("/whoami")
+    app.get("/api/whoami")
         .header("x-tenant", "acme")
         .await
         .assert_ok()
@@ -320,4 +329,28 @@ async fn an_impersonation_token_signs_in_once_at_its_own_tenant(
         .assert_forbidden();
 
     Ok(())
+}
+
+#[laravel::test]
+async fn a_requests_tenant_can_be_remembered_for_a_while() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_CACHE_SECONDS", "60")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        app.get("/whoami").for_tenant(&acme).await.assert_ok();
+
+        // Both rows go. Only the tenant a request named lately is still answered for.
+        Tenant::query().delete().await?;
+
+        app.get("/projects").for_tenant(&acme).await.assert_ok();
+        app.get("/projects")
+            .for_tenant(&globex)
+            .await
+            .assert_not_found();
+
+        Ok(())
+    })
+    .await
 }

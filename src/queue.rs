@@ -69,6 +69,19 @@ impl TenantAware {
             ));
         };
 
+        // The key may belong to another tenant by now, when the one that dispatched this job was
+        // deleted and its key given away. The primary key tells them apart.
+        let dispatcher = laravel::context::get_hidden::<String>(scope::HIDDEN_ID);
+        if dispatcher.is_some_and(|dispatcher| dispatcher != tenant.id) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "the tenant `{key}` that dispatched this job no longer exists: \
+                     another tenant has its key now"
+                ),
+            ));
+        }
+
         scope::enter(tenancy.bind_entry(&tenant).await?, future).await
     }
 }

@@ -63,3 +63,30 @@ async fn a_worker_runs_a_job_as_its_tenant() -> laravel::Result<()> {
     })
     .await
 }
+
+#[laravel::test]
+async fn a_job_doesnt_run_as_a_later_tenant_with_the_same_key() -> laravel::Result<()> {
+    let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let first = common::tenant("acme").await?;
+        first
+            .run(async { common::RecordTenant.dispatch().await.map(drop) })
+            .await?;
+
+        // The tenant is deleted before a worker gets to its job, and its key is given away.
+        first.drop_database().await?;
+        common::Tenant::query().delete().await?;
+        let second = common::tenant("acme").await?;
+        assert_ne!(first.id, second.id);
+
+        app.command("queue:work --stop-when-empty").await;
+
+        assert!(second.run(common::names()).await?.is_empty());
+        assert!(common::names().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}

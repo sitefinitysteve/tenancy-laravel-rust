@@ -88,13 +88,41 @@ impl Tenancy {
                 if let Some(configured) = swept {
                     databases::sweep_schemas(&central, &configured).await?;
                 }
-                let sql = format!("CREATE SCHEMA IF NOT EXISTS {}", quote(&database, '"'));
+                let schema = quote(&database, '"');
+                let mut statements = Vec::new();
+                if self.config.schema_roles {
+                    // A role of the tenant's own, which owns its schema. The application's role
+                    // is made a member, so its connections can become the tenant's role.
+                    let exists = format!(
+                        "SELECT 1 FROM pg_roles WHERE rolname = {}",
+                        quote(&database, '\'')
+                    );
+                    if central
+                        .query(AssertSqlSafe(exists))
+                        .select()
+                        .await?
+                        .is_empty()
+                    {
+                        statements.push(format!("CREATE ROLE {schema} NOLOGIN"));
+                    }
+                    statements.push(format!("GRANT {schema} TO CURRENT_USER"));
+                    statements.push(format!(
+                        "CREATE SCHEMA IF NOT EXISTS {schema} AUTHORIZATION {schema}"
+                    ));
+                    for extra in self.search_path()? {
+                        statements.push(format!(
+                            "GRANT USAGE ON SCHEMA {} TO {schema}",
+                            quote(extra, '"')
+                        ));
+                    }
+                } else {
+                    statements.push(format!("CREATE SCHEMA IF NOT EXISTS {schema}"));
+                }
+                for sql in statements {
+                    central.query(AssertSqlSafe(sql)).statement().await?;
+                }
 
-                central
-                    .query(AssertSqlSafe(sql))
-                    .statement()
-                    .await
-                    .map(drop)
+                Ok(())
             }
             .await;
             central.close().await;
@@ -160,12 +188,26 @@ impl Tenancy {
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
-            let sql = format!("DROP SCHEMA IF EXISTS {} CASCADE", quote(&database, '"'));
-            let dropped = central
-                .query(AssertSqlSafe(sql))
-                .statement()
-                .await
-                .map(drop);
+            let schema = quote(&database, '"');
+            let mut statements = vec![format!("DROP SCHEMA IF EXISTS {schema} CASCADE")];
+            if self.config.schema_roles {
+                // What the role was granted elsewhere goes first, or PostgreSQL keeps the role.
+                for extra in self.search_path()? {
+                    statements.push(format!(
+                        "REVOKE ALL ON SCHEMA {} FROM {schema}",
+                        quote(extra, '"')
+                    ));
+                }
+                statements.push(format!("DROP ROLE IF EXISTS {schema}"));
+            }
+            let dropped = async {
+                for sql in statements {
+                    central.query(AssertSqlSafe(sql)).statement().await?;
+                }
+
+                Ok(())
+            }
+            .await;
             central.close().await;
 
             return dropped;

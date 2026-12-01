@@ -20,10 +20,17 @@ pub(crate) const VALUE: &str = "tenant";
 /// to be read in logs, nothing else has a reason to write this one.
 pub(crate) const HIDDEN: &str = "tenancy.tenant";
 
+/// The hidden context value that holds the tenant's primary key. A key can be given to a new
+/// tenant once its first owner is deleted. A primary key can't, so a queued job checks this to
+/// tell the tenant that dispatched it from a later one with the same key.
+pub(crate) const HIDDEN_ID: &str = "tenancy.tenant_id";
+
 /// The tenant a context is bound to, and the database connection its queries use.
 #[derive(Debug, Clone)]
 pub(crate) struct Bound {
     pub key: String,
+    /// The tenant's primary key, which no later tenant has, even one given the same key.
+    pub id: String,
     pub connection: String,
     /// Held for as long as any work is bound to the tenant, so its connection stays open.
     pub _lease: Arc<Lease>,
@@ -131,6 +138,7 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
 
     laravel::context::add(VALUE, &bound.key);
     laravel::context::add_hidden(HIDDEN, &bound.key);
+    laravel::context::add_hidden(HIDDEN_ID, &bound.id);
 
     let response = db::using_connection(bound.connection, async {
         let response = next.run(request).await;
@@ -164,6 +172,7 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
     let (mut logged, mut hidden) = framework::values(&context);
     logged.insert(VALUE.to_owned(), bound.key.clone().into());
     hidden.insert(HIDDEN.to_owned(), bound.key.clone().into());
+    hidden.insert(HIDDEN_ID.to_owned(), bound.id.clone().into());
     framework::restore_values(&fresh, logged, hidden);
 
     let connection = bound.connection.clone();
@@ -203,6 +212,7 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     let fresh = framework::fresh(&context);
     logged.remove(VALUE);
     hidden.remove(HIDDEN);
+    hidden.remove(HIDDEN_ID);
     framework::restore_values(&fresh, logged, hidden);
     let central = laravel::config().database.default.clone();
 

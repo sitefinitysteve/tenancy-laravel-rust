@@ -72,3 +72,7 @@ app.get("/projects")
     .await
     .assert_ok();
 ```
+
+## Keeping a large suite fast
+
+Each tenant a test creates gets a database or schema of its own, with your tenant migrations run on it. With many migrations and many tests, that adds up. Create tenants only in the tests that need one, and share one tenant between the assertions of a test where you can.
