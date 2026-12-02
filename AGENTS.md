@@ -57,7 +57,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 4. **No tenant may reach central or system data.** Name validation in `src/tenancy.rs` refuses the central database (however its URL is spelled), system databases, `public` and other system schemas, and over-long or malformed keys. New ways to name a database, schema, role or connection need the same checks.
 5. **Queues live in the central database.** `TenantAware` carries the tenant's key *and* primary key, so a job never runs as a later tenant that reused the key. Don't weaken that check.
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
-7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** That boundary is why `Cargo.toml` pins Laravel Rust exactly (`=0.1.3`). A framework upgrade should mean rechecking that one file. Don't change the pin as a side effect of other work.
+7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** That boundary is why `Cargo.toml` accepts only the versions of Laravel Rust the suite has passed on (`>=0.1.3, <=0.1.4`), and CI runs every job on each of them. Accepting a new version means rechecking that one file, running the full matrix on it, and adding it to the range and to CI's `laravel` lists. Don't widen the range as a side effect of other work.
 
 `docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each. If you add, change or remove a guarantee, update both.
 

@@ -3,7 +3,7 @@
 This guide adds tenancy to a new application made with `laravel new example-app --rust`. Each tenant gets a database of its own, and a request to `acme.example.com` runs on the `acme` tenant's database. To keep tenants in shared tables, or in a schema each, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-The package pins one exact version of Laravel Rust, `0.1.3`, because running tenant migrations uses a part of the framework that isn't public yet. Your application has to use the same version.
+The package works with Laravel Rust `0.1.3` and `0.1.4`, and no other version yet. Running tenant migrations uses a part of the framework that isn't public, so each new version of Laravel Rust is tested before the package accepts it. An application on either version installs it as it is.
 :::
 
 ## Add the package
