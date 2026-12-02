@@ -33,7 +33,7 @@ impl ExportProjects {
 
 Dispatch it as usual. Inside a tenant's request, or inside `tenant.run(..)`, the job runs as that tenant. Dispatched from the central context, it runs there.
 
-With [a central connection of its own](/guide/central#a-central-connection-of-its-own), a job without `TenantAware` fails instead of running on your central database.
+With [strict mode](/guide/central#strict-mode), a job without `TenantAware` fails instead of running on your central database.
 
 The tenant is looked up again each time the job is attempted. A job for a tenant that has been deleted fails, instead of running against nothing. So does a job whose tenant was deleted and whose key has since been given to another tenant: the job remembers its tenant's primary key, and the new tenant's is different.
 
@@ -110,3 +110,5 @@ Laravel keeps a debounced job's claim in your cache, under a key that doesn't na
 Workers look for jobs in your central database, so that's where a tenant's jobs wait. The provider points the database queue, its failed jobs, and its batches at your central connection, so there's nothing to set. Keep the queue's tables in your application's own migrations, not your tenant migrations.
 
 To keep them on another connection, set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, or the batch store's connection as you would in any application. A value you set is left alone.
+
+A database queue you add in your own configuration is added after the provider has run, so give it a connection yourself. The application won't start with one that has none, and the error names it.

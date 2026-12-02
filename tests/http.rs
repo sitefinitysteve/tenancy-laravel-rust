@@ -83,11 +83,14 @@ async fn a_tenant_answers_at_a_domain_of_its_own(app: Application) -> laravel::R
         .await
         .assert_ok()
         .assert_see("acme");
-    app.get("/whoami")
-        .header("host", "nobody.test")
-        .await
-        .assert_ok()
-        .assert_see("central");
+    // A host that's nobody's reaches nothing. It never falls through to the central application,
+    // in a group or out of one.
+    for route in ["/whoami", "/ungrouped", "/pricing"] {
+        app.get(route)
+            .header("host", "nobody.test")
+            .await
+            .assert_not_found();
+    }
 
     Ok(())
 }
@@ -349,6 +352,43 @@ async fn a_requests_tenant_can_be_remembered_for_a_while() -> laravel::Result<()
             .for_tenant(&globex)
             .await
             .assert_not_found();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_throttle_counts_each_tenants_requests_apart() -> laravel::Result<()> {
+    // The store every tenant shares, where a count under a user's ID alone would be shared too.
+    let app = common::configure_with([("CACHE_STORE", "memory")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        // Two requests a minute. The same client spends `acme`'s, and `globex`'s are untouched.
+        for _ in 0..2 {
+            app.get("/throttled").for_tenant(&acme).await.assert_ok();
+        }
+        app.get("/throttled")
+            .for_tenant(&acme)
+            .await
+            .assert_status(429);
+        app.get("/throttled").for_tenant(&globex).await.assert_ok();
+
+        // Laravel's own throttle, for contrast, counts the two tenants together.
+        for _ in 0..2 {
+            app.get("/throttled-together")
+                .for_tenant(&acme)
+                .await
+                .assert_ok();
+        }
+        app.get("/throttled-together")
+            .for_tenant(&globex)
+            .await
+            .assert_status(429);
 
         Ok(())
     })

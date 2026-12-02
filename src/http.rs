@@ -5,6 +5,7 @@ use std::ops::Deref;
 use laravel::axum::extract::FromRequestParts;
 use laravel::axum::http::request::Parts;
 use laravel::http::{Middleware, Next, Request, Response};
+use laravel::rate_limit::Limit;
 
 use crate::scope;
 use crate::tenancy::Tenancy;
@@ -54,12 +55,13 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
 /// - A request to `acme.example.com` runs as the tenant whose key is `acme`. A subdomain that isn't
 ///   a tenant gets a `404`, and never reaches a central route.
 /// - A request to any other host runs as the tenant that
-///   [`find_by_domain`](crate::Tenantable::find_by_domain) returns for it, if you've implemented it.
+///   [`find_by_domain`](crate::Tenantable::find_by_domain) returns for it, and gets a `404` when
+///   no tenant owns the host. Only a central domain runs the central application.
 /// - A request to an `api` route on a central domain that carries the header named by
 ///   `TENANCY_HEADER` runs as the tenant whose key is the header's value, and gets a `404` when
 ///   there's no such tenant. A header never names the tenant on a `web` route, where a browser's
 ///   cookies and session come along with it.
-/// - Any other request runs in the central context.
+/// - A request to a central domain runs in the central context.
 #[derive(Debug, Clone, Copy)]
 pub struct IdentifyTenant {
     by: By,
@@ -99,17 +101,22 @@ impl Middleware for IdentifyTenant {
                 }
             }
             By::Host if central => None,
-            By::Host => match tenancy.subdomain(&host) {
-                Some(key) => Some(tenancy.find_or_404(&key).await?),
-                None => tenancy.find_by_domain(&host).await?,
-            },
+            // A host is a central domain, a tenant's, or nobody's, and nobody's host reaches
+            // nothing: it never falls through to the central application.
+            By::Host => Some(match tenancy.subdomain(&host) {
+                Some(key) => tenancy.find_or_404(&key).await?,
+                None => tenancy
+                    .find_by_domain(&host)
+                    .await?
+                    .ok_or_else(|| laravel::abort(404))?,
+            }),
         };
 
         match tenant {
             Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
-            // Where central has a connection of its own, only a request to a central domain is
-            // put on it. Any other host that names no tenant stays on the default connection.
-            None if self.by == By::Host && central && scope::central_is_named() => {
+            // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request to
+            // a central domain is.
+            None if self.by == By::Host && scope::strict() => {
                 Ok(scope::bind_central(next, request).await)
             }
             None => Ok(next.run(request).await),
@@ -304,5 +311,134 @@ impl Middleware for ScopeSessions {
         }
 
         Ok(next.run(request).await)
+    }
+}
+
+/// Laravel's [`Throttle`](laravel::http::middleware::Throttle), with a count for each tenant.
+///
+/// Laravel counts a client's requests under the signed-in user's ID, or the client's address.
+/// On a cache every tenant shares, the user with ID `1` at one tenant and the user with ID `1` at
+/// another would share a count. This one counts each tenant's apart, and is otherwise the same:
+///
+/// ```ignore
+/// use tenancy::http::Throttle;
+///
+/// route.post("/messages", messages::store).middleware(Throttle::per_minute(60));
+/// ```
+///
+/// In the central context it counts as Laravel's does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Throttle {
+    limit: Limit,
+    more: Vec<Limit>,
+    bucket: Option<String>,
+    key: ThrottleKey,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ThrottleKey {
+    Client,
+    Global,
+    Custom(String),
+}
+
+impl Throttle {
+    /// Allows `limit` requests from each client.
+    #[must_use]
+    pub fn new(limit: Limit) -> Self {
+        Self {
+            limit,
+            more: Vec::new(),
+            bucket: None,
+            key: ThrottleKey::Client,
+        }
+    }
+
+    /// Allows `max` requests a second from each client.
+    #[must_use]
+    pub fn per_second(max: u32) -> Self {
+        Self::new(Limit::per_second(max))
+    }
+
+    /// Allows `max` requests a minute from each client.
+    #[must_use]
+    pub fn per_minute(max: u32) -> Self {
+        Self::new(Limit::per_minute(max))
+    }
+
+    /// Allows `max` requests an hour from each client.
+    #[must_use]
+    pub fn per_hour(max: u32) -> Self {
+        Self::new(Limit::per_hour(max))
+    }
+
+    /// Allows `max` requests a day from each client.
+    #[must_use]
+    pub fn per_day(max: u32) -> Self {
+        Self::new(Limit::per_day(max))
+    }
+
+    /// Adds a second limit, such as a daily one beside one for each minute.
+    #[must_use]
+    pub fn and(mut self, limit: Limit) -> Self {
+        self.more.push(limit);
+        self
+    }
+
+    /// Counts requests in this bucket, separately from throttles that use another bucket or none.
+    #[must_use]
+    pub fn bucket(mut self, bucket: impl Into<String>) -> Self {
+        self.bucket = Some(bucket.into());
+        self
+    }
+
+    /// Counts requests under `key`, instead of under each client.
+    #[must_use]
+    pub fn by(mut self, key: impl Into<String>) -> Self {
+        self.key = ThrottleKey::Custom(key.into());
+        self
+    }
+
+    /// Counts every client's requests together.
+    #[must_use]
+    pub fn global(mut self) -> Self {
+        self.key = ThrottleKey::Global;
+        self
+    }
+
+    /// Laravel's throttle for these limits, counting in the current tenant's own bucket.
+    fn for_current_tenant(&self) -> laravel::http::middleware::Throttle {
+        let mut throttle = self.more.iter().copied().fold(
+            laravel::http::middleware::Throttle::new(self.limit),
+            laravel::http::middleware::Throttle::and,
+        );
+
+        // Laravel names a throttle's counts after its bucket, or after its limits when it has
+        // none. A tenant's counts take the tenant's name as well, so the bucket is always given.
+        if let Some(tenant) = scope::key() {
+            let bucket = self.bucket.clone().unwrap_or_else(|| {
+                let limits: Vec<_> = std::iter::once(&self.limit)
+                    .chain(&self.more)
+                    .map(|limit| format!("{}/{}", limit.max(), limit.millis()))
+                    .collect();
+
+                limits.join(":")
+            });
+            throttle = throttle.bucket(format!("tenant:{tenant}:{bucket}"));
+        } else if let Some(bucket) = &self.bucket {
+            throttle = throttle.bucket(bucket.clone());
+        }
+
+        match &self.key {
+            ThrottleKey::Client => throttle,
+            ThrottleKey::Global => throttle.global(),
+            ThrottleKey::Custom(key) => throttle.by(key.clone()),
+        }
+    }
+}
+
+impl Middleware for Throttle {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        self.for_current_tenant().handle(request, next).await
     }
 }

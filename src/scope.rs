@@ -79,27 +79,29 @@ fn held(context: &Context) -> Option<Arc<Bound>> {
     framework::local::<Slot>(context).0.get().cloned()
 }
 
-/// The name of the connection the central application's data is on: the one named by
-/// `TENANCY_CENTRAL_CONNECTION`, or the application's default connection.
-pub(crate) fn central_connection() -> String {
-    let config = laravel::config();
+/// The name the default connection is given when `TENANCY_STRICT` is on. No connection has it,
+/// so a query that's neither a tenant's nor central fails, and Laravel's error for a connection
+/// that isn't defined quotes the name, which says what to do.
+pub(crate) const NOWHERE: &str = "nowhere: run this as a tenant, or inside tenancy::central(..)";
 
-    config
-        .section::<crate::TenancyConfig>()
-        .central_connection
-        .clone()
-        .unwrap_or_else(|| config.database.default.clone())
+/// The name of the connection the central application's data is on.
+pub(crate) fn central_connection() -> String {
+    laravel::config().database.default.clone()
 }
 
-/// Whether the central connection has a name of its own, which leaves the default connection
-/// for work that's neither a tenant's nor, on purpose, central.
-pub(crate) fn central_is_named() -> bool {
-    central_connection() != laravel::config().database.default
+/// Whether work has to say where it runs, with `TENANCY_STRICT`.
+pub(crate) fn strict() -> bool {
+    laravel::config().section::<crate::TenancyConfig>().strict
 }
 
 /// Whether queries with no connection of their own go to the central database right now.
 fn on_central() -> bool {
     db::manager().default_connection_name() == central_connection()
+}
+
+/// Whether queries with no connection of their own go nowhere right now.
+fn nowhere() -> bool {
+    db::manager().default_connection_name() == NOWHERE
 }
 
 /// The tenant the current work runs as.
@@ -110,7 +112,7 @@ fn on_central() -> bool {
 pub(crate) fn current() -> Option<Arc<Bound>> {
     let context = Context::current()?;
 
-    held(&context).filter(|_| !on_central())
+    held(&context).filter(|_| !on_central() && !nowhere())
 }
 
 /// Returns the key of the tenant the current work runs as, or `None` in the central context.
@@ -131,7 +133,7 @@ pub(crate) fn key_in(helper: &str) -> Option<String> {
     let context = context(helper);
 
     held(&context)
-        .filter(|_| !on_central())
+        .filter(|_| !on_central() && !nowhere())
         .map(|bound| bound.key.clone())
 }
 
@@ -237,8 +239,8 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     Box::pin(fresh.scope(db::using_connection(central_connection(), future))).await
 }
 
-/// Runs the rest of a request to a central domain on the central connection, when that
-/// connection has a name of its own. A request's context is its own already, so nothing else
+/// Runs the rest of a request to a central domain on the central connection, with
+/// `TENANCY_STRICT`, where nothing is central unless it's put there. A request's context is its own already, so nothing else
 /// about it changes.
 pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
     db::using_connection(central_connection(), async {

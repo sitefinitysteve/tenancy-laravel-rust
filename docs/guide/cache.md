@@ -42,7 +42,7 @@ Nothing stops a key without `tenancy::cache::key` from being shared between tena
 Some of Laravel's own features keep their state in your default cache store, under keys that don't name the tenant. On a store every tenant shares, they're shared too:
 
 - **Password resets.** A reset token is kept under the user's ID. Where two tenants each have a user `1`, a token issued at one tenant is accepted at the other.
-- **Rate limits and debounced jobs**, unless you put the tenant in their keys.
+- **Rate limits and debounced jobs**, unless you put the tenant in their keys. For routes, the package's [`Throttle`](/guide/central#rate-limits) does it for you.
 
 With the database store these are kept in each tenant's own database, so use it when tenants have users of their own.
 

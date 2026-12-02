@@ -28,8 +28,10 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
 | Maintenance mode | [`Tenantable::is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 | Pending tenants | [`Tenantable::is_pending`](/guide/tenants#pending-tenants) |
-| `central_connection`, `CentralConnection` | [`TENANCY_CENTRAL_CONNECTION`](/guide/central#a-central-connection-of-its-own) and `#[model(connection = "..")]` |
-| `PreventAccessFromUnwantedDomains` | Built in: the tenant is identified on [every request](/guide/central#where-central-code-runs) |
+| `central_connection`, `CentralConnection` | Your default connection, and `#[model(connection = "..")]`. [`TENANCY_STRICT`](/guide/central#strict-mode) makes work with no tenant fail unless it's inside `tenancy::central` |
+| `PreventAccessFromUnwantedDomains` | Built in: the tenant is identified on [every request](/guide/central#where-central-code-runs), and a host that's nobody's gets a `404` |
+| `central_domains` | `TENANCY_CENTRAL_DOMAINS` |
+| Rate limiting with `CacheTenancyBootstrapper` | [`tenancy::http::Throttle`](/guide/central#rate-limits) |
 | User impersonation | [`tenancy::impersonation`](/guide/impersonation) |
 | Universal routes | A route with neither `RequireTenant` nor `RequireCentral` |
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |
@@ -37,6 +39,32 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `tenants:migrate -p` | `tenants:migrate --concurrency N` |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
+
+## Names that changed
+
+Where a name here differs from Tenancy for Laravel's, this is why. Laravel Rust's own word comes first, and Tenancy for Laravel's where Laravel has none.
+
+| Tenancy for Laravel | Here | Why |
+| --- | --- | --- |
+| `tenancy()->initialize($tenant)`, `tenancy()->end()` | `tenant.run(..)` | A tenant is a scope around a piece of work, with nothing to end |
+| `tenant()`, `tenancy()->tenant` | `Tenant::current()`, `Current<Tenant>` | Named like Laravel's `Authenticated<User>` |
+| `tenant('id')`, `getTenantKey()` | `tenancy::key()`, `tenant_key()` | "Key" throughout, as in `getTenantKey` |
+| The `Tenant` model, `TenantWithDatabase` | `Tenantable` | A trait for your own model, like `Authenticatable` |
+| `InitializeTenancyByDomain`, `...BySubdomain`, `...ByRequestData` | `IdentifyTenant` | One middleware, installed for you. "Identify" is what it does: nothing is initialized |
+| `InitializeTenancyByPath` | `IdentifyTenantByPath` | The same, for the one you add yourself |
+| `PreventAccessFromUnwantedDomains` | `RequireTenant`, `RequireCentral` | Named like Laravel's `RequireVerifiedEmail`. Hosts that are nobody's are refused without a middleware |
+| `central_connection`, `CentralConnection` | Your default connection | One name and one pool for central |
+| `tenancy.database.prefix` | `TENANCY_DATABASE_PREFIX` | Settings are environment variables, as Laravel Rust's are |
+| `tenancy_db_name` | `Tenantable::database()` | A method on your model in place of an internal key |
+| `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | `Tenantable::database_server()` | One URL, as `DATABASE_URL` is |
+| `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()` | A call you make, in place of a job pipeline |
+| `Jobs\DeleteDatabase` | `tenant.drop_database()` | "Drop", as SQL and `tenants:migrate-fresh` say |
+| `QueueTenancyBootstrapper` | `TenantAware` | A job middleware, named beside `Queueable` |
+| `BelongsToTenant` | `tenancy::belongs_to_tenant(tx, "table")` | A line in the migration. Your models need nothing |
+| `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` | A setting in place of a class to choose |
+| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | It returns who to sign in as, and you sign them in |
+| `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | The same | |
+| `--tenants=` | `--tenant`, repeated | One tenant for each flag, as Laravel Rust's options read |
 
 ## What's different
 

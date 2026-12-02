@@ -4,12 +4,16 @@ use laravel::config::app::Environment;
 use laravel::config::queue::{ConnectionConfig as QueueConnection, FailedJobs};
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
+use laravel::db;
 use laravel::db::Migrations;
+use laravel::db::sqlx::AssertSqlSafe;
 use laravel::foundation::ServiceProvider;
+use laravel::session::StartSession;
 
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
-use crate::tenancy::Tenancy;
+use crate::scope;
+use crate::tenancy::{Tenancy, central_schema_statements};
 use crate::tenant::{Catalog, Tenantable};
 use crate::testing::databases;
 
@@ -64,11 +68,16 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // Workers look for jobs in the central database, so that's where a tenant's jobs wait,
         // along with its failed jobs and batches. Without this, the database queue would follow
         // the tenant's connection, and store each job where no worker looks.
-        let central = config
-            .section::<TenancyConfig>()
-            .central_connection
-            .clone()
-            .unwrap_or_else(|| config.database.default.clone());
+        let central = config.database.default.clone();
+        // With `TENANCY_CENTRAL_SCHEMA`, the central connection is put in that schema, which is
+        // made first, so that a database that's new, as each test's is, can be migrated.
+        let statements = central_schema_statements(config.section::<TenancyConfig>());
+        if let Some(mut connection) = config.database.connections.get(&central).cloned() {
+            for statement in statements {
+                connection = connection.initialize(AssertSqlSafe(statement));
+            }
+            config.database.add_connection(&central, connection);
+        }
         for connection in config.queue.connections.values_mut() {
             if let QueueConnection::Database(queue) = connection {
                 queue.connection.get_or_insert_with(|| central.clone());
@@ -82,11 +91,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
     fn register(&self, app: &mut Registrar) {
         let config = app.config();
-        let name = config
-            .section::<TenancyConfig>()
-            .central_connection
-            .clone()
-            .unwrap_or_else(|| config.database.default.clone());
+        let name = config.database.default.clone();
         let central = config.database.connections.get(&name).cloned();
         let configured = config.section::<TenancyConfig>().database_prefix.clone();
         let mut settings = config.section::<TenancyConfig>().clone();
@@ -104,8 +109,13 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // the `web` group, so a tenant's session is read from the tenant's database.
         app.middleware().append(IdentifyTenant::BY_HOST);
         app.middleware().web(|web| {
-            // After the session starts, so a session can't follow its cookie to another tenant.
-            web.append(ScopeSessionsToDomain);
+            // Straight after the session starts, so a session can't follow its cookie to another
+            // tenant, and ahead of the request forgery check, so its forgery token can't either.
+            if web.contains::<StartSession>() {
+                web.replace((StartSession, ScopeSessionsToDomain));
+            } else {
+                web.append(ScopeSessionsToDomain);
+            }
         });
         app.middleware().api(|api| {
             api.prepend(IdentifyTenant::BY_HEADER);
@@ -126,8 +136,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let tenancy = app.resolve::<Tenancy>().await.map_err(|_| {
             laravel::abort_with(
                 500,
-                "tenancy needs a central database connection: set `DB_CONNECTION` and `DATABASE_URL`, \
-                 or name a connection your application configures with `TENANCY_CENTRAL_CONNECTION`",
+                "tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
             )
         })?;
         let (central, _) = &tenancy.central;
@@ -149,6 +158,74 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         tenancy.isolation()?;
         tenancy.search_path()?;
         tenancy.central_url()?;
+        tenancy.central_schema()?;
+
+        // The statements that put the central connection in its schema were added before your
+        // own configuration ran. A connection your configuration replaced has lost them.
+        let statements = central_schema_statements(&tenancy.config);
+        let kept = statements.iter().all(|statement| {
+            tenancy
+                .central
+                .1
+                .init_sql
+                .iter()
+                .any(|sql| sql.as_str() == statement)
+        });
+        if !kept {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`TENANCY_CENTRAL_SCHEMA` puts the `{central}` connection in its schema, and your \
+                     configuration replaced that connection afterwards: change the connection you're given \
+                     instead of adding a new one under its name"
+                ),
+            ));
+        }
+
+        // Workers look for jobs in the central database. A database queue with no connection of
+        // its own follows the default one, which inside a tenant is the tenant's.
+        let config = laravel::config();
+        let queue = config
+            .queue
+            .connections
+            .iter()
+            .find_map(|(name, queue)| match queue {
+                QueueConnection::Database(queue) if queue.connection.is_none() => {
+                    Some(name.as_str())
+                }
+                _ => None,
+            });
+        let unpinned = queue
+            .map(|name| format!("the `{name}` queue connection"))
+            .or_else(|| match &config.queue.failed {
+                FailedJobs::Database(failed) if failed.connection.is_none() => {
+                    Some("the failed jobs table".to_owned())
+                }
+                _ => None,
+            })
+            .or_else(|| {
+                config
+                    .queue
+                    .batches
+                    .connection
+                    .is_none()
+                    .then(|| "the job batches table".to_owned())
+            });
+        if let Some(unpinned) = unpinned {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "{unpinned} has no database connection of its own, so a tenant's jobs would be kept in the \
+                     tenant's database, where no worker looks: give it `.connection(\"{central}\")`"
+                ),
+            ));
+        }
+
+        if tenancy.config.strict {
+            // Last, once Laravel has set its own database up on the central connection: from
+            // here on, the default connection is one that doesn't exist.
+            db::manager().set_default_connection(scope::NOWHERE);
+        }
 
         Ok(())
     }

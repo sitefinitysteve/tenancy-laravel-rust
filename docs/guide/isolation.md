@@ -21,7 +21,7 @@ That holds through everything async code does:
 
 **No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, or the name of a database the server keeps for itself, such as `postgres`. A tenant's schema can't be `public`, or a schema on `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant's database all refuse.
 
-**A tenant's domain never runs the central application.** The tenant is identified on every request, whichever group its route is in, or none. For the strictest setup, where work that's lost its tenant reaches no data at all, give central [a connection of its own](/guide/central#a-central-connection-of-its-own).
+**A tenant's domain never runs the central application.** The tenant is identified on every request, whichever group its route is in, or none. A host that's neither a central domain nor a tenant's gets a `404`. With [strict mode](/guide/central#strict-mode), work that has lost its tenant reaches no data at all.
 
 **A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
 

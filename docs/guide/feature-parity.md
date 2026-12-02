@@ -14,7 +14,7 @@ Each feature of [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com), and 
 | Tenant key generators (UUID, ULID, …) | ✅ | ➖ | The key is your model's route key, so you choose how it's made |
 | Run code as a tenant | ✅ | ✅ | [`tenant.run(..)`](/guide/running-as-a-tenant) and `try_run(..)` |
 | Run code as central | ✅ | ✅ | `tenancy::central(..)` |
-| A named central connection | ✅ | ✅ | [`TENANCY_CENTRAL_CONNECTION`](/guide/central#a-central-connection-of-its-own) |
+| A central connection apart from tenants' | ✅ | ✅ | Your default connection. [`TENANCY_STRICT`](/guide/central#strict-mode) makes unscoped work fail |
 | `initialize()`, `end()`, `reinitialize()` | ✅ | ➖ | A tenant is a scope around a piece of work |
 | Event system and job pipelines | ✅ | ➖ | Call `create_database` where you want it |
 | `Tenancy::$findWith` | ✅ | ➖ | You write the lookup in `find_by_domain` |

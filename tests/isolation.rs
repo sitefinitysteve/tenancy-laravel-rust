@@ -1144,43 +1144,15 @@ async fn the_central_application_can_live_in_a_schema_of_its_own() -> laravel::R
     if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
         return Ok(());
     }
-    let builder = common::configure()
-        .with_env("TENANCY_SEARCH_PATH", "extensions")
-        .with_config(|config, _| {
-            let central = config.database.connections["central"].clone();
-            config.database.add_connection(
-                "central",
-                central.initialize("SET search_path TO central, extensions"),
-            );
-        });
-    let app = common::create_from(builder);
+    // With the central tables out of `public`, `public` can be on a tenant's search path, which
+    // is where extensions are installed unless you say otherwise.
+    let app = common::configure_with([
+        ("TENANCY_CENTRAL_SCHEMA", "central"),
+        ("TENANCY_SEARCH_PATH", "public"),
+    ]);
 
     app.scope(async || {
-        // The schemas come before the migrations that put tables in them, so the database has to
-        // be there first.
-        let laravel::config::database::Source::Url(url) =
-            &laravel::config().database.connections["central"].source
-        else {
-            panic!("the test application's central connection has a URL");
-        };
-        let (server, database) = url.rsplit_once('/').expect("a database in the URL");
-        let postgres = db::manager().connect(laravel::config::database::ConnectionConfig::new(
-            format!("{server}/postgres"),
-        ))?;
-        postgres
-            .query(db::sqlx::AssertSqlSafe(format!(
-                "create database \"{database}\""
-            )))
-            .statement()
-            .await?;
-        postgres.close().await;
-        execute("create schema central").await?;
-        execute("create schema extensions").await?;
-        execute(
-            "create function extensions.shout(text) returns text language sql \
-             as 'select upper($1)'",
-        )
-        .await?;
+        // The schema is made for a database that's new, so its first migration can run.
         app.command("migrate --force").await.assert_successful();
         create!(Project { name: "Central" }).await?;
         let acme = tenant("acme").await?;
@@ -1200,7 +1172,12 @@ async fn the_central_application_can_live_in_a_schema_of_its_own() -> laravel::R
         )
         .await?;
         assert_eq!(public, "0");
-        // A tenant still sees the extensions, and not the central tables.
+        // A tenant still sees what's in `public`, and not the central tables.
+        execute(
+            "create function public.shout(text) returns text language sql \
+             as 'select upper($1)'",
+        )
+        .await?;
         assert_eq!(
             acme.run(value("select shout('rocket')".to_owned())).await?,
             "ROCKET"
@@ -1221,4 +1198,25 @@ async fn the_central_application_can_live_in_a_schema_of_its_own() -> laravel::R
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn a_queue_that_would_follow_a_tenants_connection_stops_the_application()
+-> laravel::Result<()> {
+    // A database queue added in the application's own configuration, after the provider pointed
+    // the ones it could see at the central connection.
+    let builder = common::configure().with_config(|config, _| {
+        config
+            .queue
+            .add_connection("imports", laravel::config::queue::DatabaseQueue::new());
+    });
+    let app = common::create_from(builder);
+
+    // A tenant's jobs on it would wait in the tenant's database, where no worker looks.
+    let booted = AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    Ok(())
 }

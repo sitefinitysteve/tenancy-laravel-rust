@@ -17,7 +17,7 @@ With `example.com` as a central domain:
 | `example.com` | Central |
 | `acme.example.com`, and `acme` is a tenant | The tenant `acme` |
 | `nobody.example.com`, and `nobody` isn't a tenant | Nothing. The response is a `404` |
-| Any other host | The tenant that owns the domain, if you [store tenants' domains](#a-domain-of-the-tenants-own). Otherwise central |
+| Any other host | The tenant that owns the domain, if you [store tenants' domains](#a-domain-of-the-tenants-own). Otherwise nothing. The response is a `404` |
 
 The third row is the important one. A subdomain that isn't a tenant never falls through to your central routes.
 
@@ -84,7 +84,7 @@ impl Tenantable for Tenant {
 }
 ```
 
-A request to a host that isn't a central domain, or a subdomain of one, is matched with it. When it returns `None`, the request runs in the central context.
+A request to a host that isn't a central domain, or a subdomain of one, is matched with it. When it returns `None`, the host is nobody's, and the request gets a `404`. Only a [central domain](/guide/central#where-central-code-runs) runs your central application.
 
 ::: warning Trust the tenant's domain
 Outside `local` and `testing`, Laravel only answers requests for `APP_URL` and its subdomains, and rejects any other host with a `400` before the request gets this far. Add each tenant's domain to your [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts).

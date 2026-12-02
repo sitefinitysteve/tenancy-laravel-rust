@@ -124,7 +124,9 @@ CREATE EXTENSION pg_trgm SCHEMA extensions;   -- or: ALTER EXTENSION pg_trgm SET
 TENANCY_SEARCH_PATH=extensions
 ```
 
-The schemas you list come after the tenant's own, so the tenant's tables win. `public` can't be listed, and the application won't start if it is: a tenant that's missing a table would silently read your central table of the same name.
+The schemas you list come after the tenant's own, so the tenant's tables win. `public` can't be listed while your central tables are in it, and the application won't start if it is: a tenant that's missing a table would silently read your central table of the same name.
+
+The other way round is to move your central tables instead, and leave the extensions where they are. See [Central in a schema of its own](/guide/central#central-in-a-schema-of-its-own).
 
 ### What a schema doesn't stop
 

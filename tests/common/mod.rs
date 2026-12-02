@@ -199,6 +199,11 @@ pub fn create_from(builder: ApplicationBuilder) -> Application {
 
 /// As [`create`], on a server, with Laravel's `refresh_database`.
 pub fn configure_refreshed() -> Application {
+    create_refreshed_from(configure())
+}
+
+/// As [`configure_refreshed`], from an application the test has configured further.
+pub fn create_refreshed_from(builder: ApplicationBuilder) -> Application {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let server = std::env::var("TENANCY_TEST_SERVER").expect("a test server");
@@ -210,7 +215,7 @@ pub fn configure_refreshed() -> Application {
     let isolation =
         std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_else(|_| "database".to_owned());
 
-    configure()
+    builder
         .with_env("TENANCY_ISOLATION", isolation)
         .with_env(
             "DATABASE_URL",
@@ -294,6 +299,12 @@ fn routes(route: &mut Router) {
                 format!("key={key:?} connection={connection} projects=[{projects}]")
             })))
         });
+        route
+            .get("/throttled", async || "Counted")
+            .middleware(tenancy::http::Throttle::per_minute(2));
+        route
+            .get("/throttled-together", async || "Counted")
+            .middleware(laravel::http::middleware::Throttle::per_minute(2));
         route.get("/settings", async |tenant: Current<Tenant>| {
             tenant.name.clone()
         });

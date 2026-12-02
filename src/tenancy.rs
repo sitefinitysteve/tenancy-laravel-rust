@@ -236,6 +236,7 @@ impl Tenancy {
                     || name == "information_schema"
                     || name.starts_with("pg_")
                     || self.search_path()?.contains(&name.as_str())
+                    || self.central_schema()? == Some(name.as_str())
                     || self
                         .central_schemas
                         .get()
@@ -283,6 +284,36 @@ impl Tenancy {
         }
     }
 
+    /// The schema the central application's tables are in, when `TENANCY_CENTRAL_SCHEMA` names
+    /// one other than `public`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the name can't be a schema's, or the central database isn't
+    /// PostgreSQL.
+    pub(crate) fn central_schema(&self) -> Result<Option<&str>> {
+        let Some(schema) = central_schema(&self.config) else {
+            return Ok(None);
+        };
+        if !is_database(schema) || schema == "information_schema" || schema.starts_with("pg_") {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{schema}` in `TENANCY_CENTRAL_SCHEMA` can't be your central schema: a name is made of \
+                     lowercase letters, digits, `-`, and `_`, and can't be one of PostgreSQL's own"
+                ),
+            ));
+        }
+        if !self.central_url()?.starts_with("postgres") {
+            return Err(laravel::abort_with(
+                500,
+                "`TENANCY_CENTRAL_SCHEMA` needs a PostgreSQL central database: other databases have no schemas",
+            ));
+        }
+
+        Ok(Some(schema))
+    }
+
     /// The schemas a tenant's connection sees after its own, with `schema` isolation.
     ///
     /// # Errors
@@ -296,12 +327,18 @@ impl Tenancy {
             if schema.is_empty() {
                 continue;
             }
-            if schema == "public" {
+            // Whichever schema holds the central tables can't be on a tenant's path: a tenant
+            // that's missing a table would read the central table of the same name.
+            let central = self.central_schema()?.unwrap_or("public");
+            if schema == central {
                 return Err(laravel::abort_with(
                     500,
-                    "`TENANCY_SEARCH_PATH` can't include `public`: a tenant that's missing a table would read \
-                     your central table of the same name. Move your extensions to a schema of their own, \
-                     such as `extensions`, and name that one",
+                    format!(
+                        "`TENANCY_SEARCH_PATH` can't include `{central}`, which holds your central tables: a \
+                         tenant that's missing a table would read your central table of the same name. Put \
+                         your extensions in a schema of their own, or your central tables in one with \
+                         `TENANCY_CENTRAL_SCHEMA`"
+                    ),
                 ));
             }
             if !is_database(schema) {
@@ -371,6 +408,12 @@ impl Tenancy {
     /// point at the copy of the database the test runs on.
     pub(crate) fn shared_database(&self) -> Result<ConnectionConfig> {
         let mut config = self.central.1.clone();
+        // What puts the central connection in its own schema isn't for a tenant's connection,
+        // which is put in the tenant's.
+        let central = central_schema_statements(&self.config);
+        config
+            .init_sql
+            .retain(|sql| !central.iter().any(|statement| statement == sql.as_str()));
         if let Some(database) = self.test_database.get() {
             config.source = Source::Url(tenant_url(self.central_url()?, database)?);
         }
@@ -650,6 +693,43 @@ pub(crate) fn port_of(url: &str) -> Option<&str> {
         .rsplit_once(':')
         .map(|(_, port)| port)
         .filter(|port| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// The schema `TENANCY_CENTRAL_SCHEMA` names, when it names one other than `public`.
+fn central_schema(config: &TenancyConfig) -> Option<&str> {
+    config
+        .central_schema
+        .as_deref()
+        .map(str::trim)
+        .filter(|schema| !schema.is_empty() && *schema != "public")
+}
+
+/// The statements that put the central connection in the schema `TENANCY_CENTRAL_SCHEMA` names:
+/// one that makes sure the schema exists, so a new database can be migrated, and one that sets the
+/// search path to it and the schemas of `TENANCY_SEARCH_PATH`. Empty without the setting, and when
+/// a name isn't one that's safe to write into a statement, which stops the application at boot.
+pub(crate) fn central_schema_statements(config: &TenancyConfig) -> Vec<String> {
+    let Some(schema) = central_schema(config).filter(|schema| is_database(schema)) else {
+        return Vec::new();
+    };
+    let extras: Vec<_> = config
+        .search_path
+        .iter()
+        .map(|extra| extra.trim())
+        .filter(|extra| !extra.is_empty())
+        .collect();
+    if !extras.iter().all(|extra| is_database(extra)) {
+        return Vec::new();
+    }
+    let path: Vec<_> = std::iter::once(schema)
+        .chain(extras)
+        .map(|schema| quote(schema, '"'))
+        .collect();
+
+    vec![
+        format!("CREATE SCHEMA IF NOT EXISTS {}", quote(schema, '"')),
+        format!("SET search_path TO {}", path.join(", ")),
+    ]
 }
 
 /// The most connections one process may hold: each open tenant's pool, full, and the central

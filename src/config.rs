@@ -14,12 +14,16 @@ pub struct TenancyConfig {
     #[env("TENANCY_ISOLATION", default = "database")]
     pub isolation: String,
 
-    /// The connection your central application's data is on, when it isn't your default
-    /// connection. With one named, your default connection can point nowhere, so that a query
-    /// with neither a tenant nor [`tenancy::central`](crate::central) around it fails instead of
-    /// reading central data.
-    #[env("TENANCY_CENTRAL_CONNECTION")]
-    pub central_connection: Option<String>,
+    /// Whether work has to say where it runs. With this on, a query that's neither a tenant's nor
+    /// inside [`tenancy::central`](crate::central) fails, where it would otherwise read your
+    /// central database.
+    #[env("TENANCY_STRICT", default = false)]
+    pub strict: bool,
+
+    /// With PostgreSQL, the schema your central application's tables are in, when it isn't
+    /// `public`. The provider creates it, and puts your central connection in it.
+    #[env("TENANCY_CENTRAL_SCHEMA")]
+    pub central_schema: Option<String>,
 
     /// What a tenant's database or schema name starts with. The tenant's key follows it.
     #[env("TENANCY_DATABASE_PREFIX", default = "tenant_")]
