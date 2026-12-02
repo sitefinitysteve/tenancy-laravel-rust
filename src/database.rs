@@ -287,9 +287,32 @@ impl Tenancy {
         }
         let bound = self.bound(tenant).await?;
         let connection = bound.connection.clone();
+        // In a test that uses `refresh_database`, the tenant's connection is kept in one
+        // transaction that never commits. On MySQL a statement that creates a table commits the
+        // transaction it's in, which that connection can't survive. There, the migrations run on
+        // a connection of their own, and the tables they make are there for the test's to see.
+        let apart = self.testing
+            && matches!(
+                db::connection(&connection)?.driver(),
+                Driver::MySql | Driver::MariaDb
+            );
 
         scope::enter(bound, async {
-            framework::migrate(db::connection(&connection)?, &self.migrations, starting).await
+            if !apart {
+                return framework::migrate(
+                    db::connection(&connection)?,
+                    &self.migrations,
+                    starting,
+                )
+                .await;
+            }
+            let mut config = self.connection_config(tenant)?;
+            config.max_connections = 1;
+            let own = db::manager().connect(config)?;
+            let ran = framework::migrate(own.clone(), &self.migrations, starting).await;
+            own.close().await;
+
+            ran
         })
         .await
     }

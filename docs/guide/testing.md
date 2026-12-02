@@ -61,6 +61,8 @@ There's nothing to set up, and no cleanup to write. The databases of the most re
 
 The database user your tests connect as needs permission to create and drop databases, as it does for `refresh_database`.
 
+On MySQL, creating a table commits the transaction it's in, and `refresh_database` keeps each connection in one transaction for the length of a test. The package runs a tenant's migrations on a connection of their own there, so `create_database` works in such a test. A tenant's tables stay for the rest of the test, and its rows roll back with it.
+
 ## Seeding a tenant's session
 
 A session belongs to the tenant it began in, so a session you seed with `with_session` for a tenant's request has to say so, or the package replaces it with an empty one. Name the tenant under `_tenant`:

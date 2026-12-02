@@ -1220,3 +1220,34 @@ async fn a_queue_that_would_follow_a_tenants_connection_stops_the_application()
 
     Ok(())
 }
+
+/// With Laravel's `refresh_database`, on a server, and a database for each tenant. On MySQL, a
+/// tenant's migrations can't run in the transaction the test's connection is kept in.
+#[laravel::test]
+async fn tenants_with_databases_work_in_a_refreshed_test_database() -> laravel::Result<()> {
+    let on_a_server = std::env::var("TENANCY_TEST_SERVER").is_ok();
+    let by_database =
+        !std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation != "database");
+    if !on_a_server || !by_database {
+        return Ok(());
+    }
+    let app = common::configure_refreshed();
+
+    app.scope(async || {
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert!(globex.run(names()).await?.is_empty());
+        app.get("/projects")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("Rocket");
+
+        Ok(())
+    })
+    .await
+}

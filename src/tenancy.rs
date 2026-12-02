@@ -55,7 +55,7 @@ pub struct Tenancy {
     central_schemas: OnceLock<Vec<String>>,
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
-    testing: bool,
+    pub(crate) testing: bool,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.

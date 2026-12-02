@@ -174,9 +174,7 @@ async fn an_error_for_work_that_ran_nowhere_says_what_to_do() -> laravel::Result
 /// test. The default is still the central connection while it does.
 #[laravel::test]
 async fn strictness_holds_in_a_refreshed_test_database() -> laravel::Result<()> {
-    // On PostgreSQL. With `refresh_database`, MySQL can't run a tenant's migrations at all: a
-    // statement that creates a table ends the transaction the test's connection is kept in.
-    if !std::env::var("TENANCY_TEST_SERVER").is_ok_and(|server| server.starts_with("postgres")) {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
         return Ok(());
     }
     let app = common::create_refreshed_from(common::configure().with_env("TENANCY_STRICT", "true"));
