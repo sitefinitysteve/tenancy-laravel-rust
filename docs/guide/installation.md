@@ -8,12 +8,12 @@ The package works with Laravel Rust `0.1.3` and `0.1.4`, and no other version ye
 
 ## Add the package
 
-The package isn't on crates.io yet, so add it from GitHub:
+The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what this guide calls it:
 
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", git = "https://github.com/sitefinitysteve/tenancy-laravel-rust" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.5" }
 ```
 
 ## Create your tenant model

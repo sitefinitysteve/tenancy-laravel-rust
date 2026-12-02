@@ -26,16 +26,16 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early and unreleased. Laravel Rust is in beta, and this package works with the versions of it that it's been tested with, `0.1.3` and `0.1.4`. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
+> Early software. Laravel Rust is in beta, and this package works with the versions of it that it's been tested with, `0.1.3` and `0.1.4`. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
 
 ## Installation
 
-The package isn't on crates.io yet, so add it from GitHub. It works with Laravel Rust `0.1.3` and `0.1.4`.
+The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with Laravel Rust `0.1.3` and `0.1.4`.
 
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", git = "https://github.com/sitefinitysteve/tenancy-laravel-rust" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.5" }
 ```
 
 1. **Make a model for your tenants**, with a migration for its table, and implement `Tenantable` for it. Pin it to your default connection, and name the column that holds each tenant's key:
