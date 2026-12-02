@@ -11,6 +11,7 @@ export default defineConfig({
     search: { provider: 'local' },
     nav: [
       { text: 'Laravel Rust', link: 'https://laravel.com/rust/docs' },
+      { text: 'crates.io', link: 'https://crates.io/crates/tenancy-laravel-rust' },
     ],
     socialLinks: [{ icon: 'github', link: 'https://github.com/sitefinitysteve/tenancy-laravel-rust' }],
     editLink: {
