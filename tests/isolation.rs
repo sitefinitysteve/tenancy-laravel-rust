@@ -1246,8 +1246,34 @@ async fn tenants_with_databases_work_in_a_refreshed_test_database() -> laravel::
             .await
             .assert_ok()
             .assert_see("Rocket");
+        // A row a migration wrote is there too, for each tenant.
+        for tenant in [&acme, &globex] {
+            let settings = tenant
+                .run(async { db::table("settings").count().await })
+                .await?;
+            assert_eq!(settings, 1);
+        }
 
         Ok(())
     })
     .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_migration_that_writes_rows_writes_them_for_its_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    // Each tenant's migrations wrote the tenant's own row, and no other's.
+    for tenant in [&acme, &globex] {
+        let settings = tenant
+            .run(async { db::table("settings").count().await })
+            .await?;
+        assert_eq!(settings, 1);
+    }
+
+    Ok(())
 }
