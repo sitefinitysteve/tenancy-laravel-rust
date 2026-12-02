@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-label="LTR — Tenancy for Laravel Rust">
-  <title>LTR — Tenancy for Laravel Rust</title>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="64 8 326 284" width="326" height="284" role="img" aria-label="Tenancy for Laravel Rust">
+  <title>Tenancy for Laravel Rust</title>
 
   <!-- Isometric multitenancy mark: three distinct buildings on a shared platform -->
   <g id="mark">
@@ -74,12 +74,5 @@
       <path d="M 318.86 169.54 L 307.53 176.08 L 307.53 195.71 L 318.86 189.17 Z"/>
       </g>
     </g>
-  </g>
-
-  <!-- Bold uppercase LTR wordmark (pure vector geometry) -->
-  <g id="wordmark-ltr" fill="#615fff" fill-rule="evenodd">
-    <path id="letter-l" d="M 434.71 70 H 480.3 V 192.97 H 546.23 V 234 H 434.71 Z"/>
-    <path id="letter-t" d="M 531.47 70 H 661.03 V 111.03 H 619.04 V 234 H 573.45 V 111.03 H 531.47 Z"/>
-    <path id="letter-r" d="M 674.97 70 H 756.15 A 50.02 50.02 0 0 1 782.65 162.44 L 816.01 234 H 765.2 L 735.39 170.04 H 720.56 V 234 H 674.97 Z M 720.56 104.47 V 135.57 H 753.69 A 15.55 15.55 0 0 0 753.69 104.47 Z"/>
   </g>
 </svg>

@@ -1,5 +1,6 @@
 <p align="center">
-  <img src="docs/ltr-logo.png" width="240" alt="LTR logo">
+  <img src="docs/tlr-logo.png" width="96" alt="Tenancy for Laravel Rust logo">
+  &nbsp;&nbsp;&nbsp;
   <a href="https://laravel.com/rust" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="280" alt="Laravel Logo"></a>
 </p>
 
@@ -9,6 +10,12 @@
   <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation">Installation</a>
   &nbsp;·&nbsp;
   <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl">Coming from Tenancy for Laravel</a>
+</p>
+
+<p align="center">
+  <a href="https://x.com/stevemcniven">@stevemcniven</a>
+  &nbsp;·&nbsp;
+  <a href="https://www.sitefinitysteve.com">sitefinitysteve.com</a>
 </p>
 
 # Tenancy for Laravel Rust
