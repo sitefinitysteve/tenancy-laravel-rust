@@ -1,62 +1,62 @@
 # Tenant identification
 
-Identification is deciding which tenant a request belongs to. The package installs the middleware for you, and identifies a tenant by its subdomain. A tenant may also have a domain of its own, and API clients may name the tenant in a header or by the page they're called from.
+Identification is how the package decides which tenant an incoming request belongs to. The service provider installs the middleware automatically and identifies tenants by subdomain out of the box. You can also identify tenants by custom domain, API request header, `Origin` header, or URL path.
 
 ## How a request is identified
 
-Your central domains are the hosts that serve your central application: your marketing site, your sign-up page, your admin. By default there's one, the host of `APP_URL`. Set `TENANCY_CENTRAL_DOMAINS` to name them yourself:
+Your central domains are the hosts that serve your central application (such as your marketing site, sign-up page, and admin panel). By default, the only central domain is the host from `APP_URL`. Set `TENANCY_CENTRAL_DOMAINS` to list multiple central domains:
 
 ```ini
 TENANCY_CENTRAL_DOMAINS=example.com,www.example.com
 ```
 
-With `example.com` as a central domain:
+With `example.com` configured as a central domain:
 
-| Request to | Runs as |
+| Request host | Runs as |
 | --- | --- |
 | `example.com` | Central |
-| `acme.example.com`, and `acme` is a tenant | The tenant `acme` |
-| `nobody.example.com`, and `nobody` isn't a tenant | Nothing. The response is a `404` |
-| Any other host | The tenant that owns the domain, if you [store tenants' domains](#a-domain-of-the-tenants-own). Otherwise nothing. The response is a `404` |
+| `acme.example.com` (where `acme` is a tenant) | The `acme` tenant |
+| `nobody.example.com` (where `nobody` is not a tenant) | Rejected with `404` |
+| Any other host | The tenant that owns the domain (if you [store custom domains](#a-domain-of-the-tenants-own)), or `404` |
 
-The third row is the important one. A subdomain that isn't a tenant never falls through to your central routes.
+An unknown subdomain never falls through to your central routes.
 
-A central domain is always central. With both `example.com` and `admin.example.com` as central domains, a tenant whose key is `admin` doesn't take over `admin.example.com`. Reserve such names when you let people choose their own key, since that tenant couldn't be reached by its subdomain.
+Central domains always stay central. If both `example.com` and `admin.example.com` are listed in `TENANCY_CENTRAL_DOMAINS`, a tenant with the key `admin` cannot take over `admin.example.com`. Reserve those names at sign-up, since a tenant with that key would not be reachable by subdomain.
 
-Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy needs no [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts) configuration.
+Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy requires no extra [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts) configuration.
 
 ## Where identification runs
 
-The provider adds `IdentifyTenant` to your global middleware, so it runs on every request: the routes in your `web` and `api` groups, a package's routes, and routes in no group. No route on a tenant's domain runs as the [central application](/guide/central).
+The provider registers `IdentifyTenant` in your global middleware, so it runs on every request across `web` routes, `api` routes, package routes, and ungrouped routes. No route on a tenant's domain can accidentally run as the [central application](/guide/central).
 
-It runs after Laravel's own global middleware, which reject a host you don't trust before anything is looked up for it, and ahead of the `web` group, which starts the session. With the database session driver, a tenant's session belongs in the tenant's database.
+It runs after Laravel's built-in global middleware (which rejects untrusted hosts before any tenant lookup happens) and before the `web` group (which starts the session). With the database session driver, that ensures tenant sessions are stored in the tenant's own database.
 
-Global middleware you append yourself run after it, as the request's tenant. Ones you `prepend` run around it, in the central context.
+Global middleware you `append` runs after identification, inside the tenant's context. Global middleware you `prepend` runs around identification, in the central context.
 
 ## Remembering the tenant
 
-Each request looks its tenant up in your central database. To skip that query for a while, set how many seconds a tenant is remembered:
+By default, every request looks up its tenant in the central database. To cache lookups in memory for a short window, set `TENANCY_CACHE_SECONDS`:
 
 ```ini
 TENANCY_CACHE_SECONDS=30
 ```
 
-Each process remembers the tenants its requests named, so a change to a tenant, such as taking it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it, takes up to that long to reach every process. Queued jobs always look their tenant up afresh.
+Each server process caches the tenants it sees, so changes to a tenant (such as putting it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it) can take up to that many seconds to reach every process. Queued jobs always load their tenant fresh from the database.
 
 ## Sessions
 
-A session belongs to the tenant it began in. That holds whichever session driver you use:
+Sessions stay bound to the tenant they started in, regardless of which session driver you use:
 
-- With `SESSION_DRIVER=database`, a tenant's sessions are rows in the tenant's own database. Add a `sessions` table to your [tenant migrations](/guide/migrations), and leave `SESSION_CONNECTION` unset, or every tenant's sessions go to one database.
-- With the `cookie`, `redis`, and other drivers, every tenant's sessions are kept together. The package remembers in each session which tenant it began in. A request that brings a session to another tenant's domain, or to your central domain, gets a new, empty session instead, so a login at one tenant is never a login at another.
+- With `SESSION_DRIVER=database`, each tenant's sessions live in that tenant's own database. Add a `sessions` table to your [tenant migrations](/guide/migrations) and leave `SESSION_CONNECTION` unset (setting it would send every tenant's sessions to one database).
+- With `cookie`, `redis`, or other shared drivers, the package records the originating tenant inside each session. If a request carries that session to another tenant's domain or to a central domain, the session is replaced with a fresh, empty one so a login at one tenant never carries over to another.
 
-The provider installs that check in the `web` group. There's nothing to add.
+The provider registers this check in the `web` middleware group automatically.
 
-A request that only reads goes on with the new, empty session, as a guest. A request that changes something, such as a `POST`, is refused with a `419`, the way a request with a stale forgery token is: it was written for the session it came with.
+Read requests continue as a guest with the fresh empty session. State-changing requests like `POST` fail with `419` (the same response as a stale CSRF token), because the request was built for a different session.
 
 ## Tenant routes and central routes
 
-Identification alone doesn't stop a tenant's subdomain from serving your central pages, or your central domain from serving a tenant's. Say which is which with route middleware:
+Identification decides *which* tenant a request belongs to, but it does not hide central pages on tenant subdomains or tenant pages on central domains. Use route middleware to restrict routes to one or the other:
 
 ```rust
 use tenancy::http::{RequireCentral, RequireTenant};
@@ -70,11 +70,11 @@ route.middleware(RequireTenant).group(|route| {
 });
 ```
 
-`RequireTenant` answers `404` in the central context, and `RequireCentral` answers `404` on a tenant's subdomain. A route with neither is served in both, which suits a page such as a login form that looks the same everywhere.
+`RequireTenant` returns `404` in the central context, and `RequireCentral` returns `404` on a tenant's domain. Routes with neither middleware are accessible in both, which is useful for shared pages like a login form.
 
 ## A domain of the tenant's own
 
-To let a tenant use its own domain, such as `projects.acme.com`, tell the package how to find the tenant that owns a domain. How you store domains is up to you. This keeps one in a column on the tenant:
+To support custom domains such as `projects.acme.com`, implement `find_by_domain` on your tenant model. How you store domains is up to you; this example uses a `domain` column on `tenants`:
 
 ```rust
 impl Tenantable for Tenant {
@@ -84,59 +84,59 @@ impl Tenantable for Tenant {
 }
 ```
 
-A request to a host that isn't a central domain, or a subdomain of one, is matched with it. When it returns `None`, the host is nobody's, and the request gets a `404`. Only a [central domain](/guide/central#where-central-code-runs) runs your central application.
+Any request whose host is not a central domain or a subdomain of one is passed to `find_by_domain`. If it returns `None`, the request gets a `404`. Only configured [central domains](/guide/central#where-central-code-runs) run your central application.
 
 ::: warning Trust the tenant's domain
-Outside `local` and `testing`, Laravel only answers requests for `APP_URL` and its subdomains, and rejects any other host with a `400` before the request gets this far. Add each tenant's domain to your [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts).
+Outside `local` and `testing`, Laravel only accepts requests for `APP_URL` and its subdomains, rejecting other hosts with `400` before tenant identification runs. Add each custom domain to your [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts).
 :::
 
 ## A header that names the tenant
 
-An API client that calls your central domain can name its tenant in a request header. Choose the header with `TENANCY_HEADER`:
+API clients calling your central domain can specify a tenant in a request header. Configure the header name with `TENANCY_HEADER`:
 
 ```ini
 TENANCY_HEADER=X-Tenant
 ```
 
-A request to an `api` route on a central domain with `X-Tenant: acme` then runs as `acme`, and a request that names a tenant that doesn't exist gets a `404`. Without the setting, headers never identify a tenant.
+Requests to `api` routes on a central domain with `X-Tenant: acme` will run as `acme`, and an unknown tenant key returns `404`. When `TENANCY_HEADER` is unset, headers are ignored.
 
-The header is read on your `api` routes only. On a `web` route, a browser sends its cookies and session along, and a header that chose the tenant there would let any page that can set one choose whose data that session acts on.
+Header identification only applies to `api` routes. On `web` routes, browsers send cookies and sessions automatically, so letting a header pick the tenant would allow a cross-site request to aim an active session at another tenant's data.
 
 ::: danger A header is a claim, not proof
-Anyone can send any header. Identifying the tenant only chooses the database. Your routes still have to check that the caller is allowed to act for that tenant, such as by authenticating a token that belongs to it.
+Any client can send any header value. Identification only selects the tenant's database; your routes must still verify that the authenticated caller is allowed to access that tenant.
 :::
 
 ## The page that made the request
 
-A frontend served from a tenant's domain, such as a single-page app at `acme.com`, can call an API on your central domain without naming the tenant at all. The browser sends the page's address in the `Origin` header, and the package can identify the tenant from it:
+A frontend hosted on a tenant's domain (such as a single-page app at `acme.com`) can call an API on your central domain without sending a custom tenant header. Browsers send the page's origin in the `Origin` header, and the package can identify the tenant from it:
 
 ```ini
 TENANCY_ORIGIN=true
 ```
 
-A request to an `api` route on a central domain from a page at `https://acme.com` then runs as the tenant that owns `acme.com`. The origin's host is matched the way a request's host is: a tenant's subdomain of a central domain, or a [domain of its own](#a-domain-of-the-tenants-own).
+With this enabled, an `api` request to your central domain from `https://acme.com` runs as the tenant that owns `acme.com`. The origin's host is matched the same way a request host is: either as a subdomain of a central domain or through [`find_by_domain`](#a-domain-of-the-tenants-own).
 
-| `Origin` | Runs as |
+| `Origin` header | Runs as |
 | --- | --- |
-| `https://acme.example.com`, and `acme` is a tenant | The tenant `acme` |
-| `https://acme.com`, and a tenant owns it | That tenant |
-| A host that's nobody's | Nothing. The response is a `404` |
-| Anything a browser wouldn't send, such as a path or a user name | Nothing. The response is a `404` |
-| A central domain, `null`, or no `Origin` | Central |
+| `https://acme.example.com` (where `acme` is a tenant) | The `acme` tenant |
+| `https://acme.com` (owned by a tenant) | That tenant |
+| An unknown host | Rejected with `404` |
+| A malformed value (such as one with a path or username) | Rejected with `404` |
+| A central domain, `null`, or missing `Origin` | Central |
 
-With `TENANCY_HEADER` set too, a request may carry both. When both name a tenant, they must name the same one. Otherwise the response is a `404`, so a page on one tenant's domain can't act for another by setting the header. Like the header, the origin is read on your `api` routes only, and never on a `web` route.
+If `TENANCY_HEADER` is also enabled, a request may send both headers. When both name a tenant, they must match; otherwise the request returns `404`, preventing a page on one tenant's domain from targeting another tenant via the header. Like `TENANCY_HEADER`, `Origin` identification only applies to `api` routes, never `web` routes.
 
-Turn it on only when your central API exists to serve tenants' frontends. With it on, any origin that isn't a central domain or a tenant's gets a `404`, even with a valid header: a page on someone else's site, a mobile app's `capacitor://localhost`, and a dev server such as `http://localhost:5173`. Add the hosts your own frontends run on to `TENANCY_CENTRAL_DOMAINS`, or give them to the tenants they belong to.
+Only enable `TENANCY_ORIGIN` if your central API is meant to serve tenant frontends. When enabled, any origin that is not a central domain or a known tenant returns `404` (even with a valid tenant header), including third-party sites, mobile webview origins like `capacitor://localhost`, and local dev servers like `http://localhost:5173`. Add your own frontend hosts to `TENANCY_CENTRAL_DOMAINS` or assign them to the tenants they belong to.
 
-Each response then carries `Vary: Origin`, and `Vary` with your `TENANCY_HEADER` too, so a cache or CDN in front of your API keeps a copy for each tenant instead of serving one tenant's response to another.
+Responses include `Vary: Origin` (and your `TENANCY_HEADER` if configured) so CDNs and caches keep separate copies per tenant instead of serving one tenant's response to another.
 
 ::: danger An origin is a claim, not proof
-A browser can't lie about the page it's on, but any other client can send any `Origin`. As with the header, your routes still have to check that the caller may act for the tenant.
+Browsers cannot spoof `Origin`, but non-browser HTTP clients can send any `Origin` header they like. As with `TENANCY_HEADER`, your routes must still authorize the caller for that tenant.
 :::
 
 ## A path that names the tenant
 
-To carry the tenant in the path, as in `/acme/projects`, add `IdentifyTenantByPath` to those routes yourself:
+To identify tenants from a URL path segment (such as `/acme/projects`), attach `IdentifyTenantByPath` to those routes:
 
 ```rust
 use tenancy::http::IdentifyTenantByPath;
@@ -146,21 +146,21 @@ route.prefix("/{tenant}").middleware(IdentifyTenantByPath).group(|route| {
 });
 ```
 
-The tenant is the route's `{tenant}` parameter, and a path that names no tenant gets a `404`. Handlers in the group receive `tenant` as a route parameter.
+The middleware reads the `{tenant}` route parameter and returns `404` if no matching tenant exists. Handlers inside the group still receive `tenant` as a route parameter.
 
-Put `IdentifyTenantByPath` ahead of any other middleware on those routes, such as `Authenticate`. Middleware that run before it run in the central context.
+Place `IdentifyTenantByPath` ahead of any other route middleware such as `Authenticate`. Middleware that runs before it runs in the central context.
 
-A request to one tenant's domain for a path that names another tenant gets a `404`.
+If a request arrives on one tenant's domain with a path naming a different tenant, it returns `404`.
 
-::: warning Middleware in the `web` group run before the tenant is known
-The `web` group runs before route middleware, so with path identification it runs in the central context. A `web` middleware that reads the signed-in user, as an Inertia middleware that shares it does, reads the central user, and Laravel remembers that user for the rest of the request. When each tenant has users of its own, read the user in your handlers instead, or identify tenants by subdomain.
+::: warning Middleware in the `web` group runs before the tenant is known
+The `web` middleware group runs before route middleware, so with path identification it runs in the central context. A `web` middleware that loads the authenticated user (such as an Inertia middleware sharing the user) will load the central user, and Laravel caches that user for the rest of the request. If each tenant has its own users, load the user inside your handlers instead, or use subdomain identification.
 :::
 
 ### Sessions with path identification
 
-Every tenant shares your central domain this way, so they share its cookie and its session, which is kept in the central database. A user who signs in at `/acme` is still signed in at `/globex`.
+Because every tenant shares your central domain in path mode, they share the same cookie and central session. A user who signs in at `/acme` stays signed in at `/globex`.
 
-That's right when your users are central and belong to several tenants. When each tenant has users of its own, it's wrong: user `1` at `/globex` is someone else. Add `ScopeSessions` after the middleware that identifies the tenant, and a session that began under another tenant's path is replaced with a new, empty one:
+That is what you want if users are central and belong to multiple tenants. If each tenant has its own `users` table, it is a security bug: user `1` at `/globex` is a different person. Add `ScopeSessions` right after `IdentifyTenantByPath` so a session started under one tenant's path is replaced with a fresh, empty session on any other tenant's path:
 
 ```rust
 use tenancy::http::{IdentifyTenantByPath, ScopeSessions};
@@ -170,4 +170,4 @@ route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).grou
 });
 ```
 
-Such a session is also refused on every route whose `{tenant}` parameter isn't its tenant, and on every route behind `RequireCentral`. Put your central routes behind `RequireCentral` when you scope sessions this way. A central route without it, whose own parameter happens to be called `{tenant}`, as `route.resource("tenants", ..)` makes it, would take the session of the tenant it names.
+Scoped sessions are also rejected on any route whose `{tenant}` parameter does not match the session's tenant, and on any route behind `RequireCentral`. Make sure your central routes use `RequireCentral` when scoping sessions this way: otherwise, a central route that happens to have a `{tenant}` parameter (such as `route.resource("tenants", ..)`) would accept a session belonging to that tenant.

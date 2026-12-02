@@ -1,23 +1,23 @@
 # Tenants
 
-A tenant is a row of your own model, which implements `Tenantable`. The package never needs to know what else is on that model: your plan, your billing details, your feature flags are all yours.
+A tenant is a row of your own model that implements `Tenantable`. The package does not care what extra columns you put on it: plans, billing details, feature flags, and settings are completely up to you.
 
 ## The tenant key
 
-Every tenant has a key, a short name such as `acme`. The key:
+Every tenant has a short key, such as `acme`. The key is used to:
 
-- names the tenant's database (`tenant_acme`),
-- is what a request's subdomain is matched against,
-- appears on every log line the tenant's work writes, as `tenant="acme"`.
+- name the tenant's database (`tenant_acme`),
+- match incoming subdomains,
+- tag every log line written during the tenant's work (`tenant="acme"`).
 
-The key is the value of the model's route key column, so with `#[model(route_key = "slug")]` it's the tenant's `slug`. A model without a `route_key` uses its primary key.
+By default, the key comes from the model's `route_key` column (so with `#[model(route_key = "slug")]`, it is the tenant's `slug`). If you do not set `route_key`, the primary key is used instead.
 
-A key is made of lowercase letters, digits, `-`, and `_`, and is at most 48 characters long. Anything else is refused before it gets near a database name. Capital letters are out because `Acme` and `acme` would be the same subdomain, and on some servers the same database.
+Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too.
 
-Don't give a deleted tenant's key to a new tenant. The key names the tenant's database, its files, and its cache entries, and anything left behind would become the new tenant's. A queued job is the exception the package covers for you: it carries its tenant's primary key too, and fails instead of running as a later tenant with the same key.
+Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. Queued jobs are the one exception the package guards automatically: each job stores the tenant's primary key alongside its key, and fails instead of running under a later tenant that reused the key.
 
-::: tip Validate the key when a tenant signs up
-When people choose their own key, validate it with those rules, and require it to be unique, before you create the tenant. A tenant whose key breaks the rules can be saved, but can't be run.
+::: tip Validate the key at sign-up
+If users pick their own tenant key, validate it against these rules and enforce uniqueness before saving the tenant. A tenant with an invalid key can still be inserted into the database, but the package will refuse to run code for it.
 :::
 
 To compute the key yourself, implement `tenant_key`:
@@ -30,13 +30,13 @@ impl Tenantable for Tenant {
 }
 ```
 
-If you do, keep it equal to the model's route key, since tenants are looked up by route key.
+If you override `tenant_key`, make sure it matches the model's `route_key`, since incoming requests look up tenants by `route_key`.
 
 ## The tenant's database
 
-A tenant's database is named after its key, with a prefix: `tenant_acme`. Change the prefix with `TENANCY_DATABASE_PREFIX`.
+By default, each tenant's database is named `<prefix><key>` (for example, `tenant_acme`). You can change the prefix with `TENANCY_DATABASE_PREFIX`.
 
-For a tenant whose database has a name of its own, implement `database`:
+To give a tenant a custom database name, implement `database`:
 
 ```rust
 impl Tenantable for Tenant {
@@ -46,13 +46,13 @@ impl Tenantable for Tenant {
 }
 ```
 
-The name is made of lowercase letters, digits, `-`, and `_`, is at most 63 characters long, and can't be your central database's name.
+Custom database names may only contain lowercase letters, digits, `-`, and `_`, can be at most 63 characters long, and cannot match your central database name.
 
-A tenant's database lives on the same server as your central database, and is reached with the same credentials. With SQLite, its file sits beside your central database's file.
+By default, tenant databases live on the same server and use the same credentials as your central database. On SQLite, each tenant's database file sits next to your central database file.
 
 ### A database server of the tenant's own
 
-A tenant can live on another database server, or connect with credentials of its own. Return that server's URL from `database_server`:
+A tenant can live on a separate database server or connect with its own credentials. Return that server's URL from `database_server`:
 
 ```rust
 impl Tenantable for Tenant {
@@ -62,31 +62,31 @@ impl Tenantable for Tenant {
 }
 ```
 
-The tenant's database on that server is still named after its key, or by `database`. This applies when each tenant has a database.
+The database name on that server still comes from the tenant's key or `database()`. This option applies to database-per-tenant mode.
 
 ### Creating and dropping
 
 ```rust
-acme.create_database().await?;   // creates it, and runs your tenant migrations
-acme.migrate().await?;           // runs the tenant migrations it hasn't run yet
-acme.drop_database().await?;     // drops it, with everything in it
+acme.create_database().await?;   // creates the database and runs tenant migrations
+acme.migrate().await?;           // runs any pending tenant migrations
+acme.drop_database().await?;     // drops the database and all of its data
 ```
 
-`create_database` is safe to call again. An existing database is kept, and only the migrations it hasn't run are run, so after a failure you may simply call it again.
+`create_database()` is idempotent. If the database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure.
 
-Creating a tenant's row doesn't create its database. That's deliberate: creating a database can fail halfway, and you decide when it happens, whether that's in the request that signs the tenant up or in a queued job afterwards.
+Inserting a tenant row does not automatically create its database. Database creation can fail midway, so you choose when to run it, whether directly during sign-up or in a background job.
 
-Deleting a tenant's row doesn't drop its database either, and neither does `migrate:fresh`, which empties your central database and leaves every tenant's database behind. Run [`tenants:drop`](/guide/commands#tenants-drop) first.
+Deleting a tenant row does not drop its database either, and neither does `migrate:fresh` (which wipes your central database and leaves tenant databases behind). Run [`tenants:drop`](/guide/commands#tenants-drop) before `migrate:fresh`.
 
 ### Connections
 
-Each tenant has a connection pool of its own, opened the first time the tenant is used. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (3 by default), and an idle tenant's connections close after the same idle timeout as your central connection, so a tenant nobody is using holds no connections at all.
+Each tenant gets its own connection pool, opened lazily the first time it is needed. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (default: `3`), and idle connections close after the same idle timeout as your central connection, so inactive tenants hold zero connections.
 
-At most `TENANCY_MAX_OPEN_TENANTS` tenants (20 by default) keep a pool at once. When one more tenant is used, the pool of the tenant that has gone unused longest is closed, and opens again the next time that tenant is used. A tenant with a request, a job, or a spawned task still running never loses its pool, so when every tenant is busy the limit is passed for a while. Set it to `0` for no limit.
+Up to `TENANCY_MAX_OPEN_TENANTS` tenants (default: `20`) keep an open pool at once. When another tenant becomes active, the least recently used idle pool is closed and reopened the next time that tenant is needed. Pools with an active request, job, or spawned task are never evicted, so the count can temporarily exceed the limit under heavy load. Set `TENANCY_MAX_OPEN_TENANTS=0` to disable the limit.
 
 ## The current tenant
 
-Inside a tenant's request, job, or `run` call, `Tenant::current()` returns the tenant:
+Inside a tenant request, job, or `run` block, `Tenant::current()` returns the active tenant:
 
 ```rust
 use tenancy::Tenantable;
@@ -94,11 +94,11 @@ use tenancy::Tenantable;
 let tenant = Tenant::current().await?;   // Option<Tenant>
 ```
 
-The tenant is read from your central database once for each request or job, however many times you ask. In the central context, it's `None`.
+The tenant row is loaded from your central database at most once per request or job, no matter how many times you call `Tenant::current()`. In the central context, it returns `None`.
 
-When you only need the key, `tenancy::key()` returns it without a query.
+If you only need the tenant key, call `tenancy::key()`, which returns it immediately without querying the database.
 
-A handler takes the tenant as an argument with `Current<Tenant>`. A request that belongs to no tenant gets a `404`, so the handler needs no `RequireTenant` in front of it:
+In HTTP handlers, you can extract the tenant directly with `Current<Tenant>`. Requests with no tenant automatically return `404`, so you do not need `RequireTenant` on routes that use it:
 
 ```rust
 use tenancy::Current;
@@ -112,7 +112,7 @@ pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 
 ## Maintenance mode
 
-To take one tenant down for maintenance, record it on the tenant, and tell the package how to read it:
+To put a single tenant into maintenance mode, store that state on your tenant model and implement `is_down_for_maintenance`:
 
 ```rust
 impl Tenantable for Tenant {
@@ -122,9 +122,9 @@ impl Tenantable for Tenant {
 }
 ```
 
-A tenant that's down answers every request with a `503`. Its queued jobs still run, and so do your commands, so you can migrate it while it's down. Bring it back up by clearing the column.
+While a tenant is in maintenance mode, all HTTP requests to it return `503`. Its queued jobs and console commands still run, so you can migrate or repair it while it is offline. Clear the column to bring it back up.
 
-To use `tenants:down` and `tenants:up`, tell the package how to write it too:
+To control maintenance mode from the CLI with `tenants:down` and `tenants:up`, implement the write methods as well:
 
 ```rust
 use laravel::model::update;
@@ -145,13 +145,13 @@ laravel tenants:down --tenant acme
 laravel tenants:up --tenant acme
 ```
 
-Without `--tenant`, they take every tenant down, or bring every tenant up. With [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant), a server that remembered the tenant notices within that many seconds.
+Omitting `--tenant` applies the command to every tenant. If you use [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant), cached servers will pick up the maintenance change once the cache entry expires.
 
 ## Pending tenants
 
-Creating a tenant's database takes a moment, which is a long time on a sign-up form. You can create tenants ahead of time, with their databases built, and hand one to each customer who signs up.
+Creating and migrating a new tenant database can take a moment, which slows down sign-up forms. Instead, you can pre-provision a pool of ready-to-use tenants ahead of time and hand one out whenever a customer signs up.
 
-Record which tenants are waiting, and tell the package:
+Track which tenants are still waiting in the pool and implement `is_pending`:
 
 ```rust
 impl Tenantable for Tenant {
@@ -161,9 +161,9 @@ impl Tenantable for Tenant {
 }
 ```
 
-A pending tenant answers every request with a `404`, as if it didn't exist. `tenants:migrate` still migrates it, so it's up to date when it's claimed.
+Pending tenants return `404` to HTTP requests, just as if they did not exist. `tenants:migrate` still runs on them so their databases stay up to date while waiting.
 
-To hand one to a customer, tell the package how to claim it: clear the column with one update that only changes the row while it's still pending, and say whether it changed one.
+Next, implement `claim_pending` using a conditional update that only clears the pending column if the row is still pending, and returns whether it updated a row:
 
 ```rust
 impl Tenantable for Tenant {
@@ -181,7 +181,7 @@ impl Tenantable for Tenant {
 }
 ```
 
-Then claim one when a customer signs up, and give it their name:
+During sign-up, claim a ready tenant with `Tenant::pull_pending()`, falling back to creating one on the spot if the pool is empty:
 
 ```rust
 let tenant = match Tenant::pull_pending().await? {
@@ -194,9 +194,9 @@ let tenant = match Tenant::pull_pending().await? {
 };
 ```
 
-`pull_pending` claims the first pending tenant whose database is fully built and that nobody else has, so a sign-up never gets one that's still being built, and two sign-ups at the same moment never get the same one, which would put two customers in one database. Keep the tenant's key: it names the database that was built for it.
+`pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed. That prevents sign-ups from receiving half-built databases and ensures two concurrent sign-ups never claim the same tenant. Keep the claimed tenant's key unchanged, since its database is already named after it.
 
-To keep a supply of them with `tenants:pending-create`, tell the package how to make one:
+To keep the pool stocked with `tenants:pending-create`, implement `create_pending`:
 
 ```rust
 use laravel::model::create;
@@ -218,6 +218,6 @@ laravel tenants:pending-create --count 10
 laravel tenants:pending-clear
 ```
 
-`tenants:pending-create` creates pending tenants, and builds their databases, until there are as many as `--count`, which is `5` if you leave it out. Run it on a schedule to top the supply up. A tenant whose database can't be built is removed again. A tenant `create_pending` makes must be pending, or the command stops: a tenant that isn't takes requests as soon as it exists.
+`tenants:pending-create` creates pending tenants and builds their databases until at least `--count` exist (default: `5`). Run it on a schedule to keep the pool topped up. If database creation fails for a tenant, the command deletes that tenant row automatically. Make sure `create_pending()` always returns a row where `is_pending()` is `true`; otherwise the command stops immediately so an unclaimed tenant cannot start serving requests.
 
-`tenants:pending-clear` claims each pending tenant, deletes its row, and then drops its database, so it needs `claim_pending` too. A tenant a customer claims first is kept.
+`tenants:pending-clear` claims each pending tenant, deletes its row, and drops its database (so it also requires `claim_pending`). Any tenant claimed by a sign-up in the meantime is left untouched.

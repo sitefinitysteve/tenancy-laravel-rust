@@ -1,11 +1,11 @@
 # Migrations
 
-Your application has two sets of migrations:
+Your application has two separate sets of migrations:
 
-- **Central migrations**, in `database/migrations`, build your central database: your `tenants` table, your queue tables, anything shared.
-- **Tenant migrations**, in `database/migrations/tenant`, build each tenant's database.
+- Central migrations in `database/migrations` build your central database (`tenants`, queue tables, and any other shared tables).
+- Tenant migrations in `database/migrations/tenant` build each tenant's database.
 
-They're written the same way, as Laravel's [migrations guide](https://laravel.com/rust/docs/migrations) describes. Laravel's `migrations!` macro doesn't read subdirectories, so the two sets never mix.
+Both sets are written the same way, following Laravel's [migrations guide](https://laravel.com/rust/docs/migrations). Because Laravel's `migrations!` macro does not descend into subdirectories, central and tenant migrations never mix.
 
 ## Writing a tenant migration
 
@@ -24,13 +24,13 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
-`make:tenant-migration` creates one, the way `make:migration` does for your central database:
+Generate a new tenant migration with `make:tenant-migration` (the tenant equivalent of `make:migration`):
 
 ```shell
 laravel make:tenant-migration create_projects_table
 ```
 
-Cargo doesn't notice a new file in a directory it isn't watching. Add the tenant directory to your application's `build.rs`:
+Cargo only rebuilds when files in watched paths change, so add `database/migrations/tenant` to your `build.rs`:
 
 ```rust
 // build.rs
@@ -42,37 +42,39 @@ fn main() {
 
 ## Running tenant migrations
 
-A new tenant's database is migrated when you call `create_database`. To migrate the tenants you already have, such as during a deployment, run:
+New tenant databases are migrated automatically when you call `create_database()`. To migrate existing tenants (for example, during a deployment), run:
 
 ```shell
 laravel migrate
 laravel tenants:migrate
 ```
 
-`tenants:migrate` runs the migrations each tenant hasn't run yet, four tenants at a time. A tenant whose database doesn't exist yet gets one first. One tenant's failure doesn't stop the others: each tenant's result is printed, and the command exits with status `1` if any failed.
+`tenants:migrate` runs pending migrations across all tenants, 4 tenants at a time. If a tenant's database does not exist yet, it creates it first. A failure on one tenant does not stop the others: the command prints each tenant's result and exits with status `1` if any failed.
 
-| Option | Does |
+| Option | Behavior |
 | --- | --- |
-| `--tenant acme` | Migrates only that tenant. Repeat it to name several |
-| `--skip-tenant acme` | Leaves that tenant out. Repeat it to name several. A key that isn't a tenant's stops the command |
-| `--concurrency 8` | Migrates that many tenants at the same time |
+| `--tenant acme` | Migrate only this tenant (repeatable) |
+| `--skip-tenant acme` | Skip this tenant (repeatable; aborts if the key does not match a tenant) |
+| `--concurrency 8` | Number of tenants to migrate in parallel |
 
-Each tenant's database keeps its own `migrations` table, so it's safe to run the command again.
+Each tenant database tracks its own `migrations` table, so running `tenants:migrate` multiple times is safe.
 
 ::: warning Run it from one place
-Like `migrate`, `tenants:migrate` doesn't take a lock. Run it from a single deployment step, not from every server at once.
+Like `migrate`, `tenants:migrate` does not acquire a distributed lock. Run it once from a single deployment step rather than on every server simultaneously.
 :::
 
 ## Schema dumps
 
-Once you have many tenant migrations, building a new tenant's database from them takes a while. Dump one tenant's schema instead, and new tenants' databases are built from the dump:
+Once your app accumulates many tenant migrations, provisioning a new tenant from scratch can get slow. You can dump one tenant's schema and build future tenants from that dump instead:
 
 ```shell
 laravel tenants:dump --tenant acme
 ```
 
-That writes `database/schema/tenant-schema.sql`, which holds the tables and the `migrations` table's rows, and none of the tenant's own data. A database no migration has run on loads it first, and then runs only the migrations that are newer than the dump. Commit the file, or compile it in with Laravel's [`schema!`](https://github.com/laravel/rust-framework/blob/0.x/docs/migrations.md#squashing-migrations) and `with_schema`, beside your central dumps. Pass `--path` to write it somewhere else. A dump written elsewhere is loaded only once you compile it in with `schema!`, or move it to `database/schema/tenant-schema.sql`.
+This writes `database/schema/tenant-schema.sql` containing the schema and `migrations` table rows, with no application data. When a brand-new tenant database is created, it loads the dump first and then only runs migrations newer than the dump. Commit the file, or embed it at compile time with Laravel's [`schema!`](https://github.com/laravel/rust-framework/blob/0.x/docs/migrations.md#squashing-migrations) and `with_schema` alongside your central dumps. Pass `--path` to write to a different location (custom paths are only loaded if embedded with `schema!` or moved to `database/schema/tenant-schema.sql`).
 
-- Dumps need `TENANCY_ISOLATION=database`, and the database's command-line client: `sqlite3`, MySQL's `mysqldump` and `mysql`, or PostgreSQL's `pg_dump` and `psql`. Loading a dump uses the client too, so install it wherever tenants are created, not only where you dump.
-- Loading a dump isn't one transaction. If it fails partway, drop the tenant's database and create it again, rather than calling `create_database` once more.
-- A dump holds no rows besides the `migrations` table's. A tenant migration that inserts rows doesn't run for a tenant built from a dump that includes it, so put such rows in a seeder.
+A few things to keep in mind:
+
+- Schema dumps require `TENANCY_ISOLATION=database` and the database CLI tools (`sqlite3`, `mysqldump`/`mysql`, or `pg_dump`/`psql`). Loading a dump also uses those CLI tools, so install them wherever tenants are provisioned, not only where you run `tenants:dump`.
+- Loading a dump does not run inside a single transaction. If loading fails partway through, drop the tenant database and recreate it instead of retrying `create_database()`.
+- Dumps exclude all table rows except `migrations`. If a tenant migration seeds rows, those inserts will not run for tenants built from a dump that includes that migration; put seed data in a seeder instead.

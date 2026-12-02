@@ -1,27 +1,27 @@
 # Cache
 
-Whether tenants share cached values depends on where your cache keeps them.
+Whether cached values are isolated automatically depends on which cache driver you use.
 
 ## The database store
 
-With `CACHE_STORE=database`, and a database or a schema for each tenant, there's nothing to do. The store keeps its values in the `cache` table of the default connection, and inside a tenant's request, that's the tenant's database or schema. Each tenant has a cache of its own, and so does the central application.
+With `CACHE_STORE=database` in `database` or `schema` isolation mode, caching is isolated automatically. The database cache store uses the `cache` table on the default connection, which points to the active tenant's database or schema during tenant requests. Each tenant gets its own cache, and the central app gets its own as well.
 
 ::: warning With shared tables, the database store is shared too
-With `TENANCY_ISOLATION=rows`, every tenant uses your central database, so they use one `cache` table. Treat it as a [store every tenant shares](#stores-every-tenant-shares), and name the tenant in your keys.
+In `TENANCY_ISOLATION=rows` mode, every tenant shares the central database and therefore shares one `cache` table. Treat it like a [shared cache store](#stores-every-tenant-shares) and prefix your keys with `tenancy::cache::key`.
 :::
 
-Add the cache tables to your tenant migrations, the same way your application's own migration does:
+Add the cache tables to your tenant migrations the same way you do in your central migrations:
 
 ```rust
 // database/migrations/tenant/2026_12_01_000001_create_cache_table.rs
 laravel::cache::tables!();
 ```
 
-Leave `DB_CACHE_CONNECTION` and `DB_CACHE_LOCK_CONNECTION` unset. Setting them sends every tenant's values to one database.
+Leave `DB_CACHE_CONNECTION` and `DB_CACHE_LOCK_CONNECTION` unset. Setting them routes every tenant's cache entries to a single database.
 
 ## Stores every tenant shares
 
-Redis, and the other stores that aren't a database, hold one value for each key. Two tenants that cache `"report"` would share it. Put the tenant in the key with `tenancy::cache::key`:
+Redis and other non-database cache stores share one keyspace across all tenants. If two tenants both cache `"report"`, they will overwrite each other. Prefix keys with `tenancy::cache::key`:
 
 ```rust
 use laravel::cache;
@@ -31,15 +31,15 @@ let key = tenancy::cache::key("report");
 let report: Option<Report> = cache::get(&key).await?;
 ```
 
-Inside the `acme` tenant, the key is `tenant:acme:report`. In the central context, it's `report`, unchanged. Use it for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names in the same way.
+Inside the `acme` tenant, this returns `tenant:acme:report`. In the central context, it returns `report` unchanged. Use the same helper for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names.
 
 ::: warning This one is on you
-Nothing stops a key without `tenancy::cache::key` from being shared between tenants on these stores. If every tenant must have a cache of its own without any code remembering to ask, use the database store.
+Any cache key written without `tenancy::cache::key` is shared across all tenants on shared stores. If you want automatic isolation without remembering to prefix keys, use the database cache store.
 :::
 
 ## Redis
 
-Redis is the same: every tenant shares your server, and a key holds one value. When you use `laravel::redis` yourself, put the tenant in each key with `tenancy::redis::key`:
+Direct `laravel::redis` commands share one Redis instance across all tenants. Prefix keys with `tenancy::redis::key`:
 
 ```rust
 use laravel::redis;
@@ -47,19 +47,19 @@ use laravel::redis;
 redis::incr(&tenancy::redis::key("visits"), 1).await?;
 ```
 
-Inside the `acme` tenant, the key is `tenant:acme:visits`. In the central context, it's `visits`, unchanged. Use it for the names of lists, sets, and channels too.
+Inside the `acme` tenant, this returns `tenant:acme:visits`. In the central context, it returns `visits` unchanged. Use it for lists, sets, and pub/sub channels too.
 
 ::: warning This one is on you
-Laravel Rust has no way for a package to put a prefix on every Redis command, so a key without `tenancy::redis::key` is shared between tenants.
+Laravel Rust does not currently let packages attach an automatic prefix to every Redis command, so keys written without `tenancy::redis::key` are shared between tenants.
 :::
 
 ## What Laravel keeps in the cache for you
 
-Some of Laravel's own features keep their state in your default cache store, under keys that don't name the tenant. On a store every tenant shares, they're shared too:
+A few built-in Laravel features store state in your default cache store using keys that do not include a tenant prefix. On a shared store, those keys collide across tenants:
 
-- **Password resets.** A reset token is kept under the user's ID. Where two tenants each have a user `1`, a token issued at one tenant is accepted at the other.
-- **Rate limits and debounced jobs**, unless you put the tenant in their keys. For routes, the package's [`Throttle`](/guide/central#rate-limits) does it for you.
+- Password reset tokens are keyed by user ID. If two tenants both have a user with ID `1`, a reset token issued for one tenant would be accepted by the other.
+- Rate limits and debounced jobs share counters unless you prefix their keys. For route rate limiting, use the package's [`Throttle`](/guide/central#rate-limits) middleware, which handles this automatically.
 
-With the database store these are kept in each tenant's own database, so use it when tenants have users of their own.
+Because the database cache store keeps these tables inside each tenant's own database, use `CACHE_STORE=database` whenever tenants have their own `users` table.
 
-`laravel::cache::memo()` remembers what it reads for the rest of the request. A value a global middleware reads before the tenant is identified is the central one, and the tenant's handler gets it back. Don't read the memoized cache in a global middleware.
+Note on `laravel::cache::memo()`: memoized reads last for the entire request. If a prepended global middleware reads a memoized key before tenant identification runs, the central value is cached and returned to the tenant's route handler. Avoid reading `cache::memo()` in global middleware that runs before identification.

@@ -1,71 +1,71 @@
 # The central application
 
-Your central application is everything that isn't a tenant's: your marketing site, your sign-up page, your admin, and the `tenants` table itself. This page covers where it runs, and how to keep work that has lost its tenant from landing in it.
+Your central application is everything that does not belong to a single tenant: your marketing site, sign-up flow, admin panel, and the `tenants` table itself. This page explains where central code runs and how to prevent unscoped code from accidentally hitting your central database.
 
 ## Where central code runs
 
-Every host is one of three things:
+Every incoming host falls into one of three buckets:
 
-| Host | A request to it |
+| Host | Request runs as |
 | --- | --- |
-| One of your [central domains](/guide/identification#how-a-request-is-identified) | Runs the central application |
-| A tenant's subdomain, or a domain a tenant owns | Runs as that tenant |
-| Anything else | Gets a `404` |
+| One of your [central domains](/guide/identification#how-a-request-is-identified) | Central application |
+| A tenant's subdomain or custom domain | That tenant |
+| Anything else | Rejected with `404` |
 
-The provider decides this in your global middleware, so it applies to every route: the ones in your `web` and `api` groups, a package's routes, and routes in no group at all. A route can't opt out of it. On `acme.example.com`, every route runs as `acme`. On a host that's nobody's, such as a subdomain that isn't a tenant, or a domain whose tenant you've deleted, every route answers `404`.
+The service provider enforces this in global middleware, so it covers every route: `web`, `api`, package routes, and ungrouped routes. Routes cannot opt out. On `acme.example.com`, every route runs as `acme`. On an unknown host (such as a nonexistent subdomain or a deleted tenant's domain), every route returns `404`.
 
-If you reach your central application by more than one name, such as `www.example.com`, or `127.0.0.1` in development, list them all in `TENANCY_CENTRAL_DOMAINS`. Laravel's own health check, `routing.health("/up")`, answers on any host.
+If your central app is reachable under more than one hostname (such as `www.example.com`, or `127.0.0.1` in local development), list them all in `TENANCY_CENTRAL_DOMAINS`. Laravel's built-in health check (`routing.health("/up")`) responds on any host.
 
-A command, a scheduled task, and a job dispatched with no tenant run in the central context too. Inside a tenant, reach the central database with [`tenancy::central`](/guide/running-as-a-tenant#reaching-the-central-database).
+Console commands, scheduled tasks, and jobs dispatched outside a tenant run in the central context by default. Inside tenant code, use [`tenancy::central`](/guide/running-as-a-tenant#reaching-the-central-database) when you need to query the central database.
 
 ## Strict mode
 
-By default, work with no tenant runs on your central database. That's the least to set up, and it has one cost. Work that has *lost* its tenant, such as a job that forgot [`TenantAware`](/guide/queues), runs on the central database too, and when a table of the same name exists there, such as `users`, it reads and writes those rows without an error.
+By default, code with no tenant context runs against your central database. That requires the least setup, but it has a downside: if code *accidentally* loses its tenant context (for example, a job that forgot [`TenantAware`](/guide/queues)), it silently queries your central database instead. If the central database happens to have a table with the same name (such as `users`), those queries succeed against the wrong data.
 
-Strict mode makes that work fail instead:
+Strict mode makes unscoped work fail instead:
 
 ```ini
 TENANCY_STRICT=true
 ```
 
-With it, work has to say where it runs. There are three places it can be:
+With strict mode enabled, every piece of code runs in one of three explicit states:
 
-| Where | What runs there | Queries reach |
+| State | What runs here | Database & helper behavior |
 | --- | --- | --- |
-| A tenant | A tenant's requests, `tenant.run(..)`, a `TenantAware` job a tenant dispatched | The tenant's data |
-| Central | Requests to a central domain, `tenancy::central(..)`, a `TenantAware` job dispatched with no tenant | Your central data |
-| Nowhere | Everything else | Nothing: the query fails, and the error says to run it as a tenant or inside `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic there, where they'd otherwise give a name every tenant shares |
+| Tenant | Tenant requests, `tenant.run(..)`, and `TenantAware` jobs dispatched by a tenant | Queries hit the tenant's database; helpers prefix with the tenant key |
+| Central | Requests to a central domain, `tenancy::central(..)`, and `TenantAware` jobs dispatched centrally | Queries hit the central database; helpers return unprefixed names |
+| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
 
-There's nothing else to configure. Your central connection stays your default connection in `DB_CONNECTION`, with one pool, and your central models stay pinned to it by name.
+You do not need an extra database connection. Your central connection stays your default `DB_CONNECTION` with a single pool, and your central models stay pinned to it by name.
 
-What changes for you:
+What changes when you turn on strict mode:
 
-- **Run your central migrations and seeders on the central connection by name:** `laravel migrate --database central`, with your connection's name.
-- **Wrap central work in commands and scheduled tasks in `tenancy::central(..)`.** A command starts nowhere. The `tenants:*` commands already do this.
-- **Give every job `TenantAware`**, central ones too. A job dispatched with no tenant runs centrally with it, and fails without it. That's the point: a tenant's job that forgets it fails too, instead of running on central data.
+- Run central migrations and seeders with an explicit connection name: `laravel migrate --database central` (using your central connection's name).
+- Wrap central queries in console commands and scheduled tasks inside `tenancy::central(..)`, since commands start unscoped. The built-in `tenants:*` commands already do this.
+- Add `TenantAware` to every job, including central ones. A `TenantAware` job dispatched with no tenant runs in the central context, while a job without `TenantAware` fails. That guarantees a tenant job that forgets `TenantAware` fails loudly instead of touching central tables.
 
-Strict mode works with Laravel's `refresh_database` in your tests, so what you test is what runs in production.
+Strict mode works with Laravel's `refresh_database` in tests, so your tests enforce the exact same rules as production.
 
 ## Central in a schema of its own
 
-With [a schema for each tenant](/guide/isolation-modes#a-schema-for-each-tenant), your central tables can have a schema too, which leaves `public` for your extensions:
+When using [a schema for each tenant](/guide/isolation-modes#a-schema-for-each-tenant) on PostgreSQL, you can move your central tables into their own schema so `public` stays free for extensions:
 
 ```ini
 TENANCY_CENTRAL_SCHEMA=central
 TENANCY_SEARCH_PATH=public
 ```
 
-The provider creates the schema, and puts your central connection in it, followed by the schemas of `TENANCY_SEARCH_PATH`. Your migrations then build your central tables there, on a new database as well as an existing one.
+The provider creates the `central` schema and sets your central connection's search path to `central`, followed by `TENANCY_SEARCH_PATH`. Your central migrations then create their tables in `central` on both new and existing databases.
 
-With your central tables out of `public`, `public` can be on a tenant's search path, so an extension installed the usual way, such as `pg_trgm`, works for every tenant without being moved. No tenant can be given the central schema, and it can't be on a tenant's search path.
+With central tables out of `public`, tenants can safely include `public` on their search path, so extensions installed in `public` (like `pg_trgm`) work for every tenant without being relocated. Tenants are still blocked from using the central schema or adding it to their search path.
 
-Don't replace the central connection in your own configuration when you use this setting. Change the one you're given.
+When using `TENANCY_CENTRAL_SCHEMA`, do not replace the central connection in your app configuration; modify the one the package gives you.
 
 ## Rate limits
 
-Laravel counts a client's requests under the signed-in user's ID, or the client's address, in your default cache store. With the database cache store and a database or schema for each tenant, each tenant has its own counts. On a store every tenant shares, the user with ID `1` at one tenant and the user with ID `1` at another share a count.
+Laravel's built-in `Throttle` middleware tracks request counts by user ID or client IP in your default cache store. With the database cache driver in `database` or `schema` isolation, each tenant gets its own cache table automatically. On a shared cache store like Redis, user `1` at one tenant and user `1` at another tenant would share the same counter.
 
-Use the package's `Throttle` in place of Laravel's. It takes the same limits, and counts each tenant's requests apart on any store:
+Use the package's `Throttle` middleware instead. It accepts the same limits and isolates counters per tenant on every cache store:
 
 ```rust
 use tenancy::http::Throttle;
@@ -73,7 +73,7 @@ use tenancy::http::Throttle;
 route.post("/messages", messages::store).middleware(Throttle::per_minute(60));
 ```
 
-When you count attempts yourself with `laravel::rate_limit`, put the tenant in the key:
+If you call `laravel::rate_limit` directly, prefix the key with `tenancy::cache::key`:
 
 ```rust
 let key = tenancy::cache::key(&format!("login:{}", user.id));

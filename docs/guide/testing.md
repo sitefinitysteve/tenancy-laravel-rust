@@ -1,6 +1,6 @@
 # Testing
 
-The package's testing helpers sit on top of Laravel's own. One import brings in both:
+The package's testing helpers build directly on Laravel's own. A single prelude import brings in both:
 
 ```rust
 use tenancy::testing::prelude::*;
@@ -8,7 +8,7 @@ use tenancy::testing::prelude::*;
 
 ## Requests as a tenant
 
-`for_tenant` sends a test request to a tenant's subdomain, the way that tenant's browser would:
+Use `for_tenant` to send a test request to a tenant's subdomain, just like a browser visiting that tenant:
 
 ```rust
 use laravel::model::create;
@@ -30,11 +30,11 @@ async fn tenants_only_see_their_own_projects(app: Application) -> laravel::Resul
 }
 ```
 
-A request without `for_tenant` goes to your central domain, as before.
+Requests without `for_tenant` hit your central domain as usual.
 
 ## Code as a tenant
 
-A test runs in the central context. Use `run` to set up a tenant's data or to call your own code as a tenant, exactly as your application does:
+Tests start in the central context. Use `run` to seed tenant data or test tenant-scoped code directly:
 
 ```rust
 acme.run(async { create!(Project { name: "Rocket" }).await }).await?;
@@ -44,7 +44,7 @@ let count = acme.run(async { Project::query().count().await }).await?;
 
 ## Jobs and commands
 
-With `QUEUE_CONNECTION=sync`, which new applications use in tests, a job dispatched as a tenant runs straight away, as that tenant. The `tenants:*` commands work with Laravel's `app.command(..)`:
+With `QUEUE_CONNECTION=sync` (the default for new apps in tests), jobs dispatched inside a tenant run immediately in that tenant's context. The `tenants:*` commands work with Laravel's `app.command(..)` helper:
 
 ```rust
 app.command("tenants:migrate").await.assert_successful();
@@ -52,20 +52,20 @@ app.command("tenants:migrate").await.assert_successful();
 
 ## Tenant databases in tests
 
-Laravel's `refresh_database` gives each test a copy of your central database and rolls the test's changes back. A tenant's database is created while the test runs, so the package looks after those itself. In the `testing` environment:
+Laravel's `refresh_database` gives each test its own copy of your central database and rolls back changes afterward. Because tenant databases are created dynamically during a test, the package manages their lifecycle automatically in the `testing` environment:
 
-- Every test names its tenants' databases with a prefix of its own, such as `tenant_test_4821_3_acme`. Two tests that both create an `acme` tenant never share a database, so your tests can run in parallel.
-- The first tenant database a test run creates also drops the ones that earlier, finished runs left behind.
+- Each test gets a unique prefix for its tenant databases (such as `tenant_test_4821_3_acme`). Two parallel tests that both create an `acme` tenant never collide.
+- When a test run creates its first tenant database, it cleans up any databases left behind by previous finished runs.
 
-There's nothing to set up, and no cleanup to write. The databases of the most recent run stay until the next one, which is useful when you want to look at what a failing test left.
+No manual setup or teardown is needed. Databases from the most recent run remain on disk until the next run, which is handy if you want to inspect what a failing test wrote.
 
-The database user your tests connect as needs permission to create and drop databases, as it does for `refresh_database`.
+Your test database user needs permission to create and drop databases, just as it does for `refresh_database`.
 
-On MySQL, creating a table commits the transaction it's in, and `refresh_database` keeps each connection in one transaction for the length of a test. The package runs a tenant's migrations on a connection of their own there, so `create_database` works in such a test. A tenant's tables stay for the rest of the test, and its rows roll back with it.
+On MySQL, `CREATE TABLE` implicitly commits any open transaction, which would normally break `refresh_database` (since `refresh_database` wraps each test in a transaction). The package runs tenant migrations on a separate connection on MySQL so `create_database()` works inside `refresh_database` tests: the tables stay for the duration of the test, while row changes still roll back.
 
 ## Seeding a tenant's session
 
-A session belongs to the tenant it began in, so a session you seed with `with_session` for a tenant's request has to say so, or the package replaces it with an empty one. Name the tenant under `_tenant`:
+Because sessions are bound to the tenant where they started, any session seeded with `with_session` for a tenant request must include `_tenant`. Otherwise, the session middleware replaces it with a fresh empty session:
 
 ```rust
 app.get("/projects")
@@ -77,4 +77,4 @@ app.get("/projects")
 
 ## Keeping a large suite fast
 
-Each tenant a test creates gets a database or schema of its own, with your tenant migrations run on it. With many migrations and many tests, that adds up. Create tenants only in the tests that need one, and share one tenant between the assertions of a test where you can.
+Every tenant created in a test provisions a database or schema and runs your tenant migrations. In large test suites, that overhead adds up. Only create tenants in tests that actually need them, and reuse a single tenant across multiple assertions inside a test when you can.

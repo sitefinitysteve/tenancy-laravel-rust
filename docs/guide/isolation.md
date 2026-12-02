@@ -1,72 +1,72 @@
 # How tenants are kept apart
 
-This page says what the package guarantees, what it leaves to you, and how each guarantee is tested.
+This page lists what the package guarantees for tenant isolation, what remains your application's responsibility, and how those guarantees are verified.
 
 ## What's guaranteed
 
-This page holds whichever way you [keep tenants' data apart](/guide/isolation-modes): shared tables, a schema each, or a database each. Shared tables and schemas each have limits of their own, which that page lists.
+These guarantees hold across all three [isolation modes](/guide/isolation-modes) (`rows`, `schema`, and `database`). See that page for the database-level limits specific to shared tables and schemas.
 
-**A piece of work runs as one tenant, from start to finish.** A request, a job, or a `run` block is bound to its tenant once and never changes. Running as another tenant starts a separate piece of work instead of switching the current one, so two tenants' work can run at the same moment, on the same thread, without seeing each other.
+**Every piece of work is bound to one tenant for its entire lifetime.** A request, a job, or a `run` block enters a tenant scope once and never mutates it. Running code as another tenant starts a separate scope instead of switching the current one, so concurrent work for different tenants can run on the same threads without interfering.
 
-That holds through everything async code does:
+This holds across all async control flow:
 
-- **Spawned tasks** keep their tenant when you spawn them with `laravel::task::spawn`, even after the code that spawned them has finished.
-- **Interleaved work**, with `join!`, `select!`, or a stream of futures, stays on each future's own tenant.
-- **Nested blocks**, such as `acme.run` inside `globex.run` inside `acme.run`, each run as the tenant they name.
-- **Transactions** stay in the database they began in. A `globex.run` block inside a transaction on `acme`'s database isn't part of that transaction.
-- **A panic, a timeout, or a dropped future** leaves nothing behind. The caller is back where it was.
-- **A response body read after the request**, such as a streamed export, is read on the tenant's database.
+- Spawned tasks started with `laravel::task::spawn` keep their tenant, even after the parent task finishes.
+- Interleaved futures (`join!`, `select!`, and async streams) each stay bound to their own tenant.
+- Nested blocks (such as `acme.run` inside `globex.run` inside `acme.run`) each run in the tenant they specify.
+- Database transactions stay on the database where they started. Calling `globex.run` inside a transaction on `acme`'s database does not join `acme`'s transaction.
+- Panics, timeouts, and dropped futures clean up automatically, leaving the caller in its original scope.
+- Streamed response bodies (such as file or CSV exports) continue reading from the tenant's database after the handler returns.
 
-**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic there too, where they would otherwise return a name every tenant shares. `tenancy::key()` and `Tenant::current()` only answer a question, so there they answer `None`.
+**Code outside the application context never guesses.** A task started with raw `tokio::spawn` loses the application context and the tenant along with it. Queries run there panic instead of falling back to the central database. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` also panic there rather than returning unprefixed shared names. Read-only helpers (`tenancy::key()` and `Tenant::current()`) simply return `None`.
 
-**No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, or the name of a database the server keeps for itself, such as `postgres`. A tenant's schema can't be `public`, or a schema on `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant's database all refuse.
+**No tenant can be pointed at central or system data.** A tenant database cannot share the central database's name (regardless of capitalization) or use a system database name like `postgres`. A tenant schema cannot be `public` or any schema in `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant database all enforce these checks.
 
-**With `TENANCY_DATABASE_USERS`, a MySQL tenant's connection reaches its own database and no other.** It signs in as a user of the tenant's own, so SQL that names another tenant's database, or yours, is refused by MySQL.
+**With `TENANCY_DATABASE_USERS=true`, MySQL tenant connections can only access their own database.** Each connection authenticates as a dedicated MySQL user with privileges limited to that database, so MySQL rejects SQL referencing another tenant's database or your central database.
 
-**A tenant's files are served only from its public folder, and only on its own domain.** `tenancy::storage::asset` serves nothing on a central domain, nothing outside the tenant's `public` folder, and no path that leaves it.
+**`tenancy::storage::asset` only serves public files on the tenant's own domain.** It returns `404` on central domains, refuses files outside the tenant's `public/` folder, and blocks path traversal attempts.
 
-**A search inside a tenant finds only the tenant's rows**, with Laravel's default `database` search engine.
+**Database search stays inside the tenant.** With Laravel's default `database` search driver, searches run inside a tenant context only return that tenant's rows.
 
-**A tenant schema dump holds no tenant's rows.** Every new tenant is built from it, so it holds the schema and the `migrations` table, and nothing else.
+**Tenant schema dumps contain no tenant data.** `tenants:dump` exports only the schema and the `migrations` table, never application rows.
 
-**A tenant's domain never runs the central application.** The tenant is identified on every request, whichever group its route is in, or none. A host that's neither a central domain nor a tenant's gets a `404`. With [strict mode](/guide/central#strict-mode), work that has lost its tenant reaches no data at all.
+**A tenant's domain never runs the central application.** Tenant identification runs globally on every request regardless of route group, and any host that is neither a central domain nor a known tenant returns `404`. With [strict mode](/guide/central#strict-mode), unscoped work cannot query any database at all.
 
-**A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
+**Tenant lookup requires an exact, valid key.** Unknown subdomains return `404`. Keys containing uppercase letters, spaces, or slashes return `404` without even querying the database. Central domains always remain central no matter what tenant keys exist.
 
-**A session stays in the tenant it began in**, with [every session driver](/guide/identification#sessions).
+**Sessions stay bound to the tenant where they started**, across [every session driver](/guide/identification#sessions).
 
-**A tenant's jobs wait in the central database**, where your workers look for them, and a job with `TenantAware` runs as its tenant on every attempt, and never as a later tenant that was given the same key.
+**Tenant jobs wait in the central queue**, where your workers poll for them. A `TenantAware` job runs as its tenant on every retry attempt, and checks the tenant's primary key so it never runs under a newer tenant that reused the same key.
 
 ## What's yours to do
 
-Laravel Rust has no hook for a package to do these for you. Each one links to the page that covers it.
+Laravel Rust does not yet provide hooks for a package to enforce these automatically. Each item links to the guide that covers it:
 
-- **Add `TenantAware` to every job that touches tenant data.** Without it, the job runs on the central database. A worker logs a warning when that happens. See [Queues](/guide/queues).
-- **Give a tenant's jobs IDs, not models.** A model in a job is reloaded from the central database before the job is on the tenant's. See [Queues](/guide/queues#give-jobs-ids-not-models).
-- **Wrap a `failed` hook's tenant work in `TenantAware::run`.** See [Queues](/guide/queues#the-failed-hook).
-- **Name the tenant in keys on a shared cache.** Redis and the other stores that aren't a database hold one value for each key. See [Cache](/guide/cache).
-- **Name the tenant in Redis keys** with `tenancy::redis::key`. See [Cache](/guide/cache#redis).
-- **Search tenants' models with the `database` engine.** Meilisearch, Typesense, and Turbopuffer share one index between tenants. See [Search](/guide/search).
-- **Give each tenant a directory on a shared disk.** See [Files and URLs](/guide/files-and-urls).
-- **Name the tenant in broadcast channels, and take `TenantChannel` in their handlers.** Every tenant shares your Reverb server, and a user on one tenant's domain can ask to join another tenant's channel by name. `TenantChannel` refuses that, in the handlers that take it. See [Broadcasting](/guide/broadcasting).
-- **Add `ScopeSessions` to path-identified routes** when each tenant has users of its own. See [Tenant identification](/guide/identification#sessions-with-path-identification).
-- **Claim pending tenants with one conditional update.** `pull_pending` gives each tenant to one sign-up only when your `claim_pending` changes the row just while it's still pending. See [Pending tenants](/guide/tenants#pending-tenants).
-- **Use the database cache store when tenants have users of their own.** Laravel keeps password reset tokens in the cache under the user's ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
-- **Don't copy users between tenants with their password hashes.** Two tenants whose `users` rows are the same, hash and all, share a password, and whoever has it at one can sign in at the other. That's true of any application, and no session check can change it.
-- **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header](/guide/identification#a-header-that-names-the-tenant) and [origin](/guide/identification#the-page-that-made-the-request) identification, where the caller names the tenant.
+- Add `TenantAware` to every job that touches tenant data. Without it, the job runs against the central database (a worker logs a warning when this happens). See [Queues](/guide/queues).
+- Pass IDs, not model instances, to tenant jobs. Model payloads are reloaded from the central database before the job enters the tenant's context. See [Queues](/guide/queues#give-jobs-ids-not-models).
+- Wrap tenant queries inside a job's `failed` hook in `TenantAware::run`. See [Queues](/guide/queues#the-failed-hook).
+- Prefix keys on shared cache stores (like Redis) with `tenancy::cache::key`. See [Cache](/guide/cache).
+- Prefix Redis keys with `tenancy::redis::key`. See [Cache](/guide/cache#redis).
+- Use the `database` search driver for tenant models. Meilisearch, Typesense, and Turbopuffer share a single index across tenants. See [Search](/guide/search).
+- Prefix tenant file paths on shared disks with `tenancy::storage::path`. See [Files and URLs](/guide/files-and-urls).
+- Prefix broadcast channel names with `tenancy::broadcast::channel` and require `TenantChannel` in channel authorization handlers. All tenants share one Reverb server, so `TenantChannel` blocks a user on one tenant from subscribing to another tenant's channel. See [Broadcasting](/guide/broadcasting).
+- Add `ScopeSessions` to path-identified routes when each tenant has its own users. See [Tenant identification](/guide/identification#sessions-with-path-identification).
+- Implement `claim_pending` with a single conditional update so concurrent sign-ups cannot claim the same pending tenant. See [Pending tenants](/guide/tenants#pending-tenants).
+- Use the database cache driver when tenants have their own users, because Laravel stores password reset tokens in the cache keyed by user ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
+- Do not copy `users` rows with their password hashes between tenants. If two tenants have identical user rows and password hashes, anyone with the password on one tenant can sign in on the other.
+- Authorize the caller for the tenant. Identification selects a database; it does not prove the caller has permission to use it. This is especially important for [header](/guide/identification#a-header-that-names-the-tenant) and [origin](/guide/identification#the-page-that-made-the-request) identification.
 
 ## Middleware around identification
 
-The provider identifies the tenant in your global middleware, after Laravel's own. A global middleware you append runs after it, as the request's tenant, before and after the rest of the request. What it reads, memoizes, and dispatches is the tenant's.
+The provider registers tenant identification in your global middleware right after Laravel's built-in middleware. Global middleware you `append` runs after identification, inside the tenant's context, before and after the route handler.
 
-A global middleware you `prepend` runs around identification instead. Before the request reaches a tenant, and again once the response comes back, it's on the central database, and `tenancy::key()` is `None` there. It still shares the request's context with the tenant's part of the request, and three things follow:
+Global middleware you `prepend` runs around identification instead: both before the tenant is identified and after the response returns, it runs on the central database with `tenancy::key()` returning `None`. However, it still shares the same request context with the tenant portion of the request, which has three consequences:
 
-- **A job dispatched there still carries the request's tenant.** Wrap central work in `tenancy::central(..)`, which leaves the tenant behind entirely.
-- **Memoized values cross over.** A value memoized with `laravel::once`, or read through `laravel::cache::memo()`, before the tenant is identified is served to the tenant's handler. Don't read the database in a middleware you put ahead of identification.
-- **Log lines there still name the tenant**, which is what you want from a request log.
+- Jobs dispatched from prepended middleware still inherit the request's tenant. Wrap central dispatches in `tenancy::central(..)` to detach them.
+- Values memoized with `laravel::once` or `laravel::cache::memo()` before identification carry over into the tenant's handler. Avoid querying the database in prepended middleware.
+- Log lines written in prepended middleware still include the tenant tag, which is usually what you want for request logging.
 
 ## How it's tested
 
-The package's `tests/isolation.rs` has a test for each guarantee above. The central database in those tests has a table with the same name as a tenant's, so a query that strays there finds rows and fails the test, where it would otherwise fail quietly.
+`tests/isolation.rs` has a regression test for every guarantee on this page. The test suite deliberately creates a `projects` table in the central database with the same name as the tenant table: if any query accidentally strays to the central database, it returns central rows and fails the test immediately.
 
-The suite runs on SQLite, PostgreSQL, and MySQL. One test starts a real queue worker, and checks that each tenant's job, and its `failed` hook, ran on its own database.
+The full suite runs on SQLite, PostgreSQL, and MySQL, including a test that starts a real queue worker and verifies that both a tenant job and its `failed` hook execute against the right tenant database.

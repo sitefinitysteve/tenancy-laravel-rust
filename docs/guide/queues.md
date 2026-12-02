@@ -1,10 +1,10 @@
 # Queues
 
-A job dispatched from a tenant's request should run as that tenant. Half of that happens by itself, and half needs one line from you.
+A job dispatched from a tenant request should run as that tenant. Laravel automatically carries the tenant key with the job, and you add one middleware line to restore the tenant's database connection when a worker runs it.
 
 ## Making a job tenant-aware
 
-Laravel sends a request's context along with every job it dispatches, and the tenant's key is part of that context. What a worker doesn't get is the tenant's database connection. The `TenantAware` middleware puts the job back on it:
+Laravel attaches the request's context (including the tenant's key) to every dispatched job, but queue workers still start on the central database connection. Add the `TenantAware` middleware to switch the job onto its tenant's connection:
 
 ```rust
 use laravel::queue::{Queueable, job};
@@ -31,19 +31,19 @@ impl ExportProjects {
 }
 ```
 
-Dispatch it as usual. Inside a tenant's request, or inside `tenant.run(..)`, the job runs as that tenant. Dispatched from the central context, it runs there.
+Dispatch the job normally. When dispatched inside a tenant request or `tenant.run(..)`, it runs as that tenant; when dispatched from the central context, it runs centrally.
 
-With [strict mode](/guide/central#strict-mode), a job without `TenantAware` fails instead of running on your central database.
+With [strict mode](/guide/central#strict-mode) enabled, any job without `TenantAware` fails instead of silently running against the central database.
 
-The tenant is looked up again each time the job is attempted. A job for a tenant that has been deleted fails, instead of running against nothing. So does a job whose tenant was deleted and whose key has since been given to another tenant: the job remembers its tenant's primary key, and the new tenant's is different.
+The worker reloads the tenant from the central database on every attempt. If the tenant has been deleted, the job fails rather than running without a tenant. The job also stores the tenant's primary key alongside its tenant key, so if a deleted tenant's key is later reused by a new tenant, the old job still fails instead of running under the wrong tenant.
 
 ::: danger A job without `TenantAware` runs on your central database
-Laravel has no way for a package to add middleware to every job, so this line is yours to add. A job that touches tenant data and doesn't have it runs its queries on the central database, without an error if the same table exists there.
+Laravel Rust does not yet let packages register global job middleware, so you must add `TenantAware` yourself. Without it, a job that touches tenant data queries the central database instead, silently succeeding if a table with the same name exists there.
 
-A worker writes a warning to your log each time it happens, naming the job and the tenant that dispatched it. The `sync` queue runs no worker, so your tests won't show the warning.
+Workers log a warning whenever a tenant-dispatched job runs without `TenantAware`, naming both the job and the tenant. Note that the `sync` queue runs inline without a worker, so tests using `sync` will not emit this warning.
 :::
 
-A job that a tenant dispatches to do central work, such as recording usage for billing, is dispatched from the central context, so that it carries no tenant:
+If a tenant needs to dispatch a job that should run centrally (such as recording billing usage), wrap the dispatch in `tenancy::central`:
 
 ```rust
 tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
@@ -51,9 +51,9 @@ tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
 
 ## Give jobs IDs, not models
 
-Laravel lets a job hold a model, and reloads it before the job runs. That reload happens before any job middleware, which is before the job is on the tenant's database. A tenant's model in a job field is therefore looked up in the central database.
+Laravel allows jobs to store model instances and automatically reloads them before running `handle`. However, that reload happens *before* job middleware runs, meaning it runs before `TenantAware` switches to the tenant's database. Any tenant model stored directly on a job struct is therefore loaded from the central database.
 
-Give a tenant's job the ID instead, and load the model in `handle`:
+Pass the record's ID instead, and load the model inside `handle`:
 
 ```rust
 #[derive(Queueable)]
@@ -77,13 +77,13 @@ impl ArchiveProject {
 }
 ```
 
-::: danger A model in a tenant's job is the central row with that ID
-When your central database has a table of the same name, such as `users`, the job receives that table's row, without an error. Laravel has no hook for a package to change the order, so this rule is yours to keep.
+::: danger A model in a tenant's job loads the central row with that ID
+If your central database has a table with the same name (such as `users`), the job silently receives the central row. Laravel Rust does not yet provide a hook to change middleware ordering, so always pass IDs to tenant jobs.
 :::
 
 ## The `failed` hook
 
-Laravel calls a job's `failed` hook without the job's middleware, so the hook starts in the central context. Wrap what it does for the tenant in `TenantAware::run`:
+Laravel runs a job's `failed` hook without running its middleware, so `failed` starts in the central context. Wrap any tenant queries inside `TenantAware::run`:
 
 ```rust
 async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
@@ -96,19 +96,19 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 
 ## Chains and batches
 
-A chain's `catch` callback and a batch's `then`, `catch`, and `finally` callbacks run without job middleware, like the `failed` hook, so they start in the central context. Wrap their tenant work in `TenantAware::run` too.
+Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run without job middleware, starting in the central context. Wrap any tenant work inside them with `TenantAware::run`.
 
 ## Debounced jobs
 
-Laravel keeps a debounced job's claim in your cache, under a key that doesn't name the tenant.
+Laravel tracks debounced jobs in your cache under keys that do not include the tenant:
 
-- On a cache every tenant shares, such as Redis, two tenants that debounce the same job with the same `debounce_id` cancel each other's. Put the tenant in the ID: `tenancy::cache::key(&self.order_id)`.
-- With the database cache store, the claim is written to the tenant's database when the job is dispatched, and read from the central one when the worker picks it up, so debouncing doesn't take effect. Use a shared cache store for debounced jobs.
+- On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
+- On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked against the central database when the worker runs, so debouncing does not work. Use a shared cache store for debounced jobs.
 
 ## Where the jobs table lives
 
-Workers look for jobs in your central database, so that's where a tenant's jobs wait. The provider points the database queue, its failed jobs, and its batches at your central connection, so there's nothing to set. Keep the queue's tables in your application's own migrations, not your tenant migrations.
+Queue workers poll your central database, so all tenant jobs are queued there. The service provider automatically pins the database queue, failed jobs table, and batch store to your central connection. Keep your queue migrations in `database/migrations`, not in `database/migrations/tenant`.
 
-To keep them on another connection, set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, or the batch store's connection as you would in any application. A value you set is left alone.
+If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, or a custom batch store connection, the package respects your setting.
 
-A database queue you add in your own configuration is added after the provider has run, so give it a connection yourself. The application won't start with one that has none, and the error names it.
+If you register an extra database queue in your own configuration (which runs after the provider), assign its connection explicitly. The application refuses to start if a database queue has no pinned connection, and the error names the queue to fix.

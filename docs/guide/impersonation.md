@@ -1,12 +1,12 @@
 # User impersonation
 
-Support work often means seeing what a customer sees. From an admin screen on your central domain, you can sign in to a tenant as one of its users.
+Support teams often need to see exactly what a customer sees. User impersonation lets you sign in to a tenant as one of its users starting from an admin screen on your central domain.
 
-Your central application can't sign anyone in at a tenant's domain directly, because the session there is the tenant's own. Instead it makes a token that names the user, and sends you to the tenant's domain with it. A route there redeems the token and signs you in.
+Because each tenant has its own isolated session, your central app cannot log you into a tenant directly. Instead, your central app generates a short-lived, single-use token for that tenant and user, then redirects your browser to a route on the tenant's domain that redeems the token and starts the session.
 
 ## The tokens table
 
-Tokens are kept in your central database. Add a migration to `database/migrations` that holds only the `tables!` macro:
+Impersonation tokens live in your central database. Add a migration in `database/migrations` containing the `tables!` macro:
 
 ```rust
 // database/migrations/2026_12_01_000002_create_tenant_impersonation_tokens_table.rs
@@ -15,28 +15,28 @@ tenancy::impersonation::tables!();
 
 ## Making a token
 
-In your central application, make a token for the tenant and the user, and redirect to the tenant with it:
+From your central application, generate a token for the target tenant and user ID, then redirect to the tenant's impersonation route:
 
 ```rust
 use laravel::prelude::*;
 use tenancy::Tenantable;
 
-pub async fn impersonate(/* the tenant and the user's ID, from your admin screen */) -> laravel::Result<Redirect> {
+pub async fn impersonate(/* tenant and user_id from your admin screen */) -> laravel::Result<Redirect> {
     let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
 
     Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}"))))
 }
 ```
 
-The last argument is where the tenant sends you once you're signed in.
+The third argument is the path to redirect to on the tenant's domain after signing in.
 
 ::: danger Protect this route
-Anyone who can make a token can sign in as any user of any tenant. Put the route behind your central application's own authentication and authorization.
+Anyone who can generate an impersonation token can sign in as any user of any tenant. Always protect this route with your central app's admin authentication and authorization.
 :::
 
 ## Redeeming it
 
-Add a route to your tenant routes that redeems the token and signs in:
+Add a route on your tenant side to redeem the token and log the user in:
 
 ```rust
 use laravel::auth::Auth;
@@ -53,4 +53,4 @@ route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Au
 });
 ```
 
-A token works once, only at the tenant it was made for, and only for a minute. Anything else gets a `403`. A token tried at the wrong tenant is spent by the attempt.
+Tokens are single-use, expire after 1 minute, and only work on the tenant they were issued for. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.

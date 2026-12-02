@@ -1,14 +1,14 @@
 # Installation
 
-This guide adds tenancy to a new application made with `laravel new example-app --rust`. Each tenant gets a database of its own, and a request to `acme.example.com` runs on the `acme` tenant's database. To keep tenants in shared tables, or in a schema each, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
+This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-The package works with Laravel Rust `0.1.3` and `0.1.4`, and no other version yet. Running tenant migrations uses a part of the framework that isn't public, so each new version of Laravel Rust is tested before the package accepts it. An application on either version installs it as it is.
+This package currently supports Laravel Rust `0.1.3` and `0.1.4`. Running tenant migrations relies on internal framework APIs, so each new Laravel Rust release is tested before it is added to the supported range. If your app uses either version, you can install it directly.
 :::
 
 ## Add the package
 
-The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what this guide calls it:
+The crate is published on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the alias `tenancy`, which this guide uses throughout:
 
 ```toml
 # Cargo.toml
@@ -18,7 +18,7 @@ tenancy = { package = "tenancy-laravel-rust", version = "0.7" }
 
 ## Create your tenant model
 
-Your tenants are rows of a model you own, like your users. Add a migration for its table in `database/migrations`:
+Tenants are stored as rows of a model you own, just like users. Start with a migration in `database/migrations`:
 
 ```rust
 // database/migrations/2026_12_01_000000_create_tenants_table.rs
@@ -36,7 +36,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 }
 ```
 
-Then define the model and implement `Tenantable` for it:
+Next, define the model and implement `Tenantable`:
 
 ```rust
 // src/models/tenant.rs
@@ -56,14 +56,14 @@ pub struct Tenant {
 impl Tenantable for Tenant {}
 ```
 
-Two things matter here:
+Two attributes on `#[model]` are required here:
 
-- `connection` is the name of your default connection, the value of `DB_CONNECTION`. It keeps the `tenants` table in your central database, whichever tenant a request runs as. If it's missing or wrong, your application won't start, and the error names the value to use.
-- `route_key` is the column that holds each tenant's [key](/guide/tenants#the-tenant-key). The `acme` in `acme.example.com` is matched against it.
+- `connection` must match the name of your default central connection (`DB_CONNECTION`). That keeps the `tenants` table in your central database no matter which tenant a request runs as. If it is missing or wrong, the application refuses to start and tells you what value to use.
+- `route_key` sets the column that holds each tenant's [key](/guide/tenants#the-tenant-key). Subdomains like `acme.example.com` are matched against this column.
 
 ## Register the provider
 
-Add the provider in `src/app.rs`, and tell it where your tenant migrations are:
+Register `TenancyServiceProvider` in `src/app.rs` and point it at your tenant migrations directory:
 
 ```rust
 use tenancy::TenancyServiceProvider;
@@ -79,13 +79,13 @@ Application::configure()
     })
 ```
 
-Create the `database/migrations/tenant` directory. The [migrations guide](/guide/migrations) covers what goes in it.
+Create the `database/migrations/tenant` directory. See the [migrations guide](/guide/migrations) for what goes in it.
 
-That's the whole installation. The provider puts tenant identification at the front of your `web` and `api` middleware groups itself, so there's no middleware to add.
+That is the entire setup. The provider registers tenant identification middleware automatically, so you do not need to wire up any middleware by hand.
 
 ## Create a tenant
 
-Run your central migrations, then create a tenant and its database:
+Run your central migrations, then create a tenant row and provision its database:
 
 ```rust
 use laravel::model::create;
@@ -96,11 +96,11 @@ let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
 acme.create_database().await?;
 ```
 
-`create_database` creates the database `tenant_acme` and runs your tenant migrations on it.
+`create_database()` creates the `tenant_acme` database and runs your tenant migrations on it.
 
 ## Add a tenant route
 
-Routes that only make sense for a tenant go behind `RequireTenant`:
+Wrap tenant-only routes in the `RequireTenant` middleware:
 
 ```rust
 // src/routes/web.rs
@@ -118,6 +118,6 @@ pub async fn index() -> laravel::Result<Json<Vec<Project>>> {
 }
 ```
 
-A handler that needs the tenant itself takes it as an argument, with [`Current<Tenant>`](/guide/tenants#the-current-tenant).
+If a handler needs the tenant model itself, add [`Current<Tenant>`](/guide/tenants#the-current-tenant) as a parameter.
 
-`Project::query()` has no idea about tenants. It runs on the default connection, and inside a tenant's request, the default connection is that tenant's database.
+`Project::query()` needs no tenant-specific code. It queries the default connection, which automatically points to the active tenant's database during a tenant request.

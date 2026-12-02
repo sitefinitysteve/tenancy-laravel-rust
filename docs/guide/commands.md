@@ -1,10 +1,10 @@
 # Console commands
 
-The package adds these commands to your application. Each one that changes tenants' databases asks for confirmation in production, as `migrate` does. Pass `--force` to skip the question.
+The package registers the following commands automatically. Any command that modifies tenant databases prompts for confirmation in production (just like `migrate`); pass `--force` to skip the prompt.
 
 ## `tenants:list`
 
-Lists your tenants and the database each one uses:
+Lists all tenants and the database name each one uses:
 
 ```shell
 laravel tenants:list
@@ -12,7 +12,7 @@ laravel tenants:list
 
 ## `tenants:migrate`
 
-Runs the tenant migrations that haven't run yet. The [migrations guide](/guide/migrations#running-tenant-migrations) covers its options.
+Runs pending tenant migrations. See the [migrations guide](/guide/migrations#running-tenant-migrations) for details on its options.
 
 ```shell
 laravel tenants:migrate
@@ -25,7 +25,7 @@ laravel tenants:migrate --seeder demo_projects
 
 ## `tenants:migrate-fresh`
 
-Drops each tenant's database and builds it again from your tenant migrations. It takes the same options as `tenants:migrate`:
+Drops each tenant's database and rebuilds it from scratch using your tenant migrations. Accepts the same options as `tenants:migrate`:
 
 ```shell
 laravel tenants:migrate-fresh --tenant acme --seed
@@ -33,18 +33,18 @@ laravel tenants:migrate-fresh --tenant acme --seed
 
 ## `tenants:drop`
 
-Drops tenants' databases, and keeps their rows. Run it before `migrate:fresh`, which empties your central database, tenants table and all, and would leave every tenant's database behind with nothing pointing at it:
+Drops tenant databases while keeping their rows in the central `tenants` table. Run this before `migrate:fresh`, which wipes your central database (including `tenants`) and would otherwise leave orphaned tenant databases behind:
 
 ```shell
 laravel tenants:drop
 laravel migrate:fresh
 ```
 
-It takes `--tenant` and `--skip-tenant`, and asks for confirmation in production. A tenant whose database is dropped still has its row, so its requests fail until the database is created again: take tenants [down](#tenants-down-and-tenants-up) first if they're still in use. With shared tables, a tenant has no database of its own, so its rows are deleted instead.
+Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Because tenant rows remain in `tenants`, requests to those tenants will fail until their databases are recreated; put tenants [into maintenance mode](#tenants-down-and-tenants-up) first if they are still serving traffic. In `rows` isolation mode, this command deletes each tenant's rows instead of dropping a database.
 
 ## `tenants:seed`
 
-Runs a [seeder](https://laravel.com/rust/docs/seeding) on each tenant's database: your default seeder, or the one you name.
+Runs a [seeder](https://laravel.com/rust/docs/seeding) against each tenant's database (either your default seeder or the one you specify):
 
 ```shell
 laravel tenants:seed
@@ -52,11 +52,11 @@ laravel tenants:seed demo_projects --tenant acme
 laravel tenants:seed --skip-tenant globex
 ```
 
-The seeder runs as the tenant, so the models it creates go to the tenant's database. `db:seed` still seeds your central database, with the same seeders. Give your tenants a seeder of their own and name it, when the two should differ.
+Each seeder runs inside the tenant's context, so any models it creates are written to that tenant's database. `db:seed` still runs against your central database using the same seeder registry; create a dedicated seeder name if your central and tenant seed data differ.
 
 ## `tenants:down` and `tenants:up`
 
-Put tenants down for [maintenance](/guide/tenants#maintenance-mode), and bring them back up. They take `--tenant` and `--skip-tenant`. `tenants:down` asks for confirmation in production:
+Put tenants into [maintenance mode](/guide/tenants#maintenance-mode) or bring them back online. Both accept `--tenant` and `--skip-tenant`, and `tenants:down` prompts for confirmation in production:
 
 ```shell
 laravel tenants:down --tenant acme
@@ -65,7 +65,7 @@ laravel tenants:up --tenant acme
 
 ## `tenants:pending-create` and `tenants:pending-clear`
 
-Keep a supply of [pending tenants](/guide/tenants#pending-tenants) ready, and clear it:
+Pre-provision a pool of [pending tenants](/guide/tenants#pending-tenants) or clean up unused ones:
 
 ```shell
 laravel tenants:pending-create --count 10
@@ -74,7 +74,7 @@ laravel tenants:pending-clear
 
 ## `tenants:dump`
 
-Dumps one tenant's schema to `database/schema/tenant-schema.sql`, for new tenants' databases to be [built from](/guide/migrations#schema-dumps):
+Dumps a single tenant's schema to `database/schema/tenant-schema.sql` so new tenant databases can be [built from it](/guide/migrations#schema-dumps):
 
 ```shell
 laravel tenants:dump --tenant acme
@@ -82,7 +82,7 @@ laravel tenants:dump --tenant acme
 
 ## `make:tenant-migration`
 
-Creates a migration in `database/migrations/tenant`. It takes the same arguments as `make:migration`:
+Generates a new migration file in `database/migrations/tenant`. Accepts the same arguments as `make:migration`:
 
 ```shell
 laravel make:tenant-migration create_projects_table
@@ -91,7 +91,7 @@ laravel make:tenant-migration add_status_to_projects_table
 
 ## Writing a command of your own
 
-A command runs in the central context. To do something for a tenant, load it and use `run`:
+Console commands start in the central context (or unscoped in [strict mode](/guide/central#strict-mode)). Load a tenant and call `run` to execute work against its database:
 
 ```rust
 use laravel::console::{Console, command};
