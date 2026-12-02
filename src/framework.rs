@@ -38,6 +38,9 @@ pub(crate) fn restore_values(context: &Context, logged: Values, hidden: Values) 
 
 pub(crate) type Values = serde_json::Map<String, serde_json::Value>;
 
+/// The name of the job Laravel queues to advance a workflow run. Laravel doesn't export it.
+pub(crate) const WORKFLOW_ADVANCE: &str = "laravel.workflow.advance.v1";
+
 /// The name a tenant schema dump is kept under, as a connection's is: `tenant-schema.sql`.
 pub(crate) const TENANT_DUMP: &str = "tenant";
 

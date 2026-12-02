@@ -23,6 +23,8 @@ An unknown subdomain never falls through to your central routes.
 
 Central domains always stay central. If both `example.com` and `admin.example.com` are listed in `TENANCY_CENTRAL_DOMAINS`, a tenant with the key `admin` cannot take over `admin.example.com`. Reserve those names at sign-up, since a tenant with that key would not be reachable by subdomain.
 
+When one central domain is a subdomain of another, a host matches the longest central domain it ends with, regardless of the order you list them. With `example.com` and `app.example.com`, `acme.app.example.com` identifies the `acme` tenant.
+
 Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy requires no extra [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts) configuration.
 
 ## Where identification runs
@@ -48,7 +50,7 @@ Each server process caches the tenants it sees, so changes to a tenant (such as 
 Sessions stay bound to the tenant they started in, regardless of which session driver you use:
 
 - With `SESSION_DRIVER=database`, each tenant's sessions live in that tenant's own database. Add a `sessions` table to your [tenant migrations](/guide/migrations) and leave `SESSION_CONNECTION` unset (setting it would send every tenant's sessions to one database).
-- With `cookie`, `redis`, or other shared drivers, the package records the originating tenant inside each session. If a request carries that session to another tenant's domain or to a central domain, the session is replaced with a fresh, empty one so a login at one tenant never carries over to another.
+- With `cookie`, `redis`, or other shared drivers, the package records both the originating tenant's key and its primary key inside each session. If a request carries that session to another tenant's domain, to a central domain, or to a new tenant that reused a deleted tenant's key, the session is replaced with a fresh, empty one so a login never carries over.
 
 The provider registers this check in the `web` middleware group automatically.
 

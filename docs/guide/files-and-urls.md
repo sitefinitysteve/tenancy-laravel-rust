@@ -40,7 +40,7 @@ In jobs and console commands, there is no incoming request, so Laravel's URL hel
 let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
 ```
 
-By default, `tenant.url(...)` uses the scheme and port from `APP_URL` with the tenant's subdomain on your first central domain. If a tenant has a custom domain, return it from `domain()` so `tenant.url(...)` uses it instead:
+By default, `tenant.url(...)` uses the scheme and port from `APP_URL` with the tenant's subdomain on your first central domain. If a tenant has a custom domain, return it from `domain()` so `tenant.url(...)` uses it instead. The port from `APP_URL` applies to a custom domain too, unless the domain names its own (such as `acme.test:9000`):
 
 ```rust
 impl Tenantable for Tenant {

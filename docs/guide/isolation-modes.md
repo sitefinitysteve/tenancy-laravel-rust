@@ -145,6 +145,7 @@ A few requirements and limits to know:
 - Your application's database role needs `CREATEROLE` and must own the schemas listed in `TENANCY_SEARCH_PATH` so it can grant tenants access to them.
 - By default, PostgreSQL lets all roles use `public` and call its functions. Run `REVOKE ALL ON SCHEMA public FROM PUBLIC` if you want to lock that down too.
 - Enable `TENANCY_SCHEMA_ROLES` before creating tenants; existing schemas stay owned by your application's role.
+- Because a tenant's connection switches to its role and dropping the tenant drops everything that role owns, the package strictly scopes which role names it touches: `TENANCY_DATABASE_PREFIX` cannot be empty, every tenant's schema must start with that prefix, and the schema name cannot match the role your application signs in as. When creating, connecting to, or dropping a tenant, any existing role of that name that can sign in, has privileges of its own (such as `SUPERUSER` or `CREATEROLE`), or belongs to another role is refused. Choose a prefix that does not collide with any other PostgreSQL role on the server.
 - Per-tenant roles stop accidental cross-schema queries and read/write SQL injection, but arbitrary statement injection can still run `RESET ROLE`. For complete SQL isolation, use `database` mode.
 
 ## A database for each tenant
@@ -186,7 +187,11 @@ Two settings cap how many connections a single process can open:
 
 With the defaults, one process can open up to 60 tenant connections plus its central pool. PostgreSQL defaults to 100 total connections across *all* processes (web servers, queue workers, and schedulers). Multiply `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` by your process count and keep it below your database server's `max_connections`. On the first tenant query, the package checks one process's budget against the server limit and logs a warning if it exceeds it.
 
-Active tenants with queries in flight are never evicted from the pool cache, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load. If you run many active tenants at once, put a connection pooler like PgBouncer (in session mode) in front of PostgreSQL.
+Active tenants with queries in flight are never evicted from the pool cache, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load. If you run many active tenants at once, put a connection pooler like PgBouncer in session mode in front of PostgreSQL.
+
+::: danger Never use a pooler in transaction mode with `rows` or `schema`
+In `rows` and `schema` modes, each connection in a tenant's pool configures its tenant once when it opens: `rows` sets the tenant for row-level security, `schema` sets the search path, and `TENANCY_SCHEMA_ROLES` sets the role. A pooler in transaction mode (PgBouncer's `pool_mode = transaction`, and many hosted "pooled" endpoints) hands that server connection to other clients between transactions, so another tenant's queries can run with this tenant's settings, and this tenant's next transaction can land on another tenant's connection. Connect directly or through a pooler in session mode. `database` mode names the database in the connection itself, so it is unaffected.
+:::
 
 ## Testing
 

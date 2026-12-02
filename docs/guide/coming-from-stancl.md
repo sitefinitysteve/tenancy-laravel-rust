@@ -44,6 +44,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `tenants:down`, `tenants:up` | Same commands, backed by [`put_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 | `tenants:pending-create`, `tenants:pending-clear` | Same commands, backed by [`create_pending`](/guide/tenants#pending-tenants) |
 | `Tenant::pullPending()` | `Tenant::pull_pending()`, backed by [`claim_pending`](/guide/tenants#pending-tenants) |
+| `Tenant::onlyPending()` | `Tenant::only_pending()`, returning `Vec<Self>` instead of a query builder; override it with your own [query](/guide/tenants#pending-tenants) |
 | `tenants:dump` | Same command; new tenant databases [load it automatically](/guide/migrations#schema-dumps) |
 | `drop_tenant_databases_on_migrate_fresh` | Run [`tenants:drop`](/guide/commands#tenants-drop) before `migrate:fresh` |
 | `RedisTenancyBootstrapper` | [`tenancy::redis::key`](/guide/cache#redis) |
@@ -95,7 +96,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Early identification is not a setting.** PHP needed it because controller constructors can run before route middleware. Laravel Rust handlers are plain functions, and the provider already installs identification ahead of session startup.
 
-**Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware.
+**Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; their steps opt in with [`TenantAware::run`](/guide/queues#workflows).
 
 ## Not here yet
 

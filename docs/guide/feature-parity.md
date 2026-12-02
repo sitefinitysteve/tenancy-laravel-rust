@@ -18,7 +18,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `initialize()`, `end()`, `reinitialize()` | ✅ | ➖ | Tenancy is a scope around a piece of work |
 | Event system and job pipelines | ✅ | ➖ | Call `create_database()` wherever you want provisioning to happen |
 | `Tenancy::$findWith` | ✅ | ➖ | Write your own lookup in `find_by_domain` |
-| Pending tenants | ✅ | ✅ | [`is_pending`](/guide/tenants#pending-tenants), `pull_pending`, `tenants:pending-create`, `tenants:pending-clear` (no `--older-than-days`) |
+| Pending tenants | ✅ | ✅ | [`is_pending`](/guide/tenants#pending-tenants), `only_pending`, `pull_pending`, `tenants:pending-create`, `tenants:pending-clear` (no `--older-than-days`) |
 | Maintenance mode for one tenant | ✅ | ✅ | [`is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 | `tenants:down`, `tenants:up` | ✅ | ✅ | Backed by [`put_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 
@@ -69,6 +69,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Filesystem | ✅ | 🟡 | Prefix paths with [`tenancy::storage::path`](/guide/files-and-urls#files) |
 | `Storage::url()`, symlinks, asset controller | ✅ | 🟡 | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) serves public tenant files; no symlinks or `Storage::url()` |
 | Queue | ✅ | 🟡 | Jobs opt in with [`TenantAware`](/guide/queues) |
+| Workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; steps opt in with [`TenantAware::run`](/guide/queues#workflows) |
 | Root URL | ✅ | ✅ | [`tenant.url(..)`](/guide/files-and-urls#urls) |
 | URL generator (`{tenant}` defaults) | ✅ | ❌ | |
 | Log channel | ✅ | 🟡 | Log lines include the tenant key; no separate log files per tenant |

@@ -516,6 +516,47 @@ async fn a_session_can_be_kept_in_the_tenant_its_path_names(
 }
 
 #[laravel::test]
+async fn a_session_doesnt_outlive_its_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([("SESSION_DRIVER", "cookie")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let first = tenant("acme").await?;
+        let on_domain = app.get("/remember").for_tenant(&first).await;
+        let on_path = app.get("/scoped/acme/remember").await;
+        app.get("/recall")
+            .with_cookies_from(&on_domain)
+            .for_tenant(&first)
+            .await
+            .assert_see("acme");
+
+        // The tenant is deleted, and its key is given to a new customer.
+        first.drop_database().await?;
+        Tenant::query().delete().await?;
+        let second = tenant("acme").await?;
+        assert_ne!(first.id, second.id);
+
+        // The new tenant doesn't take over the sessions that began at the old one.
+        let after = app
+            .get("/recall")
+            .with_cookies_from(&on_domain)
+            .for_tenant(&second)
+            .await;
+        after.assert_ok();
+        assert_eq!(after.text(), "");
+        let after = app
+            .get("/scoped/acme/recall")
+            .with_cookies_from(&on_path)
+            .await;
+        after.assert_ok();
+        assert_eq!(after.text(), "");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn no_tenant_can_take_over_a_central_domain() -> laravel::Result<()> {
     let app =
         common::configure_with([("TENANCY_CENTRAL_DOMAINS", "example.com,admin.example.com")]);
@@ -944,10 +985,10 @@ async fn value(sql: String) -> laravel::Result<String> {
     rows.first().expect("a row").try_get(0)
 }
 
-async fn execute(sql: &'static str) -> laravel::Result<()> {
+async fn execute(sql: impl Into<String>) -> laravel::Result<()> {
     db::manager()
         .default_connection()?
-        .query(sql)
+        .query(db::sqlx::AssertSqlSafe(sql.into()))
         .statement()
         .await
         .map(drop)
@@ -1046,6 +1087,65 @@ async fn a_tenants_own_role_cant_reach_another_schema() -> laravel::Result<()> {
         ))
         .await?;
         assert_eq!(roles, "0");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_cant_become_a_role_it_didnt_make() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let prefix = ours.strip_suffix("acme").expect("the prefix").to_owned();
+
+        // A role that isn't the package's, in the package's namespace: it can sign in.
+        let theirs = format!("{prefix}reporting");
+        execute(format!("create role \"{theirs}\" login")).await?;
+        let insider = create!(Tenant {
+            slug: "insider",
+            name: format!("db:{theirs}")
+        })
+        .await?;
+        // Its connection would become the role, which it mustn't, even without its schema made.
+        let ran = AssertUnwindSafe(insider.run(value("select current_user".to_owned())))
+            .catch_unwind()
+            .await;
+        let created = insider.create_database().await;
+        let dropped = insider.drop_database().await;
+        let kept = value(format!(
+            "select count(*)::text from pg_roles where rolname = '{theirs}'"
+        ))
+        .await;
+        execute(format!("drop role \"{theirs}\"")).await?;
+        assert!(ran.is_err());
+        assert!(created.is_err());
+        assert!(dropped.is_err());
+        assert_eq!(kept?, "1");
+
+        // A role outside the namespace, such as the one the application signs in as, can't be
+        // named at all.
+        let user = value("select current_user".to_owned()).await?;
+        for (slug, role) in [("outsider", "reporting"), ("owner", user.as_str())] {
+            let outsider = create!(Tenant {
+                slug: slug,
+                name: format!("db:{role}")
+            })
+            .await?;
+            assert!(outsider.create_database().await.is_err());
+            assert!(outsider.drop_database().await.is_err());
+            let ran = AssertUnwindSafe(outsider.run(names())).catch_unwind().await;
+            assert!(ran.is_err());
+        }
 
         Ok(())
     })

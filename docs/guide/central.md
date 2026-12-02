@@ -34,7 +34,7 @@ With strict mode enabled, every piece of code runs in one of three explicit stat
 | --- | --- | --- |
 | Tenant | Tenant requests, `tenant.run(..)`, and `TenantAware` jobs dispatched by a tenant | Queries hit the tenant's database; helpers prefix with the tenant key |
 | Central | Requests to a central domain, `tenancy::central(..)`, and `TenantAware` jobs dispatched centrally | Queries hit the central database; helpers return unprefixed names |
-| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
+| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`, workflow steps without `TenantAware::run`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
 
 You do not need an extra database connection. Your central connection stays your default `DB_CONNECTION` with a single pool, and your central models stay pinned to it by name.
 
@@ -43,6 +43,7 @@ What changes when you turn on strict mode:
 - Run central migrations and seeders with an explicit connection name: `laravel migrate --database central` (using your central connection's name).
 - Wrap central queries in console commands and scheduled tasks inside `tenancy::central(..)`, since commands start unscoped. The built-in `tenants:*` commands already do this.
 - Add `TenantAware` to every job, including central ones. A `TenantAware` job dispatched with no tenant runs in the central context, while a job without `TenantAware` fails. That guarantees a tenant job that forgets `TenantAware` fails loudly instead of touching central tables.
+- Wrap workflow steps in `TenantAware::run`. A workflow's `handle` and its unwrapped steps start unscoped and fail. See [Queues](/guide/queues#workflows).
 
 Strict mode works with Laravel's `refresh_database` in tests, so your tests enforce the exact same rules as production.
 
@@ -57,7 +58,9 @@ TENANCY_SEARCH_PATH=public
 
 The provider creates the `central` schema and sets your central connection's search path to `central`, followed by `TENANCY_SEARCH_PATH`. Your central migrations then create their tables in `central` on both new and existing databases.
 
-With central tables out of `public`, tenants can safely include `public` on their search path, so extensions installed in `public` (like `pg_trgm`) work for every tenant without being relocated. Tenants are still blocked from using the central schema or adding it to their search path.
+With central tables out of `public`, `schema` tenants can safely include `public` on their search path, so extensions installed in `public` (like `pg_trgm`) work for every tenant without being relocated. In `schema` mode, tenants are still blocked from using the central schema or adding it to their search path.
+
+With [shared tables](/guide/isolation-modes#shared-tables) (`TENANCY_ISOLATION=rows`), the shared tables live in the central schema, so tenant connections use it as their search path too.
 
 When using `TENANCY_CENTRAL_SCHEMA`, do not replace the central connection in your app configuration; modify the one the package gives you.
 

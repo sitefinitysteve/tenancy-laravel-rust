@@ -8,8 +8,9 @@ use laravel::axum::http::header::{HeaderValue, VARY};
 use laravel::axum::http::request::Parts;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::rate_limit::Limit;
+use laravel::session::Session;
 
-use crate::scope;
+use crate::scope::{self, Bound};
 use crate::tenancy::Tenancy;
 use crate::tenant::Tenantable;
 
@@ -298,7 +299,7 @@ impl Middleware for RequireCentral {
         // A session kept under a tenant's path, with [`ScopeSessions`], has no business here,
         // whatever the route's parameters are called.
         if let Ok(session) = request.session()
-            && session.exists(PATH_OWNER)
+            && session.exists(PATH_OWNER.key)
         {
             replace_session(&request)?;
         }
@@ -307,11 +308,42 @@ impl Middleware for RequireCentral {
     }
 }
 
-/// The session value that names the tenant whose domain the session began on.
-const HOST_OWNER: &str = "_tenant";
+/// The session values that name the tenant a session began with: its key, and its primary key.
+#[derive(Clone, Copy)]
+struct Owner {
+    key: &'static str,
+    id: &'static str,
+}
 
-/// The session value that names the tenant whose path the session began under.
-const PATH_OWNER: &str = "_tenant_path";
+/// The session values that name the tenant whose domain the session began on.
+const HOST_OWNER: Owner = Owner {
+    key: "_tenant",
+    id: "_tenant_id",
+};
+
+/// The session values that name the tenant whose path the session began under.
+const PATH_OWNER: Owner = Owner {
+    key: "_tenant_path",
+    id: "_tenant_path_id",
+};
+
+/// Whether `session` began with `tenant`, as `owner` records it, or began in the central context
+/// when `tenant` is `None`.
+///
+/// A key can be given to a new tenant once its first owner is deleted, so the primary key is
+/// compared too: a session that began at the deleted tenant isn't the new one's. A session that
+/// began before the package recorded primary keys has only the key to go by.
+fn began_with(session: &Session, owner: Owner, tenant: Option<&Bound>) -> bool {
+    let key = session.get::<String>(owner.key);
+    let Some(tenant) = tenant else {
+        return key.is_none();
+    };
+
+    key.as_deref() == Some(tenant.key.as_str())
+        && session
+            .get::<String>(owner.id)
+            .is_none_or(|id| id == tenant.id)
+}
 
 /// Replaces the request's session, which began somewhere else, with a new, empty one.
 ///
@@ -327,12 +359,12 @@ fn replace_session(request: &Request) -> laravel::Result<()> {
 
 /// Starts a new, empty session when the request's session belongs to another tenant than `owner`
 /// names, and names the current tenant there.
-fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
+fn scope_session(request: &Request, owner: Owner) -> laravel::Result<()> {
     let Ok(session) = request.session() else {
         return Ok(());
     };
-    let tenant = scope::key();
-    if session.get::<String>(owner) != tenant {
+    let tenant = scope::current();
+    if !began_with(session, owner, tenant.as_deref()) {
         // A session that holds only what every new session has keeps nothing from anyone. A
         // sign-in is kept under `_auth`, so it counts as something.
         let held = session
@@ -342,9 +374,12 @@ fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
         if held {
             replace_session(request)?;
         }
-        if let Some(tenant) = &tenant {
-            session.put(owner, tenant);
-        }
+    }
+    if let Some(tenant) = &tenant
+        && session.get::<String>(owner.id).as_deref() != Some(tenant.id.as_str())
+    {
+        session.put(owner.key, &tenant.key);
+        session.put(owner.id, &tenant.id);
     }
 
     Ok(())
@@ -369,7 +404,7 @@ impl Middleware for ScopeSessionsToDomain {
         // under that path and nowhere else. This runs before the path's tenant is identified, so
         // it goes by the route's `{tenant}` parameter, which is what identifies it.
         if let Ok(session) = request.session()
-            && let Some(owner) = session.get::<String>(PATH_OWNER)
+            && let Some(owner) = session.get::<String>(PATH_OWNER.key)
         {
             let named = request
                 .current_route()
@@ -406,9 +441,11 @@ pub struct ScopeSessions;
 impl Middleware for ScopeSessions {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         // A session that began on this tenant's own domain is this tenant's already.
-        let on_own_domain = request
-            .session()
-            .is_ok_and(|session| session.get::<String>(HOST_OWNER) == scope::key());
+        let tenant = scope::current();
+        let on_own_domain = tenant.is_some()
+            && request
+                .session()
+                .is_ok_and(|session| began_with(session, HOST_OWNER, tenant.as_deref()));
         if !on_own_domain {
             scope_session(&request, PATH_OWNER)?;
         }

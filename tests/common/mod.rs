@@ -82,6 +82,14 @@ impl Tenantable for Tenant {
         Ok(claimed == 1)
     }
 
+    /// As an application with many tenants would, reads only the pending ones.
+    async fn only_pending() -> laravel::Result<Vec<Self>> {
+        Tenant::query()
+            .filter(Tenant::name.eq("Pending"))
+            .get()
+            .await
+    }
+
     async fn create_pending() -> laravel::Result<Self> {
         static PENDING: AtomicU32 = AtomicU32::new(0);
         let slug = format!("pending-{}", PENDING.fetch_add(1, Ordering::Relaxed));

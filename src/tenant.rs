@@ -212,7 +212,7 @@ pub trait Tenantable: Model {
             let tenancy = Tenancy::resolve().await;
 
             scope::central(async {
-                for mut tenant in framework::all::<Self>().await? {
+                for mut tenant in Self::only_pending().await? {
                     // A tenant whose database is still being built, or failed to be, isn't ready
                     // for a customer, and another sign-up may claim one first. Either is passed
                     // over.
@@ -227,6 +227,32 @@ pub trait Tenantable: Model {
                 Ok(None)
             })
             .await
+        }
+    }
+
+    /// Returns the pending tenants, for [`pull_pending`](Self::pull_pending) and the
+    /// `tenants:pending-*` commands.
+    ///
+    /// By default it reads every tenant, and keeps those that [`is_pending`](Self::is_pending)
+    /// says are pending. With many tenants, implement it as a query that reads only those:
+    ///
+    /// ```ignore
+    /// async fn only_pending() -> laravel::Result<Vec<Self>> {
+    ///     Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
+    /// }
+    /// ```
+    ///
+    /// The package calls it in the central context. Tenants it returns that aren't pending are
+    /// skipped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenants can't be read.
+    fn only_pending() -> impl Future<Output = Result<Vec<Self>>> + Send {
+        async {
+            let tenants = framework::all::<Self>().await?;
+
+            Ok(tenants.into_iter().filter(Tenantable::is_pending).collect())
         }
     }
 
@@ -247,24 +273,22 @@ pub trait Tenantable: Model {
     /// ```ignore
     /// let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
     /// ```
+    ///
+    /// If `APP_URL` includes a port, tenant URLs keep it unless [`domain`](Self::domain) names a
+    /// port of its own.
     fn url(&self, path: &str) -> String {
         let config = laravel::config();
-        let app = &config.app.url;
-        let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme);
-        let host = self.domain().unwrap_or_else(|| {
-            let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
-            let port = crate::tenancy::port_of(app)
-                .map(|port| format!(":{port}"))
-                .unwrap_or_default();
-
-            format!(
-                "{}.{}{port}",
+        let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
+        let host = match self.domain() {
+            Some(domain) => domain,
+            None => format!(
+                "{}.{}",
                 self.tenant_key(),
                 central.first().map(String::as_str).unwrap_or_default()
-            )
-        });
+            ),
+        };
 
-        format!("{scheme}://{host}/{}", path.trim_start_matches('/'))
+        url_on(&config.app.url, &host, path)
     }
 
     /// Finds the tenant that owns `domain`, for a tenant with a domain of its own.
@@ -445,6 +469,18 @@ fn primary_key<T: Tenantable>(tenant: &T) -> String {
     }
 }
 
+/// The URL of `path` on `host`, with the scheme of `app`, the application's URL, and its port
+/// when `host` doesn't name one.
+fn url_on(app: &str, host: &str, path: &str) -> String {
+    let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme);
+    let port = match crate::tenancy::port_of(app) {
+        Some(port) if crate::tenancy::port_of(host).is_none() => format!(":{port}"),
+        _ => String::new(),
+    };
+
+    format!("{scheme}://{host}{port}/{}", path.trim_start_matches('/'))
+}
+
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
 /// What the package knows about a tenant without knowing the application's model.
@@ -492,6 +528,8 @@ pub(crate) struct Catalog {
     pub find: fn(String) -> Boxed<Option<Entry>>,
     pub find_by_domain: fn(String) -> Boxed<Option<Entry>>,
     pub all: fn() -> Boxed<Vec<Entry>>,
+    /// The tenants that are pending.
+    pub pending: fn() -> Boxed<Vec<Entry>>,
     /// Puts the tenant with the key down for maintenance, or brings it back up.
     pub maintain: fn(String, bool) -> Boxed<()>,
     pub create_pending: fn() -> Boxed<Entry>,
@@ -518,6 +556,19 @@ impl Catalog {
                     let tenants = scope::central(framework::all::<T>()).await?;
 
                     Ok(tenants.iter().map(Entry::of).collect())
+                })
+            },
+            pending: || {
+                Box::pin(async {
+                    let tenants = scope::central(T::only_pending()).await?;
+
+                    // An implementation of `only_pending` that also returns tenants that aren't
+                    // pending can't get them handed out or deleted.
+                    Ok(tenants
+                        .iter()
+                        .filter(|tenant| tenant.is_pending())
+                        .map(Entry::of)
+                        .collect())
                 })
             },
             maintain: |key, down| {
@@ -587,5 +638,31 @@ impl Catalog {
                 })
             },
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::url_on;
+
+    #[test]
+    fn a_tenants_url_keeps_the_applications_port() {
+        let app = "http://localhost:8000";
+
+        assert_eq!(
+            url_on(app, "acme.localhost", "/invoices/42"),
+            "http://acme.localhost:8000/invoices/42"
+        );
+        // A tenant's own domain is served on the same port.
+        assert_eq!(
+            url_on(app, "acme.test", "invoices/42"),
+            "http://acme.test:8000/invoices/42"
+        );
+        // Unless it names one of its own.
+        assert_eq!(url_on(app, "acme.test:9000", "/"), "http://acme.test:9000/");
+        assert_eq!(
+            url_on("https://example.com", "projects.acme.com", "/"),
+            "https://projects.acme.com/"
+        );
     }
 }

@@ -116,15 +116,18 @@ impl Tenancy {
         central_domains(&self.config)
     }
 
-    /// The tenant key `host` names: its first label, when the rest is a central domain.
+    /// The tenant key `host` names: what comes before a central domain.
+    ///
+    /// With central domains inside one another, such as `example.com` and `app.example.com`, the
+    /// longest that `host` ends with is the one it's under, whichever order they're listed in.
     pub(crate) fn subdomain(&self, host: &str) -> Option<String> {
         let host = host.to_ascii_lowercase();
 
-        self.central_domains().iter().find_map(|central| {
-            let key = host.strip_suffix(central.as_str())?.strip_suffix('.')?;
-
-            Some(key.to_owned())
-        })
+        self.central_domains()
+            .iter()
+            .filter_map(|central| host.strip_suffix(central.as_str())?.strip_suffix('.'))
+            .min_by_key(|key| key.len())
+            .map(str::to_owned)
     }
 
     /// The tenant a request names with `key`, or a `404`. A key that can't be a tenant's, such as
@@ -270,6 +273,9 @@ impl Tenancy {
                 format!("`{name}` holds the central application's data, so it can't be a tenant's"),
             ));
         }
+        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
+            self.check_role_name(&name)?;
+        }
 
         Ok(name)
     }
@@ -299,6 +305,48 @@ impl Tenancy {
                 ),
             )),
         }
+    }
+
+    /// With `TENANCY_SCHEMA_ROLES`, what each tenant's PostgreSQL role starts with.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `TENANCY_DATABASE_PREFIX` is empty, which would leave nothing to
+    /// tell the package's roles from every other.
+    pub(crate) fn role_prefix(&self) -> Result<&str> {
+        let prefix = self.config.database_prefix.as_str();
+        if prefix.is_empty() {
+            return Err(laravel::abort_with(
+                500,
+                "`TENANCY_SCHEMA_ROLES` names each tenant's PostgreSQL role after its schema, so it needs a \
+                 `TENANCY_DATABASE_PREFIX` to keep those roles apart from every other role",
+            ));
+        }
+
+        Ok(prefix)
+    }
+
+    /// With `TENANCY_SCHEMA_ROLES`, checks that `name` can name a tenant's role: it's in the
+    /// namespace of `TENANCY_DATABASE_PREFIX`, and isn't the role your application signs in as.
+    ///
+    /// A tenant's connection becomes its role, and dropping the tenant drops the role and all it
+    /// owns, so the package may only name roles of its own. A tenant whose schema were called
+    /// `postgres` would otherwise run as that role.
+    fn check_role_name(&self, name: &str) -> Result<()> {
+        let prefix = self.role_prefix()?;
+        let signed_in = user_of(self.central_url()?).is_some_and(|user| user == name);
+        if !name.starts_with(prefix) || signed_in {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{name}` can't name a tenant's PostgreSQL role: with `TENANCY_SCHEMA_ROLES`, a tenant's \
+                     schema starts with `TENANCY_DATABASE_PREFIX` (`{prefix}`), and isn't the role your \
+                     application signs in as"
+                ),
+            ));
+        }
+
+        Ok(())
     }
 
     /// The schema the central application's tables are in, when `TENANCY_CENTRAL_SCHEMA` names
@@ -426,11 +474,14 @@ impl Tenancy {
     pub(crate) fn shared_database(&self) -> Result<ConnectionConfig> {
         let mut config = self.central.1.clone();
         // What puts the central connection in its own schema isn't for a tenant's connection,
-        // which is put in the tenant's.
-        let central = central_schema_statements(&self.config);
-        config
-            .init_sql
-            .retain(|sql| !central.iter().any(|statement| statement == sql.as_str()));
+        // which is put in the tenant's. With `rows` isolation, tenants share the central tables,
+        // so their connections stay in the central schema.
+        if self.isolation()? != Isolation::Rows {
+            let central = central_schema_statements(&self.config);
+            config
+                .init_sql
+                .retain(|sql| !central.iter().any(|statement| statement == sql.as_str()));
+        }
         if let Some(database) = self.test_database.get() {
             config.source = Source::Url(tenant_url(self.central_url()?, database)?);
         }
@@ -650,6 +701,23 @@ impl Tenancy {
             self.warn_when_over_budget().await;
         }
         let place = (database, tenant.server.clone());
+        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
+            let registered = self
+                .connected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .get(&connection)
+                .is_some_and(|open| open.place == place);
+            if !registered {
+                // The tenant's connection becomes its role. A role that's anyone else's is
+                // refused here too, not only when the tenant's schema is created or dropped, so a
+                // tenant row that names one can't run as it.
+                let central = self.schemas()?;
+                let checked = crate::database::tenant_role(&central, &place.0).await;
+                central.close().await;
+                checked?;
+            }
+        }
         let mut connected = self
             .connected
             .lock()

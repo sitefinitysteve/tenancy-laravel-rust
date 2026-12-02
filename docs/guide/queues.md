@@ -105,10 +105,55 @@ Laravel tracks debounced jobs in your cache under keys that do not include the t
 - On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
 - On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked against the central database when the worker runs, so debouncing does not work. Use a shared cache store for debounced jobs.
 
+## Workflows
+
+Laravel Rust's [workflows](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md) advance on your queue workers, so their runs are kept where the workers look: the provider pins every `database` workflow store to your central connection, as it does the jobs table. Keep the `laravel::workflow::tables!()` migration in `database/migrations`, not in `database/migrations/tenant`.
+
+A run started inside a tenant remembers the tenant, but a workflow takes no middleware, so its steps start in the central context. Wrap each step that touches tenant data in `TenantAware::run`:
+
+```rust
+use tenancy::queue::TenantAware;
+
+run.step("count projects", TenantAware::run(async {
+    Project::query().count().await
+}))
+.await?;
+```
+
+`TenantAware::run` looks the tenant up again and checks its primary key, as a job does, so a step never runs as a later tenant that reused the key.
+
+As with jobs, store record IDs rather than model instances on the workflow struct, since Laravel reloads model fields before `handle` runs, outside the tenant. Wrap any tenant work in the workflow's `failed` hook with `TenantAware::run` too.
+
+::: danger A step without `TenantAware::run` runs on your central database
+Workers cannot tell whether a workflow's steps ran as their tenant, so they do not log a warning. If you use workflows, turn on [strict mode](/guide/central#strict-mode), so a step that forgets `TenantAware::run` fails instead of reading central data.
+:::
+
+Every tenant's runs share the central tables, along with their wait tokens (including `inbox_for` and `claim`) and `unique` keys. Because two tenants can each have an expense `42`, a plain token like `expenses.42.decision` would collide across tenants: one tenant's resume or webhook could resume another tenant's run, and a `unique` start would return the other tenant's run.
+
+Prefix every wait token and `unique` key with `tenancy::cache::key`. A workflow's `handle` runs outside the tenant's context, where `tenancy::cache::key` leaves keys unprefixed (or panics in strict mode), so build the token when you start the run and store it on the workflow struct:
+
+```rust
+// In the tenant's request:
+ApproveExpense {
+    expense_id: expense.id,
+    decision: tenancy::cache::key(&format!("expenses.{}.decision", expense.id)),
+}
+.start()
+.unique(tenancy::cache::key(&format!("expenses.{}", expense.id)))
+.await?;
+
+// In the workflow's `handle`:
+let approved: bool = run.wait_for(&self.decision).await?;
+```
+
+Build the same key in the tenant's request that resumes the run.
+
+`laravel::workflow::find`, `waiting_for`, `resume`, and `cancel` look up a run by ID or token regardless of which tenant started it. Before showing, resuming, or cancelling a run in a tenant request, load it with `find` or `waiting_for` and verify it belongs to the current tenant. One way is to set a `"tenant"` [attribute](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md#attributes) when starting the run and compare `run.attributes().get("tenant")` with `tenancy::key()`.
+
 ## Where the jobs table lives
 
-Queue workers poll your central database, so all tenant jobs are queued there. The service provider automatically pins the database queue, failed jobs table, and batch store to your central connection. Keep your queue migrations in `database/migrations`, not in `database/migrations/tenant`.
+Queue workers poll your central database, so all tenant jobs are queued there. The service provider automatically pins the database queue, failed jobs table, batch store, and `database` workflow stores to your central connection. Keep your queue and workflow migrations in `database/migrations`, not in `database/migrations/tenant`.
 
-If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, or a custom batch store connection, the package respects your setting.
+If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_WORKFLOW_CONNECTION`, or a custom batch store connection, the package respects your setting.
 
-If you register an extra database queue in your own configuration (which runs after the provider), assign its connection explicitly. The application refuses to start if a database queue has no pinned connection, and the error names the queue to fix.
+If you register an extra database queue or workflow store in your own configuration (which runs after the provider), assign its connection explicitly. The application refuses to start if a database queue or workflow store has no pinned connection, and the error names the one to fix.

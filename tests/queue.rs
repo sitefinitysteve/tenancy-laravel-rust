@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Project, RecordTenant, tenant};
+use futures_util::FutureExt;
 use tenancy::testing::prelude::*;
 
 async fn names() -> laravel::Result<Vec<String>> {
@@ -89,4 +90,79 @@ async fn a_job_doesnt_run_as_a_later_tenant_with_the_same_key() -> laravel::Resu
         Ok(())
     })
     .await
+}
+
+/// Records which tenant its step ran as, in the database the step's queries go to.
+#[derive(laravel::queue::Queueable)]
+pub struct RecordStep;
+
+#[laravel::workflow::workflow(name = "tests.record-step")]
+impl RecordStep {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+        run.step(
+            "record",
+            tenancy::queue::TenantAware::run(async {
+                let tenant = tenancy::key().unwrap_or_else(|| "central".to_owned());
+                laravel::model::create!(Project {
+                    name: format!("step ran as {tenant}")
+                })
+                .await
+                .map(drop)
+            }),
+        )
+        .await
+    }
+}
+
+#[laravel::test]
+async fn a_workflow_waits_in_the_central_database_and_its_steps_run_as_its_tenant()
+-> laravel::Result<()> {
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        // Started inside each tenant, where the default connection is the tenant's. The runs are
+        // kept where the worker looks for them.
+        acme.run(async { RecordStep.start().await.map(drop) })
+            .await?;
+        globex
+            .run(async { RecordStep.start().await.map(drop) })
+            .await?;
+        assert_eq!(laravel::db::table("workflow_runs").count().await?, 2);
+
+        app.command("queue:work --stop-when-empty").await;
+
+        assert_eq!(acme.run(names()).await?, ["step ran as acme"]);
+        assert_eq!(globex.run(names()).await?, ["step ran as globex"]);
+        assert!(names().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_workflow_store_that_would_follow_a_tenants_connection_stops_the_application()
+-> laravel::Result<()> {
+    // A database store added in the application's own configuration, after the provider pointed
+    // the ones it could see at the central connection.
+    let builder = common::configure().with_config(|config, _| {
+        config
+            .workflow
+            .add_store("reports", laravel::config::workflow::DatabaseStore::new());
+    });
+    let app = common::create_from(builder);
+
+    let booted = std::panic::AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    Ok(())
 }

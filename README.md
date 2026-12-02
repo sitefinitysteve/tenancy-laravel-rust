@@ -119,7 +119,7 @@ What works today:
 - A tenant identified on every request, so no route on a tenant's domain runs as the central application, and a strict mode where work that's lost its tenant reaches no data
 - Sessions that stay in the tenant they began in, with every session driver
 - A tenant on a database server of its own, maintenance mode for one tenant, tenants created ahead of time, and signing in to a tenant as one of its users
-- Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
+- Queued jobs that run as their tenant with the `TenantAware` middleware, and central workflow runs whose steps run as their tenant with `TenantAware::run`
 - `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`, `tenants:dump`, `tenants:drop`, and `make:tenant-migration` console commands, with `--tenant` and `--skip-tenant` to choose tenants
 - New tenants' databases built from a schema dump, and a MySQL user for each tenant's database with `TENANCY_DATABASE_USERS`
 - A cache of its own for each tenant with the database store, `tenancy::cache::key` for shared stores, `tenancy::redis::key` for Redis, and `tenancy::broadcast::channel` for broadcast channels

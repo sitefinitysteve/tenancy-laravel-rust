@@ -2,6 +2,7 @@ use std::marker::PhantomData;
 
 use laravel::config::app::Environment;
 use laravel::config::queue::{ConnectionConfig as QueueConnection, FailedJobs};
+use laravel::config::workflow::StoreConfig as WorkflowStore;
 use laravel::config::{Config, Env};
 use laravel::container::{Container, Registrar};
 use laravel::db;
@@ -66,8 +67,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         config.discover(env!("CARGO_CRATE_NAME"), env);
 
         // Workers look for jobs in the central database, so that's where a tenant's jobs wait,
-        // along with its failed jobs and batches. Without this, the database queue would follow
-        // the tenant's connection, and store each job where no worker looks.
+        // along with its failed jobs, its batches, and its workflow runs. Without this, each would
+        // follow the tenant's connection, and be stored where no worker looks.
         let central = config.database.default.clone();
         // With `TENANCY_CENTRAL_SCHEMA`, the central connection is put in that schema, which is
         // made first, so that a database that's new, as each test's is, can be migrated.
@@ -85,6 +86,11 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
         if let FailedJobs::Database(failed) = &mut config.queue.failed {
             failed.connection.get_or_insert_with(|| central.clone());
+        }
+        for store in config.workflow.stores.values_mut() {
+            if let WorkflowStore::Database(store) = store {
+                store.connection.get_or_insert_with(|| central.clone());
+            }
         }
         config.queue.batches.connection.get_or_insert(central);
     }
@@ -159,6 +165,11 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         tenancy.search_path()?;
         tenancy.central_url()?;
         tenancy.central_schema()?;
+        if tenancy.config.schema_roles && tenancy.isolation()? == Isolation::Schema {
+            // Each tenant's role is named after its schema, so the prefix is all that keeps the
+            // package's roles apart from every other.
+            tenancy.role_prefix()?;
+        }
         if tenancy.config.database_users {
             if tenancy.isolation()? != Isolation::Database {
                 return Err(laravel::abort_with(
@@ -194,8 +205,9 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             ));
         }
 
-        // Workers look for jobs in the central database. A database queue with no connection of
-        // its own follows the default one, which inside a tenant is the tenant's.
+        // Workers look for jobs, and for workflow runs to advance, in the central database. A
+        // database queue or workflow store with no connection of its own follows the default one,
+        // which inside a tenant is the tenant's.
         let config = laravel::config();
         let queue = config
             .queue
@@ -222,13 +234,25 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                     .connection
                     .is_none()
                     .then(|| "the job batches table".to_owned())
+            })
+            .or_else(|| {
+                config
+                    .workflow
+                    .stores
+                    .iter()
+                    .find_map(|(name, store)| match store {
+                        WorkflowStore::Database(store) if store.connection.is_none() => {
+                            Some(format!("the `{name}` workflow store"))
+                        }
+                        _ => None,
+                    })
             });
         if let Some(unpinned) = unpinned {
             return Err(laravel::abort_with(
                 500,
                 format!(
-                    "{unpinned} has no database connection of its own, so a tenant's jobs would be kept in the \
-                     tenant's database, where no worker looks: give it `.connection(\"{central}\")`"
+                    "{unpinned} has no database connection of its own, so what a tenant queues would be kept in \
+                     the tenant's database, where no worker looks: give it `.connection(\"{central}\")`"
                 ),
             ));
         }

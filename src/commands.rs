@@ -354,11 +354,7 @@ pub async fn pending_create(
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let pending = (tenancy.catalog.all)()
-        .await?
-        .into_iter()
-        .filter(|tenant| tenant.pending)
-        .count();
+    let pending = (tenancy.catalog.pending)().await?.len();
     if pending >= count {
         console.info(format!("There are {pending} pending tenants already."));
 
@@ -414,11 +410,7 @@ pub async fn pending_clear(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let pending: Vec<Entry> = (tenancy.catalog.all)()
-        .await?
-        .into_iter()
-        .filter(|tenant| tenant.pending)
-        .collect();
+    let pending: Vec<Entry> = (tenancy.catalog.pending)().await?;
     if pending.is_empty() {
         console.info("There are no pending tenants.");
 

@@ -205,6 +205,47 @@ async fn tenants_share_tables_and_see_only_their_own_rows() -> laravel::Result<(
 }
 
 #[laravel::test]
+async fn tenants_share_the_tables_of_a_central_schema() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync")
+        .with_env("TENANCY_CENTRAL_SCHEMA", "central")
+        .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        // The shared tables are in the central schema, and so is each tenant's connection.
+        let schema = acme
+            .run(async {
+                let rows = db::manager()
+                    .default_connection()?
+                    .query("select current_schema()")
+                    .select()
+                    .await?;
+
+                rows.first().expect("a row").try_get::<String>(0)
+            })
+            .await?;
+        assert_eq!(schema, "central");
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn a_tenant_cant_touch_or_forge_another_tenants_rows() -> laravel::Result<()> {
     let Some(server) = server() else {
         return Ok(());

@@ -14,7 +14,7 @@ By default, the key comes from the model's `route_key` column (so with `#[model(
 
 Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too.
 
-Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. Queued jobs are the one exception the package guards automatically: each job stores the tenant's primary key alongside its key, and fails instead of running under a later tenant that reused the key.
+Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, queued jobs, and `TenantAware::run` workflow steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
 
 ::: tip Validate the key at sign-up
 If users pick their own tenant key, validate it against these rules and enforce uniqueness before saving the tenant. A tenant with an invalid key can still be inserted into the database, but the package will refuse to run code for it.
@@ -195,6 +195,18 @@ let tenant = match Tenant::pull_pending().await? {
 ```
 
 `pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed. That prevents sign-ups from receiving half-built databases and ensures two concurrent sign-ups never claim the same tenant. Keep the claimed tenant's key unchanged, since its database is already named after it.
+
+`pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant and filters them with `is_pending()`. With many tenants, override it to query only pending rows:
+
+```rust
+impl Tenantable for Tenant {
+    async fn only_pending() -> laravel::Result<Vec<Self>> {
+        Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
+    }
+}
+```
+
+Any non-pending tenant returned by `only_pending()` is skipped, so it is never handed out or deleted.
 
 To keep the pool stocked with `tenants:pending-create`, implement `create_pending`:
 

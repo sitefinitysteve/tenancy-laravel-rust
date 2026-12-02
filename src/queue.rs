@@ -40,7 +40,8 @@ use crate::tenancy::Tenancy;
 pub struct TenantAware;
 
 impl TenantAware {
-    /// Runs `future` as the tenant that dispatched the current job.
+    /// Runs `future` as the tenant that dispatched the current job, or started the current
+    /// workflow run.
     ///
     /// Laravel calls a job's `failed` hook without the job's middleware, so the hook starts in the
     /// central context. Wrap what it does for the tenant:
@@ -54,9 +55,20 @@ impl TenantAware {
     /// }
     /// ```
     ///
+    /// A workflow's steps start in the central context too, since a workflow takes no middleware.
+    /// Wrap each step's work:
+    ///
+    /// ```ignore
+    /// run.step("count projects", TenantAware::run(async {
+    ///     Project::query().count().await
+    /// }))
+    /// .await?;
+    /// ```
+    ///
     /// # Errors
     ///
-    /// Returns an error when the tenant no longer exists, and otherwise whatever `future` returns.
+    /// Returns an error when the tenant no longer exists, or its key now belongs to a later tenant,
+    /// and otherwise whatever `future` returns.
     pub async fn run<T>(future: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
         let Some(key) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
             // Dispatched from the central context, so it's central work, and says so: where
@@ -67,7 +79,9 @@ impl TenantAware {
         let Some(tenant) = (tenancy.catalog.find)(key.clone()).await? else {
             return Err(laravel::abort_with(
                 500,
-                format!("the tenant `{key}` that dispatched this job no longer exists"),
+                format!(
+                    "the tenant `{key}` that dispatched this job or started this workflow run no longer exists"
+                ),
             ));
         };
 
@@ -78,7 +92,7 @@ impl TenantAware {
             return Err(laravel::abort_with(
                 500,
                 format!(
-                    "the tenant `{key}` that dispatched this job no longer exists: \
+                    "the tenant `{key}` that dispatched this job or started this workflow run no longer exists: \
                      another tenant has its key now"
                 ),
             ));
@@ -110,6 +124,12 @@ pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcess
     let Some(tenant) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
         return;
     };
+    // The job that advances a workflow run is Laravel's own, and takes no middleware. Its steps
+    // run in a context of their own, where `TenantAware::run` binds them, so whether they ran as
+    // the tenant can't be told from here.
+    if event.job.name == crate::framework::WORKFLOW_ADVANCE {
+        return;
+    }
     // A job the worker set aside without running, such as a debounced one, did nothing anywhere.
     let ran = matches!(
         event.outcome,

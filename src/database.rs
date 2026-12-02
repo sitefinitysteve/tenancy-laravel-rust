@@ -75,7 +75,7 @@ impl Tenancy {
     /// A connection of its own to the central database, for the statements that create and drop
     /// a schema. They mustn't join a transaction the caller has open on the central connection,
     /// which the tenant's own connection couldn't see into.
-    fn schemas(&self) -> Result<AnyConnection> {
+    pub(crate) fn schemas(&self) -> Result<AnyConnection> {
         let mut central = self.shared_database()?;
         central.max_connections = 1;
         central.read = None;
@@ -109,16 +109,7 @@ impl Tenancy {
                 if self.config.schema_roles {
                     // A role of the tenant's own, which owns its schema. The application's role
                     // is made a member, so its connections can become the tenant's role.
-                    let exists = format!(
-                        "SELECT 1 FROM pg_roles WHERE rolname = {}",
-                        quote(&database, '\'')
-                    );
-                    if central
-                        .query(AssertSqlSafe(exists))
-                        .select()
-                        .await?
-                        .is_empty()
-                    {
+                    if !tenant_role(&central, &database).await? {
                         statements.push(format!("CREATE ROLE {schema} NOLOGIN"));
                     }
                     statements.push(format!("GRANT {schema} TO CURRENT_USER"));
@@ -245,16 +236,18 @@ impl Tenancy {
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
             let schema = quote(&database, '"');
-            let role = format!(
-                "SELECT 1 FROM pg_roles WHERE rolname = {}",
-                quote(&database, '\'')
-            );
-            let has_role = self.config.schema_roles
-                && !central
-                    .query(AssertSqlSafe(role))
-                    .select()
-                    .await?
-                    .is_empty();
+            let has_role = if self.config.schema_roles {
+                tenant_role(&central, &database).await
+            } else {
+                Ok(false)
+            };
+            let has_role = match has_role {
+                Ok(has_role) => has_role,
+                Err(error) => {
+                    central.close().await;
+                    return Err(error);
+                }
+            };
             let statements = if has_role {
                 // As the tenant's own role, which owns the schema and everything in it, so this
                 // works whether or not the application's role inherits what its roles may do.
@@ -415,6 +408,34 @@ impl Tenancy {
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
         scope::enter(self.bound(tenant).await?, framework::seed(seeder)).await
     }
+}
+
+/// Whether the tenant's PostgreSQL role `name` exists. One that does must be a role the package
+/// could have made: one that can't sign in, has no powers of its own, and was granted no other
+/// role. A tenant's connection becomes its role, and dropping the tenant drops all the role owns,
+/// so a role that's anyone else's is refused.
+pub(crate) async fn tenant_role(central: &AnyConnection, name: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication \
+         OR rolbypassrls OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid))::text \
+         FROM pg_roles WHERE rolname = {}",
+        quote(name, '\'')
+    );
+    let rows = central.query(AssertSqlSafe(sql)).select().await?;
+    let Some(row) = rows.first() else {
+        return Ok(false);
+    };
+    if row.try_get::<String>(0)? != "false" {
+        return Err(laravel::abort_with(
+            500,
+            format!(
+                "the PostgreSQL role `{name}` already exists and isn't one the package made: it can sign \
+                 in, has powers of its own, or was granted another role, so no tenant may become it"
+            ),
+        ));
+    }
+
+    Ok(true)
 }
 
 /// The driver a database URL names.

@@ -589,3 +589,32 @@ async fn a_throttle_counts_each_tenants_requests_apart() -> laravel::Result<()> 
     })
     .await
 }
+
+#[laravel::test]
+async fn a_subdomain_of_a_central_domain_inside_another_names_its_tenant() -> laravel::Result<()> {
+    // Whichever order the central domains are listed in, a host is under the longest it ends with.
+    for domains in ["example.com,app.example.com", "app.example.com,example.com"] {
+        let app = common::configure_with([("TENANCY_CENTRAL_DOMAINS", domains)]);
+
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            tenant("acme").await?;
+
+            app.get("/whoami")
+                .header("host", "acme.app.example.com")
+                .await
+                .assert_ok()
+                .assert_see("acme");
+            app.get("/whoami")
+                .header("host", "app.example.com")
+                .await
+                .assert_ok()
+                .assert_see("central");
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}

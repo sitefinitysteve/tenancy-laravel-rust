@@ -33,9 +33,11 @@ This holds across all async control flow:
 
 **Tenant lookup requires an exact, valid key.** Unknown subdomains return `404`. Keys containing uppercase letters, spaces, or slashes return `404` without even querying the database. Central domains always remain central no matter what tenant keys exist.
 
-**Sessions stay bound to the tenant where they started**, across [every session driver](/guide/identification#sessions).
+**Sessions stay bound to the tenant where they started**, across [every session driver](/guide/identification#sessions). A session records the tenant's primary key as well as its key, so it isn't taken over by a later tenant that reuses a deleted tenant's key.
 
-**Tenant jobs wait in the central queue**, where your workers poll for them. A `TenantAware` job runs as its tenant on every retry attempt, and checks the tenant's primary key so it never runs under a newer tenant that reused the same key.
+**Tenant jobs and workflow runs wait in the central database**, where your workers poll for them. A `TenantAware` job runs as its tenant on every retry attempt, and checks the tenant's primary key so it never runs under a newer tenant that reused the same key.
+
+**With `TENANCY_SCHEMA_ROLES=true`, the package only uses roles under `TENANCY_DATABASE_PREFIX` and refuses privileged existing roles.** A role name must start with `TENANCY_DATABASE_PREFIX` and cannot be the role your application signs in as. When creating, connecting to, or dropping a tenant, any existing role of that name that can sign in, has privileges of its own (such as `SUPERUSER` or `CREATEROLE`), or belongs to another role is refused. PostgreSQL does not record who made a role, so dedicate `TENANCY_DATABASE_PREFIX` to tenant roles.
 
 ## What's yours to do
 
@@ -44,6 +46,9 @@ Laravel Rust does not yet provide hooks for a package to enforce these automatic
 - Add `TenantAware` to every job that touches tenant data. Without it, the job runs against the central database (a worker logs a warning when this happens). See [Queues](/guide/queues).
 - Pass IDs, not model instances, to tenant jobs. Model payloads are reloaded from the central database before the job enters the tenant's context. See [Queues](/guide/queues#give-jobs-ids-not-models).
 - Wrap tenant queries inside a job's `failed` hook in `TenantAware::run`. See [Queues](/guide/queues#the-failed-hook).
+- Wrap each workflow step that touches tenant data in `TenantAware::run`, prefix workflow tokens and `unique` keys with `tenancy::cache::key`, and check that a run belongs to the tenant before you show, resume, or cancel it by its ID. See [Queues](/guide/queues#workflows).
+- With `rows` or `schema` isolation, connect to PostgreSQL directly or through a pooler in session mode. Each tenant's connection names its tenant, search path, or role once when it opens, and a pooler in transaction mode hands that connection to other clients. See [Isolation modes](/guide/isolation-modes#connections).
+- With Laravel's `database` feature flag store in `database` or `schema` isolation, a flag's value follows the current connection: add `laravel::feature::table!()` to your tenant migrations so tenant values stay in the tenant's database and central values stay in the central one. In `rows` mode, with `DB_FEATURE_CONNECTION` set, or with `FEATURE_STORE=memory` or a custom shared store, every tenant shares one store, so include the tenant in each flag's scope yourself.
 - Prefix keys on shared cache stores (like Redis) with `tenancy::cache::key`. See [Cache](/guide/cache).
 - Prefix Redis keys with `tenancy::redis::key`. See [Cache](/guide/cache#redis).
 - Use the `database` search driver for tenant models. Meilisearch, Typesense, and Turbopuffer share a single index across tenants. See [Search](/guide/search).
