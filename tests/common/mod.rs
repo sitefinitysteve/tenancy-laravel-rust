@@ -146,16 +146,18 @@ pub fn create() -> Application {
 
 /// As [`create`], with some environment variables set.
 pub fn configure_with<const N: usize>(envs: [(&'static str, &'static str); N]) -> Application {
+    create_from(configure().with_envs(envs))
+}
+
+/// As [`create`], from an application the test has configured further.
+pub fn create_from(builder: ApplicationBuilder) -> Application {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let Ok(server) = std::env::var("TENANCY_TEST_SERVER") else {
         let directory = tempfile::tempdir().expect("a temporary directory").keep();
         let url = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
 
-        return configure()
-            .with_envs(envs)
-            .with_env("DATABASE_URL", url)
-            .create();
+        return builder.with_env("DATABASE_URL", url).create();
     };
     let name = format!(
         "tenancy_central_{}_{}",
@@ -167,8 +169,7 @@ pub fn configure_with<const N: usize>(envs: [(&'static str, &'static str); N]) -
     let isolation =
         std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_else(|_| "database".to_owned());
 
-    configure()
-        .with_envs(envs)
+    builder
         .with_env("TENANCY_ISOLATION", isolation)
         .with_env(
             "DATABASE_URL",

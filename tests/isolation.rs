@@ -13,6 +13,7 @@ use std::time::Duration;
 use common::{Explode, Project, RecordTenant, Tenant, User, here, names, tenant};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
+use laravel::config::database::ConnectionConfig;
 use laravel::context::Context;
 use laravel::db;
 use laravel::model::create;
@@ -715,6 +716,42 @@ async fn no_tenant_can_be_given_the_central_database(app: Application) -> larave
     assert_eq!(common::names().await?, ["Central"]);
 
     Ok(())
+}
+
+#[laravel::test]
+async fn no_tenant_can_be_given_a_connection_the_application_configures() -> laravel::Result<()> {
+    // The application has a connection of its own with the name `acme`'s would have.
+    let elsewhere = tempfile::tempdir().expect("a temporary directory").keep();
+    let url = format!("sqlite://{}/elsewhere.sqlite?mode=rwc", elsewhere.display());
+    let app = common::create_from(common::configure().with_config(move |config, _| {
+        config
+            .database
+            .add_connection("tenant_acme", ConnectionConfig::new(url));
+    }));
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = create!(Tenant {
+            slug: "acme",
+            name: "acme"
+        })
+        .await?;
+        let globex = tenant("globex").await?;
+
+        let error = acme
+            .try_run(names_of())
+            .await
+            .expect_err("acme can't use the application's connection");
+        assert!(
+            format!("{error:?}").contains("already configures"),
+            "{error:?}"
+        );
+        // A tenant whose connection name is free still runs.
+        assert!(globex.try_run(names_of()).await.is_ok());
+
+        Ok(())
+    })
+    .await
 }
 
 async fn names_of() -> laravel::Result<Vec<String>> {
