@@ -78,10 +78,12 @@ git push --quiet origin "$tag"
 gh release create "$tag" --verify-tag --title "$tag" --notes-file "$notes"
 
 step "Publishing $version to crates.io"
-# --no-verify skips cargo's build of the package on its own: Laravel Rust's database crate only
-# compiles once a database driver is enabled, which every application does and the package doesn't.
+# Cargo builds the packaged crate on its own before uploading it. Laravel Rust's database crate
+# only compiles once a database driver is enabled, which every application does and the package
+# doesn't, so the build enables one, as docs.rs does (see Cargo.toml).
+publish=(cargo publish --features laravel-rust/database-sqlite)
 read -r -p "Publish $version to crates.io? This can't be undone. [y/N] " answer
-[[ "$answer" =~ ^[Yy]$ ]] || fail "Not published. $tag is tagged; run 'cargo publish --no-verify' when you're ready."
-cargo publish --no-verify
+[[ "$answer" =~ ^[Yy]$ ]] || fail "Not published. $tag is tagged; run '${publish[*]}' when you're ready."
+"${publish[@]}"
 
 step "Released $version"

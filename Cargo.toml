@@ -25,6 +25,12 @@ serde_json = "1"
 sha2 = "0.11"
 tracing = "0.1"
 
+# Laravel Rust's database crate only compiles once a database driver is enabled, which every
+# application does and the package leaves to them. docs.rs builds the package on its own, so it
+# enables one. Every driver documents the same API.
+[package.metadata.docs.rs]
+features = ["laravel-rust/database-sqlite"]
+
 [dev-dependencies]
 laravel-rust = { version = ">=0.1.3, <=0.1.4", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql", "search"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
