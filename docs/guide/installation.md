@@ -13,7 +13,7 @@ The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.5" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.6" }
 ```
 
 ## Create your tenant model
