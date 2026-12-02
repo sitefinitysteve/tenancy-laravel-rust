@@ -2,9 +2,13 @@
 #
 # Releases a version of the package: scripts/release 0.7.0
 #
+# Write the release notes in releases/v0.7.0.md first, by hand: what changed and why, for the
+# people who use the package, as the earlier releases' notes are written. Commit them.
+#
 # Bumps the version, runs the checks, commits and pushes, waits for CI to pass on every database
-# and framework version, then tags the release and publishes it to crates.io. It stops before
-# anything leaves your machine if a check fails, and asks before publishing, which can't be undone.
+# and framework version, then tags the release, releases it on GitHub with those notes, and
+# publishes it to crates.io. It stops before anything leaves your machine if a check fails, and
+# asks before publishing, which can't be undone.
 
 set -euo pipefail
 
@@ -31,6 +35,9 @@ git rev-parse --quiet --verify "refs/tags/$tag" >/dev/null && fail "The tag $tag
 current="$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
 [[ "$current" != "$version" ]] || fail "Cargo.toml is already at $version."
 command -v gh >/dev/null || fail "The release waits for CI with the GitHub CLI: install gh."
+# A release's notes are written by hand, for people, and committed before it's released.
+notes="releases/$tag.md"
+[[ -s "$notes" ]] || fail "Write the release notes in $notes, and commit them, first."
 
 step "Bumping $current to $version"
 perl -pi -e "s/^version = \"\Q$current\E\"/version = \"$version\"/" Cargo.toml
@@ -65,9 +72,10 @@ if ! gh run watch "$run" --exit-status --interval 20 >/dev/null 2>&1; then
 fi
 gh run view "$run" --json jobs --jq '.jobs[] | "  ✓ \(.name)"'
 
-step "Tagging $tag"
+step "Tagging $tag, and releasing it on GitHub"
 git tag "$tag"
 git push --quiet origin "$tag"
+gh release create "$tag" --verify-tag --title "$tag" --notes-file "$notes"
 
 step "Publishing $version to crates.io"
 # --no-verify skips cargo's build of the package on its own: Laravel Rust's database crate only
