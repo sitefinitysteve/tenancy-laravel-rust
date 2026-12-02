@@ -127,6 +127,134 @@ async fn a_header_names_the_tenant_when_one_is_configured() -> laravel::Result<(
     .await
 }
 
+#[laravel::test]
+async fn the_origin_names_the_tenant_when_turned_on() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_ORIGIN", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+        // Only so that a user name in front of its host would reach a tenant if it were followed.
+        tenant("globex").await?;
+        let central = laravel::config()
+            .app
+            .url
+            .trim_start_matches("http://")
+            .to_owned();
+
+        // A domain of the tenant's own, and its subdomain, with or without a port.
+        for origin in [
+            "https://acme.test".to_owned(),
+            "https://ACME.test:8443".to_owned(),
+            format!("http://acme.{central}"),
+        ] {
+            app.get("/api/whoami")
+                .header("origin", &origin)
+                .await
+                .assert_ok()
+                .assert_see("acme");
+        }
+        // An origin that's nobody's reaches nothing.
+        app.get("/api/whoami")
+            .header("origin", "https://nobody.test")
+            .await
+            .assert_not_found();
+        // A central origin, an opaque one, and none at all run centrally.
+        for origin in [format!("http://{central}"), "null".to_owned()] {
+            app.get("/api/whoami")
+                .header("origin", &origin)
+                .await
+                .assert_ok()
+                .assert_see("central");
+        }
+        app.get("/api/whoami")
+            .await
+            .assert_ok()
+            .assert_see("central");
+        // On a `web` route, where a browser's session comes along, the origin names nobody.
+        app.get("/whoami")
+            .header("origin", "https://acme.test")
+            .await
+            .assert_ok()
+            .assert_see("central");
+        // A trailing dot names the same host.
+        app.get("/api/whoami")
+            .header("origin", "https://acme.test.")
+            .await
+            .assert_ok()
+            .assert_see("acme");
+        // Anything a browser wouldn't send isn't guessed at: no scheme, a path, or a user name
+        // in front of another host.
+        for origin in [
+            "acme.test",
+            "https://acme.test/projects",
+            "https://acme.test@globex.test",
+            "https://acme.test:port",
+            "https://acme.test:",
+            "https://.",
+        ] {
+            app.get("/api/whoami")
+                .header("origin", origin)
+                .await
+                .assert_not_found();
+        }
+        // The response depends on the origin, so a cache in front of the application must
+        // keep one for each.
+        app.get("/api/whoami")
+            .header("origin", "https://acme.test")
+            .await
+            .assert_header("vary", "Origin");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_header_and_an_origin_must_name_the_same_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant"), ("TENANCY_ORIGIN", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+        tenant("globex").await?;
+
+        app.get("/api/whoami")
+            .header("origin", "https://acme.test")
+            .header("x-tenant", "acme")
+            .await
+            .assert_ok()
+            .assert_see("acme");
+        // A page on globex's domain can't act for acme by setting the header.
+        app.get("/api/whoami")
+            .header("origin", "https://globex.test")
+            .header("x-tenant", "acme")
+            .await
+            .assert_not_found();
+        // Nor can a page that's nobody's.
+        app.get("/api/whoami")
+            .header("origin", "https://nobody.test")
+            .header("x-tenant", "acme")
+            .await
+            .assert_not_found();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn the_origin_is_ignored_unless_turned_on(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+
+    app.get("/api/whoami")
+        .header("origin", "https://acme.test")
+        .await
+        .assert_ok()
+        .assert_see("central");
+
+    Ok(())
+}
+
 #[laravel::test(app = common::create)]
 async fn a_header_is_ignored_unless_one_is_configured(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
@@ -204,6 +332,61 @@ async fn a_cache_key_names_the_tenant(app: Application) -> laravel::Result<()> {
     );
 
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_broadcast_channel_names_the_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    assert_eq!(tenancy::broadcast::channel("orders"), "orders");
+    assert_eq!(
+        acme.run(async { tenancy::broadcast::channel("orders.42") })
+            .await,
+        "acme.orders.42"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenants_channel_can_be_joined_only_from_that_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("BROADCAST_CONNECTION", "reverb"),
+        ("REVERB_APP_ID", "1"),
+        ("REVERB_APP_KEY", "key"),
+        ("REVERB_APP_SECRET", "secret"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        tenant("globex").await?;
+        let join = |channel: &str| {
+            app.post("/broadcasting/auth")
+                .header("sec-fetch-site", "same-origin")
+                .form([("socket_id", "1234.5678"), ("channel_name", channel)])
+        };
+
+        join("private-acme.orders")
+            .for_tenant(&acme)
+            .await
+            .assert_ok();
+        // Another tenant's channel, from acme's domain.
+        join("private-globex.orders")
+            .for_tenant(&acme)
+            .await
+            .assert_forbidden();
+        // A tenant's channel, from a central domain.
+        join("private-acme.orders").await.assert_forbidden();
+        // A handler whose pattern has no tenant to check.
+        join("private-orders")
+            .for_tenant(&acme)
+            .await
+            .assert_server_error();
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = common::create)]

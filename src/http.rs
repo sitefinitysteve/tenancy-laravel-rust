@@ -3,6 +3,8 @@
 use std::ops::Deref;
 
 use laravel::axum::extract::FromRequestParts;
+use laravel::axum::http::HeaderMap;
+use laravel::axum::http::header::{HeaderValue, VARY};
 use laravel::axum::http::request::Parts;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::rate_limit::Limit;
@@ -61,6 +63,11 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
 ///   `TENANCY_HEADER` runs as the tenant whose key is the header's value, and gets a `404` when
 ///   there's no such tenant. A header never names the tenant on a `web` route, where a browser's
 ///   cookies and session come along with it.
+/// - With `TENANCY_ORIGIN=true`, a request to an `api` route on a central domain without that
+///   header runs as the tenant whose host is in its `Origin` header, matched as a request's host
+///   is. An origin that's nobody's gets a `404`, and a central one runs centrally. A request
+///   whose header and origin name different tenants gets a `404`. On a `web` route, the
+///   `Origin` header names nobody.
 /// - A request to a central domain runs in the central context.
 #[derive(Debug, Clone, Copy)]
 pub struct IdentifyTenant {
@@ -91,37 +98,118 @@ impl Middleware for IdentifyTenant {
         // so no tenant can take it over by having its first label as a key.
         let central = tenancy.central_domains().contains(&host);
 
+        // What an `api` request on a central domain is identified by, besides its host. A response
+        // that one of these chose the tenant for says so in `Vary`, so a cache in front of the
+        // application never gives one tenant's response to a request from another.
+        let mut vary = Vec::new();
         let tenant = match self.by {
+            // On a tenant's own host, the host has already named the tenant.
+            By::Header if !central => None,
             By::Header => {
-                let header = tenancy.config.header.as_deref().filter(|_| central);
-
-                match header.and_then(|header| request.header(header)) {
-                    Some(key) => Some(tenancy.find_or_404(key).await?),
+                let header = tenancy.config.header.as_deref();
+                vary.extend(header);
+                vary.extend(tenancy.config.origin.then_some("Origin"));
+                let named = match header {
+                    Some(header) => single(request.headers(), header)?,
                     None => None,
+                };
+                let origin = if tenancy.config.origin {
+                    single(request.headers(), "origin")?
+                } else {
+                    None
+                };
+                let origin = match origin {
+                    Some(origin) => origin_host(origin)?
+                        .filter(|origin| !tenancy.central_domains().contains(origin)),
+                    None => None,
+                };
+
+                match (named, origin) {
+                    // When both name a tenant, they must name the same one. A page on one
+                    // tenant's domain doesn't get to act for another by setting a header.
+                    (Some(key), Some(origin)) => {
+                        let tenant = tenancy.find_or_404(key).await?;
+                        if tenancy.find_by_host(&origin).await?.key != tenant.key {
+                            return Err(laravel::abort(404));
+                        }
+
+                        Some(tenant)
+                    }
+                    (Some(key), None) => Some(tenancy.find_or_404(key).await?),
+                    (None, Some(origin)) => Some(tenancy.find_by_host(&origin).await?),
+                    (None, None) => None,
                 }
             }
             By::Host if central => None,
-            // A host is a central domain, a tenant's, or nobody's, and nobody's host reaches
-            // nothing: it never falls through to the central application.
-            By::Host => Some(match tenancy.subdomain(&host) {
-                Some(key) => tenancy.find_or_404(&key).await?,
-                None => tenancy
-                    .find_by_domain(&host)
-                    .await?
-                    .ok_or_else(|| laravel::abort(404))?,
-            }),
+            By::Host => Some(tenancy.find_by_host(&host).await?),
         };
 
-        match tenant {
-            Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
+        let mut response = match tenant {
+            Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await?,
             // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request to
             // a central domain is.
             None if self.by == By::Host && scope::strict() => {
-                Ok(scope::bind_central(next, request).await)
+                scope::bind_central(next, request).await
             }
-            None => Ok(next.run(request).await),
+            None => next.run(request).await,
+        };
+        for name in vary {
+            if let Ok(name) = HeaderValue::from_str(name) {
+                response.headers_mut().append(VARY, name);
+            }
         }
+
+        Ok(response)
     }
+}
+
+/// The one value of the request's header `name`, or `None` when it doesn't send one.
+///
+/// # Errors
+///
+/// Returns a `404` for a header sent more than once, or with bytes that aren't plain text. Either
+/// could be read as naming more than one tenant, so neither is guessed at.
+fn single<'r>(headers: &'r HeaderMap, name: &str) -> laravel::Result<Option<&'r str>> {
+    let mut values = headers.get_all(name).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() {
+        return Err(laravel::abort(404));
+    }
+
+    value.to_str().map(Some).map_err(|_| laravel::abort(404))
+}
+
+/// The host of an `Origin` header such as `https://acme.com:8443`, or `None` for the `null` a
+/// browser sends from a page that has no origin of its own.
+///
+/// # Errors
+///
+/// Returns a `404` for anything else that isn't an origin: a scheme, a host, and perhaps a port,
+/// and nothing more. Browsers never send one, so it isn't guessed at.
+fn origin_host(origin: &str) -> laravel::Result<Option<String>> {
+    if origin == "null" {
+        return Ok(None);
+    }
+    let malformed = || laravel::abort(404);
+    let (scheme, authority) = origin.split_once("://").ok_or_else(malformed)?;
+    let scheme_ok = scheme
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"+-.".contains(&byte));
+    if scheme.is_empty() || !scheme_ok || authority.contains(['@', '/', '?', '#', '\\']) {
+        return Err(malformed());
+    }
+    // A port, when there is one, is digits. `host_of` would take `acme.com:` for `acme.com`.
+    if authority.ends_with(':') {
+        return Err(malformed());
+    }
+    let host = crate::tenancy::host_of(authority).trim_end_matches('.');
+    if host.is_empty() || (host.contains(':') && !host.starts_with('[')) {
+        return Err(malformed());
+    }
+
+    Ok(Some(host.to_ascii_lowercase()))
 }
 
 /// Identifies the request's tenant from the `{tenant}` parameter of its route, as in
@@ -440,5 +528,34 @@ impl Throttle {
 impl Middleware for Throttle {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         self.for_current_tenant().handle(request, next).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use laravel::axum::http::HeaderMap;
+    use laravel::axum::http::header::HeaderValue;
+
+    use super::single;
+
+    #[test]
+    fn a_header_that_could_name_two_tenants_names_none() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(single(&headers, "x-tenant").ok(), Some(None));
+
+        headers.append("x-tenant", HeaderValue::from_static("acme"));
+        assert_eq!(single(&headers, "x-tenant").ok(), Some(Some("acme")));
+
+        // Sent twice.
+        headers.append("x-tenant", HeaderValue::from_static("globex"));
+        assert!(single(&headers, "x-tenant").is_err());
+
+        // Not plain text.
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-tenant",
+            HeaderValue::from_bytes(b"acm\xe9").expect("a header value"),
+        );
+        assert!(single(&headers, "x-tenant").is_err());
     }
 }

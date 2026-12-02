@@ -13,7 +13,7 @@ use laravel::session::StartSession;
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::scope;
-use crate::tenancy::{Tenancy, central_schema_statements};
+use crate::tenancy::{Isolation, Tenancy, central_schema_statements};
 use crate::tenant::{Catalog, Tenantable};
 use crate::testing::databases;
 
@@ -159,6 +159,18 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         tenancy.search_path()?;
         tenancy.central_url()?;
         tenancy.central_schema()?;
+        if tenancy.config.database_users {
+            if tenancy.isolation()? != Isolation::Database {
+                return Err(laravel::abort_with(
+                    500,
+                    "`TENANCY_DATABASE_USERS` gives each tenant's database a user of its own, so it \
+                     needs `TENANCY_ISOLATION=database`",
+                ));
+            }
+            // Working out a user for the central server checks that it's MySQL or MariaDB, and
+            // that there's an `APP_KEY` to work passwords out from.
+            tenancy.database_user(tenancy.central_url()?, "")?;
+        }
 
         // The statements that put the central connection in its schema were added before your
         // own configuration ran. A connection your configuration replaced has lost them.

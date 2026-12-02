@@ -9,13 +9,14 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
-use laravel::model::{self, create, model};
+use laravel::model::{self, create, model, update};
 use laravel::queue::{Queueable, job};
 use laravel::routing::Params;
 use laravel::routing::Router;
 use laravel::session::Session;
 use laravel::time::Timestamp;
 use laravel::time::ToSpan;
+use tenancy::broadcast::TenantChannel;
 use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant, ScopeSessions};
 use tenancy::queue::TenantAware;
 use tenancy::{Current, TenancyServiceProvider, Tenantable};
@@ -56,6 +57,40 @@ impl Tenantable for Tenant {
 
     fn is_pending(&self) -> bool {
         self.name == "Pending"
+    }
+
+    async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { name: "Down" }).await
+    }
+
+    async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { name: "Up" }).await
+    }
+
+    async fn claim_pending(&mut self) -> laravel::Result<bool> {
+        // As a busy server would, let another sign-up run between reading the tenant and
+        // claiming it, so the tests can show the claim settles who gets it.
+        tokio::task::yield_now().await;
+        let claimed = Tenant::query()
+            .filter(Tenant::id.eq(self.id))
+            .filter(Tenant::name.eq("Pending"))
+            .update()
+            .name("Claimed")
+            .await?;
+        self.name = "Claimed".to_owned();
+
+        Ok(claimed == 1)
+    }
+
+    async fn create_pending() -> laravel::Result<Self> {
+        static PENDING: AtomicU32 = AtomicU32::new(0);
+        let slug = format!("pending-{}", PENDING.fetch_add(1, Ordering::Relaxed));
+
+        create!(Tenant {
+            slug: slug,
+            name: "Pending"
+        })
+        .await
     }
 
     /// The tenant named `remote` has a database server of its own.
@@ -250,6 +285,11 @@ pub fn configure() -> ApplicationBuilder {
                             "key={key:?} connection={connection} projects=[{projects}]"
                         ))
                     });
+                })
+                .channels(|channel| {
+                    channel.private("{tenant}.orders", |_: TenantChannel<Tenant>| async { true });
+                    // A mistake in the application's channels: there's no `{tenant}` to check.
+                    channel.private("orders", |_: TenantChannel<Tenant>| async { true });
                 });
         })
         .with_seeders(|seeders, _| {
@@ -272,6 +312,7 @@ pub fn configure() -> ApplicationBuilder {
 
 fn routes(route: &mut Router) {
     route.get("/whoami", whoami);
+    route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
     route.middleware(RequireTenant).group(|route| {
         route.get("/projects", projects);
         route.get("/projects.json", async || {
@@ -358,6 +399,7 @@ fn routes(route: &mut Router) {
         .middleware(IdentifyTenantByPath)
         .group(|route| {
             route.get("/dashboard", async || tenancy::key().unwrap_or_default());
+            route.get("/assets/{*path}", tenancy::storage::asset);
         });
     route
         .prefix("/scoped/{tenant}")

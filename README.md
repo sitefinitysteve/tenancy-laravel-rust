@@ -112,15 +112,16 @@ What works today:
 
 - Three ways to keep tenants apart, chosen with one setting: shared tables guarded by PostgreSQL row-level security, a PostgreSQL schema per tenant, or a database per tenant (PostgreSQL, MySQL, SQLite)
 - Tenant databases and schemas created, migrated, and seeded from `database/migrations/tenant`
-- Requests identified by subdomain, by a tenant's own domain, by a header, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
+- Requests identified by subdomain, by a tenant's own domain, by a header, by the `Origin` of an API call, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - A tenant identified on every request, so no route on a tenant's domain runs as the central application, and a strict mode where work that's lost its tenant reaches no data
 - Sessions that stay in the tenant they began in, with every session driver
 - A tenant on a database server of its own, maintenance mode for one tenant, tenants created ahead of time, and signing in to a tenant as one of its users
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
-- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, and `make:tenant-migration` console commands
-- A cache of its own for each tenant with the database store, and `tenancy::cache::key` for shared stores
-- `tenant.url(..)` for links from jobs and commands, and `tenancy::storage::path` to keep tenants' files apart
+- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`, `tenants:dump`, and `make:tenant-migration` console commands, with `--tenant` and `--skip-tenant` to choose tenants
+- New tenants' databases built from a schema dump, and a MySQL user for each tenant's database with `TENANCY_DATABASE_USERS`
+- A cache of its own for each tenant with the database store, `tenancy::cache::key` for shared stores, and `tenancy::broadcast::channel` for broadcast channels
+- `tenant.url(..)` for links from jobs and commands, `tenancy::storage::path` to keep tenants' files apart, and `tenancy::storage::asset` to serve them
 - Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
 
 Tenants must never see each other's data, so [how tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) says what is guaranteed, what is left to you, and how each guarantee is tested.

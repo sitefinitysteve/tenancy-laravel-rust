@@ -122,6 +122,29 @@ impl Tenantable for Tenant {
 
 A tenant that's down answers every request with a `503`. Its queued jobs still run, and so do your commands, so you can migrate it while it's down. Bring it back up by clearing the column.
 
+To use `tenants:down` and `tenants:up`, tell the package how to write it too:
+
+```rust
+use laravel::model::update;
+
+impl Tenantable for Tenant {
+    async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { down_since: Some(Timestamp::now()) }).await
+    }
+
+    async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { down_since: None }).await
+    }
+}
+```
+
+```shell
+laravel tenants:down --tenant acme
+laravel tenants:up --tenant acme
+```
+
+Without `--tenant`, they take every tenant down, or bring every tenant up. With [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant), a server that remembered the tenant notices within that many seconds.
+
 ## Pending tenants
 
 Creating a tenant's database takes a moment, which is a long time on a sign-up form. You can create tenants ahead of time, with their databases built, and hand one to each customer who signs up.
@@ -136,4 +159,63 @@ impl Tenantable for Tenant {
 }
 ```
 
-A pending tenant answers every request with a `404`, as if it didn't exist. `tenants:migrate` still migrates it, so it's up to date when it's claimed. To claim one, give it the customer's key and name, and clear the column.
+A pending tenant answers every request with a `404`, as if it didn't exist. `tenants:migrate` still migrates it, so it's up to date when it's claimed.
+
+To hand one to a customer, tell the package how to claim it: clear the column with one update that only changes the row while it's still pending, and say whether it changed one.
+
+```rust
+impl Tenantable for Tenant {
+    async fn claim_pending(&mut self) -> laravel::Result<bool> {
+        let claimed = Tenant::query()
+            .filter(Tenant::id.eq(self.id))
+            .filter(Tenant::pending_since.is_not_null())
+            .update()
+            .pending_since(None)
+            .await?;
+        self.pending_since = None;
+
+        Ok(claimed == 1)
+    }
+}
+```
+
+Then claim one when a customer signs up, and give it their name:
+
+```rust
+let tenant = match Tenant::pull_pending().await? {
+    Some(tenant) => tenant,
+    None => {
+        let tenant = create!(Tenant { /* .. */ }).await?;
+        tenant.create_database().await?;
+        tenant
+    }
+};
+```
+
+`pull_pending` claims the first pending tenant nobody else has, so two sign-ups at the same moment never get the same one, which would put two customers in one database. Keep the tenant's key: it names the database that was built for it.
+
+To keep a supply of them with `tenants:pending-create`, tell the package how to make one:
+
+```rust
+use laravel::model::create;
+
+impl Tenantable for Tenant {
+    async fn create_pending() -> laravel::Result<Self> {
+        create!(Tenant {
+            slug: laravel::str::random(12).to_lowercase(),
+            name: "",
+            pending_since: Some(Timestamp::now()),
+        })
+        .await
+    }
+}
+```
+
+```shell
+laravel tenants:pending-create --count 10
+laravel tenants:pending-clear
+```
+
+`tenants:pending-create` creates pending tenants, and builds their databases, until there are as many as `--count`, which is `5` if you leave it out. Run it on a schedule to top the supply up. A tenant `create_pending` makes must be pending, or the command stops: a tenant that isn't takes requests as soon as it exists.
+
+`tenants:pending-clear` claims each pending tenant, deletes its row, and then drops its database, so it needs `claim_pending` too. A tenant a customer claims first is kept.

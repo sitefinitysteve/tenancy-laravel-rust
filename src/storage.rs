@@ -1,5 +1,8 @@
 //! Keeping tenants' files apart.
 
+use laravel::routing::Params;
+use laravel::storage::FileResponse;
+
 use crate::scope;
 
 /// Returns `path` inside the current tenant's own directory, and unchanged in the central context.
@@ -25,4 +28,43 @@ pub fn path(path: &str) -> String {
         Some(tenant) => format!("tenants/{tenant}/{}", path.trim_start_matches('/')),
         None => path.to_owned(),
     }
+}
+
+/// The route parameter that names the file: `{*path}`. It's read by name, so the route may have
+/// other parameters, such as the `{tenant}` of path identification.
+#[derive(Debug, serde::Deserialize)]
+pub struct Asset {
+    pub path: String,
+}
+
+/// Serves a file from the current tenant's directory on your default disk, as a route handler,
+/// for files such as a tenant's logo:
+///
+/// ```ignore
+/// route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
+/// ```
+///
+/// Name the wildcard `path`. It may sit inside a `/{tenant}` prefix too.
+///
+/// On `acme`'s domain, `/tenancy/assets/logo.png` is `tenants/acme/logo.png`, where
+/// [`path`] put it. A request on a central domain gets a `404`, as does a path that tries to
+/// leave the tenant's directory.
+///
+/// # Errors
+///
+/// Returns a `404` when there's no tenant or no such file.
+pub async fn asset(Params(Asset { path: file }): Params<Asset>) -> laravel::Result<FileResponse> {
+    // Laravel refuses `..` in a disk's paths, but with a `500`, since it takes it for a mistake
+    // in the code. Here it comes from the request, so it's refused as a file that isn't there.
+    // Names Laravel keeps for files it's still writing are refused in the same way.
+    let leaves = file
+        .split('/')
+        .any(|part| matches!(part, "" | "." | "..") || part.starts_with(".laravel-storage-"))
+        || file.contains('\\')
+        || file.chars().any(char::is_control);
+    if scope::key().is_none() || leaves {
+        return Err(laravel::abort(404));
+    }
+
+    laravel::storage::response(&path(&file))
 }

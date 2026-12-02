@@ -149,6 +149,25 @@ TENANCY_SCHEMA_ROLES=true
 
 With `database`, the default, each tenant has a database of its own on your central database's server, named `tenant_acme`. This is the only choice on MySQL and SQLite. The [tenants](/guide/tenants#the-tenants-database) and [migrations](/guide/migrations) guides describe it.
 
+### What a database doesn't stop on MySQL
+
+PostgreSQL can't query one database from another, so a tenant's connection there reaches its own database and nothing else. MySQL can: every tenant's connection signs in as your application's user, so SQL that names another database outright, such as `tenant_globex.projects`, or your central database's tables, is allowed. Your models and query builder never write that, so this matters for raw SQL, and for SQL injection.
+
+To have MySQL refuse it, give each tenant a user of its own:
+
+```ini
+TENANCY_DATABASE_USERS=true
+```
+
+`tenant.create_database()` then creates a user named after the database, which can use that database and no other, and the tenant's connections sign in as it. `tenant.drop_database()` drops the user with the database.
+
+- The user's password is worked out from `APP_KEY`, so nothing stores it. Changing `APP_KEY` locks every tenant out of its database until `tenants:migrate` sets each password again, so run it in the same deployment. `APP_PREVIOUS_KEYS` isn't used for this.
+- Your application's user needs `CREATE USER`, and the `GRANT OPTION` to pass on its rights to tenants' databases.
+- The statements that set a password run on a connection of their own, which your [query listeners](https://github.com/laravel/rust-framework/blob/0.x/docs/database.md#listening-for-queries) don't hear, and an error from one never shows it. A password doesn't reach your logs.
+- A MySQL user name has 32 characters at most, and the user is named after the database, prefix and all.
+- It works with MySQL and MariaDB, and `database` isolation. The application doesn't start with it on anything else.
+- Turn it on before you create tenants, or run `tenants:migrate` afterwards, which makes the users for the tenants you have.
+
 ## Connections
 
 In every mode, a tenant has a small connection pool of its own, opened on the tenant's first query and closed again when the tenant is idle. That holds for shared tables and schemas too: it's how PostgreSQL knows which tenant a connection speaks for.

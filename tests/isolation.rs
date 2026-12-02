@@ -64,12 +64,13 @@ async fn a_task_without_a_context_reaches_nothing(app: Application) -> laravel::
 
     // `tokio::spawn` leaves the application behind, and the tenant with it. Nothing there may
     // fall back to the central database, or to a name that every tenant shares.
-    let (query, cache, storage) = acme
+    let (query, cache, storage, channel) = acme
         .run(async {
             (
                 tokio::spawn(async { names().await.map(drop) }).await,
                 tokio::spawn(async { tenancy::cache::key("report") }).await,
                 tokio::spawn(async { tenancy::storage::path("logo.png") }).await,
+                tokio::spawn(async { tenancy::broadcast::channel("orders") }).await,
             )
         })
         .await;
@@ -77,6 +78,7 @@ async fn a_task_without_a_context_reaches_nothing(app: Application) -> laravel::
     assert!(query.is_err());
     assert!(cache.is_err());
     assert!(storage.is_err());
+    assert!(channel.is_err());
 
     Ok(())
 }
@@ -1274,6 +1276,184 @@ async fn a_migration_that_writes_rows_writes_them_for_its_tenant(
             .await?;
         assert_eq!(settings, 1);
     }
+
+    Ok(())
+}
+
+/// Whether the tests run on a MySQL or MariaDB server, with a database for each tenant.
+fn on_mysql_databases() -> bool {
+    let server = std::env::var("TENANCY_TEST_SERVER").unwrap_or_default();
+    let isolation = std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_default();
+
+    (server.starts_with("mysql:") || server.starts_with("mariadb:"))
+        && matches!(isolation.as_str(), "" | "database")
+}
+
+/// Runs only on MySQL or MariaDB, with a database for each tenant.
+#[laravel::test]
+async fn a_tenants_database_user_reaches_no_other_database() -> laravel::Result<()> {
+    if !on_mysql_databases() {
+        return Ok(());
+    }
+
+    // Without users of their own, every tenant's connection signs in as the application, which
+    // can name any database on the server. With them, the server refuses.
+    for (setting, separate) in [("false", false), ("true", true)] {
+        let app = common::configure_with([("TENANCY_DATABASE_USERS", setting)]);
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            // A query log, as an application keeps one.
+            let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = Arc::clone(&logged);
+            db::listen(move |query| {
+                log.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(query.sql.clone());
+            });
+            let central = value("SELECT DATABASE()".to_owned()).await?;
+            let acme = tenant("acme").await?;
+            let globex = tenant("globex").await?;
+            globex
+                .run(async { create!(Project { name: "Reactor" }).await })
+                .await?;
+            let globex_database = globex.run(value("SELECT DATABASE()".to_owned())).await?;
+
+            async fn reaches(sql: String) -> bool {
+                let rows = db::manager()
+                    .default_connection()
+                    .expect("a connection")
+                    .query(db::sqlx::AssertSqlSafe(sql))
+                    .select()
+                    .await;
+
+                rows.is_ok()
+            }
+
+            for database in [&globex_database, &central] {
+                let sql = format!("SELECT name FROM `{database}`.projects");
+                assert_eq!(
+                    acme.run(reaches(sql)).await,
+                    !separate,
+                    "with TENANCY_DATABASE_USERS={setting}, acme reaching `{database}`"
+                );
+            }
+            // The password is written into the statements that set it, which the log never sees.
+            let logged = logged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert!(!logged.is_empty(), "the query log heard nothing at all");
+            assert!(
+                !logged.iter().any(|sql| sql.contains("IDENTIFIED BY")),
+                "a tenant's password reached the query log"
+            );
+            // The tenant's own database still works, migrations and all.
+            assert_eq!(acme.run(async { Project::query().count().await }).await?, 0);
+
+            // MySQL reads `_` in a granted database's name as any one character, so a grant on
+            // `a_b`'s database would also cover `a1b`'s, were it written as it reads.
+            let underscored = tenant("a_b").await?;
+            let other = tenant("a1b").await?;
+            let other_database = other.run(value("SELECT DATABASE()".to_owned())).await?;
+            let sql = format!("SELECT name FROM `{other_database}`.projects");
+            assert_eq!(
+                underscored.run(reaches(sql)).await,
+                !separate,
+                "with TENANCY_DATABASE_USERS={setting}, a_b reaching a1b's database"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn database_users_need_mysql_and_a_database_for_each_tenant() -> laravel::Result<()> {
+    if on_mysql_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+
+    let booted = AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenants_asset_is_served_only_to_that_tenant(app: Application) -> laravel::Result<()> {
+    let _disk = laravel::storage::manager().fake("local")?;
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    for (tenant, logo) in [(&acme, "acme's logo"), (&globex, "globex's logo")] {
+        tenant
+            .run(async { laravel::storage::put(&tenancy::storage::path("logo.png"), logo).await })
+            .await?;
+    }
+
+    app.get("/tenancy/assets/logo.png")
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("acme's logo");
+    app.get("/tenancy/assets/logo.png")
+        .for_tenant(&globex)
+        .await
+        .assert_ok()
+        .assert_see("globex's logo");
+    // Inside a `/{tenant}` prefix, where the route has a parameter besides the file's.
+    app.get("/acme/assets/logo.png")
+        .await
+        .assert_ok()
+        .assert_see("acme's logo");
+    // No tenant's files are served on a central domain.
+    app.get("/tenancy/assets/tenants/acme/logo.png")
+        .await
+        .assert_not_found();
+    // Nor can a path climb out of the tenant's directory into another's.
+    for path in [
+        "/tenancy/assets/../globex/logo.png",
+        "/tenancy/assets/..%2Fglobex%2Flogo.png",
+        "/tenancy/assets/.%2F..%2Fglobex%2Flogo.png",
+        "/tenancy/assets/.laravel-storage-upload",
+    ] {
+        app.get(path).for_tenant(&acme).await.assert_not_found();
+    }
+
+    Ok(())
+}
+
+/// Runs only on SQLite, whose dump needs no client but `sqlite3`.
+#[laravel::test(app = common::create)]
+async fn a_tenants_schema_is_dumped_without_its_data(app: Application) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    let directory = tempfile::tempdir()?;
+    let path = directory.path().join("tenant-schema.sql");
+
+    app.command(&format!(
+        "tenants:dump --tenant acme --path {}",
+        path.display()
+    ))
+    .await
+    .assert_successful();
+
+    let dump = std::fs::read_to_string(&path)?;
+    assert!(dump.contains("CREATE TABLE `projects`"));
+    assert!(dump.contains("create_projects_table"));
+    // Every new tenant is built from the dump, so no tenant's rows may be in it.
+    assert!(!dump.contains("Rocket"));
 
     Ok(())
 }

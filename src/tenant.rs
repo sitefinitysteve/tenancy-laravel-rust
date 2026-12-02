@@ -111,6 +111,117 @@ pub trait Tenantable: Model {
         false
     }
 
+    /// Records that the tenant is down for maintenance, for `tenants:down`.
+    ///
+    /// Write what [`is_down_for_maintenance`](Self::is_down_for_maintenance) reads:
+    ///
+    /// ```ignore
+    /// async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+    ///     update!(self { down_since: Some(Timestamp::now()) }).await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The default returns an error, since only your application knows how it records this.
+    fn put_down_for_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send {
+        async { Err(unimplemented("put_down_for_maintenance", "tenants:down")) }
+    }
+
+    /// Records that the tenant is back up, for `tenants:up`. The opposite of
+    /// [`put_down_for_maintenance`](Self::put_down_for_maintenance).
+    ///
+    /// # Errors
+    ///
+    /// The default returns an error, since only your application knows how it records this.
+    fn bring_up_from_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send {
+        async { Err(unimplemented("bring_up_from_maintenance", "tenants:up")) }
+    }
+
+    /// Creates a pending tenant, for `tenants:pending-create`: a row that
+    /// [`is_pending`](Self::is_pending) says is pending. The command builds its database.
+    ///
+    /// ```ignore
+    /// async fn create_pending() -> laravel::Result<Self> {
+    ///     create!(Tenant {
+    ///         slug: laravel::str::random(12).to_lowercase(),
+    ///         name: String::new(),
+    ///         pending_since: Some(Timestamp::now()),
+    ///     })
+    ///     .await
+    /// }
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// The default returns an error, since only your application knows your tenants' columns.
+    fn create_pending() -> impl Future<Output = Result<Self>> + Send {
+        async { Err(unimplemented("create_pending", "tenants:pending-create")) }
+    }
+
+    /// Claims the tenant if it's still pending, and returns whether this call claimed it.
+    ///
+    /// Clear what [`is_pending`](Self::is_pending) reads with one update that only changes the
+    /// row while it's still pending, and return whether it changed one. Two sign-ups that pick
+    /// the same tenant at once then can't both have it, which would put two customers in one
+    /// database:
+    ///
+    /// ```ignore
+    /// async fn claim_pending(&mut self) -> laravel::Result<bool> {
+    ///     let claimed = Tenant::query()
+    ///         .filter(Tenant::id.eq(self.id))
+    ///         .filter(Tenant::pending_since.is_not_null())
+    ///         .update()
+    ///         .pending_since(None)
+    ///         .await?;
+    ///     self.pending_since = None;
+    ///
+    ///     Ok(claimed == 1)
+    /// }
+    /// ```
+    ///
+    /// Use [`pull_pending`](Self::pull_pending) to claim one. `tenants:pending-clear` claims each
+    /// tenant before it deletes it, so it never deletes one a customer has just been given.
+    ///
+    /// # Errors
+    ///
+    /// The default returns an error, since only your application knows your tenants' columns.
+    fn claim_pending(&mut self) -> impl Future<Output = Result<bool>> + Send {
+        async { Err(unimplemented("claim_pending", "pull_pending")) }
+    }
+
+    /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
+    ///
+    /// ```ignore
+    /// let tenant = match Tenant::pull_pending().await? {
+    ///     Some(tenant) => tenant,
+    ///     None => create!(Tenant { /* .. */ }).await?,   // and create its database
+    /// };
+    /// ```
+    ///
+    /// Then give it the customer's name. Keep its key: the key names the database that was built
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenants can't be read, or [`claim_pending`](Self::claim_pending)
+    /// fails.
+    fn pull_pending() -> impl Future<Output = Result<Option<Self>>> + Send {
+        async {
+            scope::central(async {
+                for mut tenant in framework::all::<Self>().await? {
+                    // Another sign-up may claim it first, so a tenant that's gone is passed over.
+                    if tenant.is_pending() && tenant.claim_pending().await? {
+                        return Ok(Some(tenant));
+                    }
+                }
+
+                Ok(None)
+            })
+            .await
+        }
+    }
+
     /// The tenant's own domain, such as `projects.acme.com`, for a tenant that has one.
     ///
     /// [`url`](Self::url) builds the tenant's URLs on it.
@@ -293,6 +404,14 @@ pub trait Tenantable: Model {
     }
 }
 
+/// The error a command gets when the application hasn't implemented the method it needs.
+fn unimplemented(method: &str, command: &str) -> laravel::Error {
+    laravel::abort_with(
+        500,
+        format!("implement `Tenantable::{method}` on your tenant model to use `{command}`"),
+    )
+}
+
 /// Finds the tenant whose key is `key`, in the central database.
 pub(crate) async fn find<T: Tenantable>(key: String) -> Result<Option<T>> {
     scope::central(framework::find_by_route_key::<T>(key)).await
@@ -365,6 +484,13 @@ pub(crate) struct Catalog {
     pub find: fn(String) -> Boxed<Option<Entry>>,
     pub find_by_domain: fn(String) -> Boxed<Option<Entry>>,
     pub all: fn() -> Boxed<Vec<Entry>>,
+    /// Puts the tenant with the key down for maintenance, or brings it back up.
+    pub maintain: fn(String, bool) -> Boxed<()>,
+    pub create_pending: fn() -> Boxed<Entry>,
+    /// Claims the pending tenant with the key, and says whether this call claimed it.
+    pub claim: fn(String) -> Boxed<bool>,
+    /// Deletes the row of the tenant with the key.
+    pub delete: fn(String) -> Boxed<()>,
 }
 
 impl Catalog {
@@ -384,6 +510,72 @@ impl Catalog {
                     let tenants = scope::central(framework::all::<T>()).await?;
 
                     Ok(tenants.iter().map(Entry::of).collect())
+                })
+            },
+            maintain: |key, down| {
+                Box::pin(async move {
+                    let mut tenant = find::<T>(key.clone()).await?.ok_or_else(|| {
+                        laravel::abort_with(404, format!("there's no tenant `{key}`"))
+                    })?;
+
+                    scope::central(async {
+                        if down {
+                            tenant.put_down_for_maintenance().await
+                        } else {
+                            tenant.bring_up_from_maintenance().await
+                        }
+                    })
+                    .await?;
+
+                    // The command says the tenant is down, so it must be: a method that wrote
+                    // something `is_down_for_maintenance` doesn't read leaves it taking requests.
+                    let now = find::<T>(key.clone())
+                        .await?
+                        .map(|tenant| tenant.is_down_for_maintenance());
+                    if now != Some(down) {
+                        let (method, state) = if down {
+                            ("put_down_for_maintenance", "up")
+                        } else {
+                            ("bring_up_from_maintenance", "down")
+                        };
+
+                        return Err(laravel::abort_with(
+                            500,
+                            format!(
+                                "`{method}` ran, but `is_down_for_maintenance` says `{key}` is still {state}"
+                            ),
+                        ));
+                    }
+
+                    Ok(())
+                })
+            },
+            create_pending: || {
+                Box::pin(async {
+                    let tenant = scope::central(T::create_pending()).await?;
+
+                    Ok(Entry::of(&tenant))
+                })
+            },
+            claim: |key| {
+                Box::pin(async move {
+                    let Some(mut tenant) = find::<T>(key).await? else {
+                        return Ok(false);
+                    };
+
+                    scope::central(async {
+                        Ok(tenant.is_pending() && tenant.claim_pending().await?)
+                    })
+                    .await
+                })
+            },
+            delete: |key| {
+                Box::pin(async move {
+                    let tenant = find::<T>(key.clone()).await?.ok_or_else(|| {
+                        laravel::abort_with(404, format!("there's no tenant `{key}`"))
+                    })?;
+
+                    scope::central(framework::delete(tenant)).await
                 })
             },
         }

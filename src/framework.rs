@@ -10,6 +10,7 @@ use laravel::db::{AnyConnection, Migrations};
 use laravel::http::Response;
 use laravel_internals::context::{InContext, Internals as _};
 use laravel_internals::db::migrations::Migrator;
+use laravel_internals::db::migrations::schema_dump::{self, SchemaFile};
 
 /// The current context's own `T`, created the first time it's asked for.
 ///
@@ -37,18 +38,44 @@ pub(crate) fn restore_values(context: &Context, logged: Values, hidden: Values) 
 
 pub(crate) type Values = serde_json::Map<String, serde_json::Value>;
 
-/// Runs the migrations that haven't run on `connection` yet, and returns how many ran.
+/// The name a tenant schema dump is kept under, as a connection's is: `tenant-schema.sql`.
+pub(crate) const TENANT_DUMP: &str = "tenant";
+
+/// The tenant schema dump: the one compiled in with `schema!`, or else
+/// `database/schema/tenant-schema.sql` under the base path. `None` when there's neither.
+pub(crate) async fn tenant_dump() -> Result<Option<SchemaFile>> {
+    let Ok(dumps) = laravel::resolve::<laravel::db::SchemaDumps>().await else {
+        return Ok(None);
+    };
+
+    dumps.for_connection(TENANT_DUMP, &laravel::config().app.base_path)
+}
+
+/// Writes the schema of `connection`'s database to `path`, with the rows of its `migrations`
+/// table and no other rows.
+pub(crate) async fn dump(connection: &AnyConnection, path: &std::path::Path) -> Result<()> {
+    schema_dump::dump(connection, path, true).await
+}
+
+/// Runs the migrations that haven't run on `connection` yet, and returns how many ran. A database
+/// no migration has run on is built from `dump` first, when there is one.
 pub(crate) async fn migrate(
     connection: AnyConnection,
     migrations: &Migrations,
+    dump: Option<&SchemaFile>,
     starting: impl FnMut(&str),
 ) -> Result<usize> {
-    Migrator {
+    let migrator = Migrator {
         connection,
         migrations,
+    };
+    if let Some(dump) = dump
+        && !migrator.has_run().await?
+    {
+        migrator.load_schema(dump).await?;
     }
-    .migrate(starting)
-    .await
+
+    migrator.migrate(starting).await
 }
 
 /// Finds the `M` whose route key is `key`.
@@ -59,6 +86,11 @@ pub(crate) async fn find_by_route_key<M: laravel::model::Model>(key: String) -> 
 /// Returns every `M`.
 pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
     laravel::model::__query::<M>().get().await
+}
+
+/// Deletes `model`'s row.
+pub(crate) async fn delete<M: laravel::model::Model>(model: M) -> Result<()> {
+    laravel::model::__delete(model).await
 }
 
 /// Returns `response` with a body that's read in the current context, on its database connection.

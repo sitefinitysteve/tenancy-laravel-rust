@@ -4049,10 +4049,12 @@ dependencies = [
 name = "tenancy-laravel-rust"
 version = "0.5.1"
 dependencies = [
+ "hmac",
  "laravel-rust",
  "laravel-rust-database",
  "serde",
  "serde_json",
+ "sha2",
  "tracing",
 ]
 

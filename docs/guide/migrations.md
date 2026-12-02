@@ -54,6 +54,7 @@ laravel tenants:migrate
 | Option | Does |
 | --- | --- |
 | `--tenant acme` | Migrates only that tenant. Repeat it to name several |
+| `--skip-tenant acme` | Leaves that tenant out. Repeat it to name several. A key that isn't a tenant's stops the command |
 | `--concurrency 8` | Migrates that many tenants at the same time |
 
 Each tenant's database keeps its own `migrations` table, so it's safe to run the command again.
@@ -61,3 +62,16 @@ Each tenant's database keeps its own `migrations` table, so it's safe to run the
 ::: warning Run it from one place
 Like `migrate`, `tenants:migrate` doesn't take a lock. Run it from a single deployment step, not from every server at once.
 :::
+
+## Schema dumps
+
+Once you have many tenant migrations, building a new tenant's database from them takes a while. Dump one tenant's schema instead, and new tenants' databases are built from the dump:
+
+```shell
+laravel tenants:dump --tenant acme
+```
+
+That writes `database/schema/tenant-schema.sql`, which holds the tables and the `migrations` table's rows, and none of the tenant's own data. A database no migration has run on loads it first, and then runs only the migrations that are newer than the dump. Commit the file, or compile it in with Laravel's [`schema!`](https://github.com/laravel/rust-framework/blob/0.x/docs/migrations.md#squashing-migrations) and `with_schema`, beside your central dumps. Pass `--path` to write it somewhere else. A dump written elsewhere is loaded only once you compile it in with `schema!`, or move it to `database/schema/tenant-schema.sql`.
+
+- Dumps need `TENANCY_ISOLATION=database`, and the database's command-line client: `sqlite3`, MySQL's `mysqldump` and `mysql`, or PostgreSQL's `pg_dump` and `psql`. Loading a dump uses the client too, so install it wherever tenants are created, not only where you dump.
+- A dump holds no rows besides the `migrations` table's. A tenant migration that inserts rows doesn't run for a tenant built from a dump that includes it, so put such rows in a seeder.

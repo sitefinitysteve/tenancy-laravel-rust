@@ -8,16 +8,40 @@ use laravel::db::Seeders;
 use laravel::str::Str as _;
 use laravel::task;
 
-use crate::tenancy::Tenancy;
+use crate::tenancy::{Tenancy, is_key};
 use crate::tenant::Entry;
 
-/// The tenants a command runs for: the ones named with `--tenant`, or all of them.
-async fn selected(tenancy: &Tenancy, keys: &[String]) -> laravel::Result<Vec<Entry>> {
-    if keys.is_empty() {
-        return (tenancy.catalog.all)().await;
+/// The tenants a command runs for: the ones named with `--tenant`, or all of them, less the ones
+/// named with `--skip-tenant`.
+async fn selected(
+    tenancy: &Tenancy,
+    keys: &[String],
+    skipped: &[String],
+) -> laravel::Result<Vec<Entry>> {
+    // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant it
+    // meant to protect in the run, which for `tenants:migrate-fresh` drops its database. The
+    // tenants are skipped by the keys they were found with, since a database that compares
+    // without case would find `acme` for `ACME`, which a comparison here wouldn't match.
+    let mut skipping = Vec::new();
+    for key in skipped {
+        let found = if is_key(key) {
+            (tenancy.catalog.find)(key.clone()).await?
+        } else {
+            None
+        };
+        let Some(tenant) = found else {
+            return Err(laravel::abort_with(
+                404,
+                format!("there's no tenant `{key}` to skip"),
+            ));
+        };
+        skipping.push(tenant.key);
     }
 
     let mut tenants: Vec<Entry> = Vec::new();
+    if keys.is_empty() {
+        tenants = (tenancy.catalog.all)().await?;
+    }
     for key in keys {
         if tenants.iter().any(|tenant| tenant.key == *key) {
             continue;
@@ -27,6 +51,7 @@ async fn selected(tenancy: &Tenancy, keys: &[String]) -> laravel::Result<Vec<Ent
             .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
         tenants.push(tenant);
     }
+    tenants.retain(|tenant| !skipping.contains(&tenant.key));
 
     Ok(tenants)
 }
@@ -105,6 +130,9 @@ pub async fn migrate(
     /// Migrate only this tenant. Repeat the option to name several.
     #[arg(long = "tenant", value_name = "KEY")]
     tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
     /// How many tenants to migrate at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -127,7 +155,7 @@ pub async fn migrate(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let tenants = selected(&tenancy, &tenants).await?;
+    let tenants = selected(&tenancy, &tenants, &skipped).await?;
 
     // One tenant's failure doesn't stop the others, so each tenant's outcome is collected.
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
@@ -155,6 +183,9 @@ pub async fn fresh(
     /// Rebuild only this tenant. Repeat the option to name several.
     #[arg(long = "tenant", value_name = "KEY")]
     tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
     /// How many tenants to rebuild at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -177,7 +208,7 @@ pub async fn fresh(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let tenants = selected(&tenancy, &tenants).await?;
+    let tenants = selected(&tenancy, &tenants, &skipped).await?;
 
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
         let outcome = async {
@@ -207,6 +238,9 @@ pub async fn seed(
     /// Seed only this tenant. Repeat the option to name several.
     #[arg(long = "tenant", value_name = "KEY")]
     tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -220,12 +254,199 @@ pub async fn seed(
     }
 
     let mut outcomes = Vec::new();
-    for tenant in selected(&tenancy, &tenants).await? {
+    for tenant in selected(&tenancy, &tenants, &skipped).await? {
         let outcome = tenancy.seed(&tenant, seeder).await;
         outcomes.push((tenant.key, outcome.map(|()| "seeded.".to_owned())));
     }
 
     Ok(report(outcomes, console))
+}
+
+/// Put tenants down for maintenance, so their requests get a `503`.
+#[command("tenants:down")]
+pub async fn down(
+    /// Put only this tenant down. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+
+    maintain(&tenancy, &tenants, &skipped, true, console).await
+}
+
+/// Bring tenants back up after maintenance.
+#[command("tenants:up")]
+pub async fn up(
+    /// Bring only this tenant up. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    maintain(&tenancy, &tenants, &skipped, false, console).await
+}
+
+async fn maintain(
+    tenancy: &Tenancy,
+    tenants: &[String],
+    skipped: &[String],
+    down: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut outcomes = Vec::new();
+    for tenant in selected(tenancy, tenants, skipped).await? {
+        let outcome = (tenancy.catalog.maintain)(tenant.key.clone(), down).await;
+        let done = if down { "down." } else { "up." };
+        outcomes.push((tenant.key, outcome.map(|()| done.to_owned())));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Create pending tenants, with their databases built, until there are as many as you ask for.
+#[command("tenants:pending-create")]
+pub async fn pending_create(
+    /// How many pending tenants to keep ready.
+    #[arg(long, default_value_t = 5)]
+    count: usize,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let pending = (tenancy.catalog.all)()
+        .await?
+        .into_iter()
+        .filter(|tenant| tenant.pending)
+        .count();
+    if pending >= count {
+        console.info(format!("There are {pending} pending tenants already."));
+
+        return Ok(0);
+    }
+
+    let mut outcomes = Vec::new();
+    for _ in pending..count {
+        let tenant = (tenancy.catalog.create_pending)().await?;
+        // A tenant that isn't pending takes requests as soon as it exists, which a tenant made to
+        // wait for a customer mustn't.
+        if !tenant.pending {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`Tenantable::create_pending` made the tenant `{}`, which `is_pending` says isn't pending",
+                    tenant.key
+                ),
+            ));
+        }
+        let outcome = async {
+            tenancy.create_database(&tenant).await?;
+            let ran = tenancy.migrate(&tenant, |_| {}).await?;
+
+            Ok(format!("created, {}", migrated(ran)))
+        }
+        .await;
+        outcomes.push((tenant.key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Delete every pending tenant, with its database.
+#[command("tenants:pending-clear")]
+pub async fn pending_clear(
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+    let pending: Vec<Entry> = (tenancy.catalog.all)()
+        .await?
+        .into_iter()
+        .filter(|tenant| tenant.pending)
+        .collect();
+    if pending.is_empty() {
+        console.info("There are no pending tenants.");
+
+        return Ok(0);
+    }
+
+    let mut outcomes = Vec::new();
+    for tenant in pending {
+        let outcome = async {
+            // The tenant is claimed first, as a sign-up would claim it, so one a customer has
+            // been given since the list was read is never deleted under them.
+            if !(tenancy.catalog.claim)(tenant.key.clone()).await? {
+                return Ok("claimed since, so kept.".to_owned());
+            }
+            // The row goes first. Claimed, the tenant is no longer pending, and would take
+            // requests for as long as its row outlived its database.
+            (tenancy.catalog.delete)(tenant.key.clone()).await?;
+            tenancy.drop_database(&tenant).await.map_err(|error| {
+                error.context(format!(
+                    "`{}` was deleted, but its database is still there",
+                    tenant.key
+                ))
+            })?;
+
+            Ok("deleted.".to_owned())
+        }
+        .await;
+        outcomes.push((tenant.key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Dump a tenant's database schema, so new tenants' databases are built from it.
+///
+/// The dump holds the schema and the `migrations` table's rows, and none of the tenant's own data.
+#[command("tenants:dump")]
+pub async fn dump(
+    /// The tenant whose database to dump.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenant: String,
+    /// Where to write the dump, instead of `database/schema/tenant-schema.sql`.
+    #[arg(long, value_name = "PATH")]
+    path: Option<String>,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let [tenant] = <[Entry; 1]>::try_from(selected(&tenancy, &[tenant], &[]).await?)
+        .map_err(|_| laravel::abort(404))?;
+    let shown = path.unwrap_or_else(|| {
+        format!(
+            "database/schema/{}-schema.sql",
+            crate::framework::TENANT_DUMP
+        )
+    });
+    let path = laravel::config().app.base_path.join(&shown);
+    if let Some(directory) = path.parent() {
+        std::fs::create_dir_all(directory)?;
+    }
+
+    tenancy.dump(&tenant, &path).await?;
+    console.success(format!(
+        "Tenant schema dumped to `{shown}` from `{}`.",
+        tenant.key
+    ));
+
+    Ok(())
 }
 
 /// Create a tenant migration, in `database/migrations/tenant`.

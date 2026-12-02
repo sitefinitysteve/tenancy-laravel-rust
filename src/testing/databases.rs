@@ -74,6 +74,24 @@ pub(crate) async fn sweep_server(server: &AnyConnection, configured: &str) -> Re
         }
     }
 
+    // The users that `TENANCY_DATABASE_USERS` made for those databases. An account that may not
+    // read the list of users made none, so there's nothing to clean up.
+    if quote == '`'
+        && let Ok(users) = server
+            .query("SELECT user FROM mysql.user WHERE host = '%'")
+            .select()
+            .await
+    {
+        for row in users.iter() {
+            let name: String = row.try_get(0)?;
+            if is_stale(&name, configured) {
+                let name = name.replace('\\', "\\\\").replace('\'', "''");
+                let sql = format!("DROP USER IF EXISTS '{name}'@'%'");
+                server.query(AssertSqlSafe(sql)).statement().await?;
+            }
+        }
+    }
+
     Ok(())
 }
 

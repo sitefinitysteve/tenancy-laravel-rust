@@ -17,6 +17,7 @@ Runs the tenant migrations that haven't run yet. The [migrations guide](/guide/m
 ```shell
 laravel tenants:migrate
 laravel tenants:migrate --tenant acme --tenant globex
+laravel tenants:migrate --skip-tenant globex
 laravel tenants:migrate --concurrency 8
 laravel tenants:migrate --seed
 laravel tenants:migrate --seeder demo_projects
@@ -37,9 +38,36 @@ Runs a [seeder](https://laravel.com/rust/docs/seeding) on each tenant's database
 ```shell
 laravel tenants:seed
 laravel tenants:seed demo_projects --tenant acme
+laravel tenants:seed --skip-tenant globex
 ```
 
 The seeder runs as the tenant, so the models it creates go to the tenant's database. `db:seed` still seeds your central database, with the same seeders. Give your tenants a seeder of their own and name it, when the two should differ.
+
+## `tenants:down` and `tenants:up`
+
+Put tenants down for [maintenance](/guide/tenants#maintenance-mode), and bring them back up. They take `--tenant` and `--skip-tenant`. `tenants:down` asks for confirmation in production:
+
+```shell
+laravel tenants:down --tenant acme
+laravel tenants:up --tenant acme
+```
+
+## `tenants:pending-create` and `tenants:pending-clear`
+
+Keep a supply of [pending tenants](/guide/tenants#pending-tenants) ready, and clear it:
+
+```shell
+laravel tenants:pending-create --count 10
+laravel tenants:pending-clear
+```
+
+## `tenants:dump`
+
+Dumps one tenant's schema to `database/schema/tenant-schema.sql`, for new tenants' databases to be [built from](/guide/migrations#schema-dumps):
+
+```shell
+laravel tenants:dump --tenant acme
+```
 
 ## `make:tenant-migration`
 

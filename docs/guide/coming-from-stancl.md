@@ -16,6 +16,9 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com) (stancl/tenancy
 | `InitializeTenancyByDomain` | [`Tenantable::find_by_domain`](/guide/identification#a-domain-of-the-tenants-own) |
 | `InitializeTenancyByRequestData` | [`TENANCY_HEADER`](/guide/identification#a-header-that-names-the-tenant) |
 | `InitializeTenancyByPath` | [`IdentifyTenantByPath`](/guide/identification#a-path-that-names-the-tenant) |
+| `InitializeTenancyByOriginHeader` | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) |
+| `BroadcastChannelPrefixBootstrapper` | [`tenancy::broadcast::channel`](/guide/broadcasting) |
+| `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) argument |
 | `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
 | `RootUrlBootstrapper` | [`tenant.url(..)`](/guide/files-and-urls#urls) |
 | `CacheTenancyBootstrapper` | The [database cache store](/guide/cache), or `tenancy::cache::key` |
@@ -37,6 +40,13 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com) (stancl/tenancy
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |
 | `ScopeSessions` | Installed for you for domains. [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for paths |
 | `tenants:migrate -p` | `tenants:migrate --concurrency N` |
+| `--skip-tenants=` | `--skip-tenant`, repeated |
+| `tenants:down`, `tenants:up` | The same, with [`put_down_for_maintenance`](/guide/tenants#maintenance-mode) |
+| `tenants:pending-create`, `tenants:pending-clear` | The same, with [`create_pending`](/guide/tenants#pending-tenants) |
+| `Tenant::pullPending()` | `Tenant::pull_pending()`, with [`claim_pending`](/guide/tenants#pending-tenants) |
+| `tenants:dump` | The same. New tenants' databases are [built from it](/guide/migrations#schema-dumps) |
+| `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files), a route handler |
+| `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
 
@@ -52,6 +62,8 @@ Where a name here differs from Tenancy for Laravel's, this is why. Laravel Rust'
 | The `Tenant` model, `TenantWithDatabase` | `Tenantable` | A trait for your own model, like `Authenticatable` |
 | `InitializeTenancyByDomain`, `...BySubdomain`, `...ByRequestData` | `IdentifyTenant` | One middleware, installed for you. "Identify" is what it does: nothing is initialized |
 | `InitializeTenancyByPath` | `IdentifyTenantByPath` | The same, for the one you add yourself |
+| `InitializeTenancyByOriginHeader` | `TENANCY_ORIGIN` | A setting, as `TENANCY_HEADER` is. Both are read by the middleware already on your `api` group |
+| `BroadcastChannelPrefixBootstrapper` | `tenancy::broadcast::channel` | A helper you call where you name a channel, like `tenancy::cache::key`. Laravel Rust has no hook to rename channels for you |
 | `PreventAccessFromUnwantedDomains` | `RequireTenant`, `RequireCentral` | Named like Laravel's `RequireVerifiedEmail`. Hosts that are nobody's are refused without a middleware |
 | `central_connection`, `CentralConnection` | Your default connection | One name and one pool for central |
 | `tenancy.database.prefix` | `TENANCY_DATABASE_PREFIX` | Settings are environment variables, as Laravel Rust's are |
@@ -62,6 +74,8 @@ Where a name here differs from Tenancy for Laravel's, this is why. Laravel Rust'
 | `QueueTenancyBootstrapper` | `TenantAware` | A job middleware, named beside `Queueable` |
 | `BelongsToTenant` | `tenancy::belongs_to_tenant(tx, "table")` | A line in the migration. Your models need nothing |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` | A setting in place of a class to choose |
+| `PermissionControlledMySQLDatabaseManager` | `TENANCY_DATABASE_USERS` | The same, for MySQL |
+| `putDownForMaintenance()`, `createPending()` | `put_down_for_maintenance()`, `create_pending()`, `claim_pending()` | Methods you write on your model, since only it knows its columns |
 | `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | It returns who to sign in as, and you sign them in |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | The same | |
 | `--tenants=` | `--tenant`, repeated | One tenant for each flag, as Laravel Rust's options read |
@@ -87,5 +101,5 @@ These parts of Tenancy for Laravel have no counterpart. [Versus stancl/tenancy](
 - **Single-database tenancy on MySQL and SQLite.** It needs model scopes that apply to every query, which Laravel Rust doesn't have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) do the same job in the database.
 - **`tenants:rollback`.** Laravel Rust's migrations only go forward, so there's nothing to roll back to.
 - **`tenants:run`.** Laravel Rust starts every command in a context of its own, on the central database, so a command run from another command can't be made to run as a tenant. [Write a command](/guide/commands#writing-a-command-of-your-own) that uses `tenant.run(..)` instead.
+- **`tenants:pending-clear --older-than-days`**, and `--older-than-hours`. The package can't read when a tenant became pending.
 - **Resource syncing**, which copies a model such as a user between your central database and tenants' databases.
-- **Commands that create and clear pending tenants.** Only your application knows your tenant model's columns, so [creating them](/guide/tenants#pending-tenants) is yours to write.

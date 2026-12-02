@@ -17,9 +17,15 @@ That holds through everything async code does:
 - **A panic, a timeout, or a dropped future** leaves nothing behind. The caller is back where it was.
 - **A response body read after the request**, such as a streamed export, is read on the tenant's database.
 
-**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key` and `tenancy::storage::path` panic there too, where they would otherwise return a name every tenant shares. `tenancy::key()` and `Tenant::current()` only answer a question, so there they answer `None`.
+**Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic there too, where they would otherwise return a name every tenant shares. `tenancy::key()` and `Tenant::current()` only answer a question, so there they answer `None`.
 
 **No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, or the name of a database the server keeps for itself, such as `postgres`. A tenant's schema can't be `public`, or a schema on `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant's database all refuse.
+
+**With `TENANCY_DATABASE_USERS`, a MySQL tenant's connection reaches its own database and no other.** It signs in as a user of the tenant's own, so SQL that names another tenant's database, or yours, is refused by MySQL.
+
+**A tenant's files are served only on its own domain.** `tenancy::storage::asset` serves nothing on a central domain, and no path that leaves the tenant's directory.
+
+**A tenant schema dump holds no tenant's rows.** Every new tenant is built from it, so it holds the schema and the `migrations` table, and nothing else.
 
 **A tenant's domain never runs the central application.** The tenant is identified on every request, whichever group its route is in, or none. A host that's neither a central domain nor a tenant's gets a `404`. With [strict mode](/guide/central#strict-mode), work that has lost its tenant reaches no data at all.
 
@@ -38,10 +44,12 @@ Laravel Rust has no hook for a package to do these for you. Each one links to th
 - **Wrap a `failed` hook's tenant work in `TenantAware::run`.** See [Queues](/guide/queues#the-failed-hook).
 - **Name the tenant in keys on a shared cache.** Redis and the other stores that aren't a database hold one value for each key. See [Cache](/guide/cache).
 - **Give each tenant a directory on a shared disk.** See [Files and URLs](/guide/files-and-urls).
+- **Name the tenant in broadcast channels, and take `TenantChannel` in their handlers.** Every tenant shares your Reverb server, and a user on one tenant's domain can ask to join another tenant's channel by name. `TenantChannel` refuses that, in the handlers that take it. See [Broadcasting](/guide/broadcasting).
 - **Add `ScopeSessions` to path-identified routes** when each tenant has users of its own. See [Tenant identification](/guide/identification#sessions-with-path-identification).
+- **Claim pending tenants with one conditional update.** `pull_pending` gives each tenant to one sign-up only when your `claim_pending` changes the row just while it's still pending. See [Pending tenants](/guide/tenants#pending-tenants).
 - **Use the database cache store when tenants have users of their own.** Laravel keeps password reset tokens in the cache under the user's ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
 - **Don't copy users between tenants with their password hashes.** Two tenants whose `users` rows are the same, hash and all, share a password, and whoever has it at one can sign in at the other. That's true of any application, and no session check can change it.
-- **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header identification](/guide/identification#a-header-that-names-the-tenant), where the caller names the tenant.
+- **Check that the caller may act for the tenant.** Identification chooses a database. It isn't authorization. This matters most for [header](/guide/identification#a-header-that-names-the-tenant) and [origin](/guide/identification#the-page-that-made-the-request) identification, where the caller names the tenant.
 
 ## Middleware around identification
 

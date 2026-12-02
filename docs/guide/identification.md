@@ -1,6 +1,6 @@
 # Tenant identification
 
-Identification is deciding which tenant a request belongs to. The package installs the middleware for you, and identifies a tenant by its subdomain. A tenant may also have a domain of its own, and API clients may name the tenant in a header.
+Identification is deciding which tenant a request belongs to. The package installs the middleware for you, and identifies a tenant by its subdomain. A tenant may also have a domain of its own, and API clients may name the tenant in a header or by the page they're called from.
 
 ## How a request is identified
 
@@ -104,6 +104,34 @@ The header is read on your `api` routes only. On a `web` route, a browser sends 
 
 ::: danger A header is a claim, not proof
 Anyone can send any header. Identifying the tenant only chooses the database. Your routes still have to check that the caller is allowed to act for that tenant, such as by authenticating a token that belongs to it.
+:::
+
+## The page that made the request
+
+A frontend served from a tenant's domain, such as a single-page app at `acme.com`, can call an API on your central domain without naming the tenant at all. The browser sends the page's address in the `Origin` header, and the package can identify the tenant from it:
+
+```ini
+TENANCY_ORIGIN=true
+```
+
+A request to an `api` route on a central domain from a page at `https://acme.com` then runs as the tenant that owns `acme.com`. The origin's host is matched the way a request's host is: a tenant's subdomain of a central domain, or a [domain of its own](#a-domain-of-the-tenants-own).
+
+| `Origin` | Runs as |
+| --- | --- |
+| `https://acme.example.com`, and `acme` is a tenant | The tenant `acme` |
+| `https://acme.com`, and a tenant owns it | That tenant |
+| A host that's nobody's | Nothing. The response is a `404` |
+| Anything a browser wouldn't send, such as a path or a user name | Nothing. The response is a `404` |
+| A central domain, `null`, or no `Origin` | Central |
+
+With `TENANCY_HEADER` set too, a request may carry both. When both name a tenant, they must name the same one. Otherwise the response is a `404`, so a page on one tenant's domain can't act for another by setting the header. Like the header, the origin is read on your `api` routes only, and never on a `web` route.
+
+Turn it on only when your central API exists to serve tenants' frontends. With it on, any origin that isn't a central domain or a tenant's gets a `404`, even with a valid header: a page on someone else's site, a mobile app's `capacitor://localhost`, and a dev server such as `http://localhost:5173`. Add the hosts your own frontends run on to `TENANCY_CENTRAL_DOMAINS`, or give them to the tenants they belong to.
+
+Each response then carries `Vary: Origin`, and `Vary` with your `TENANCY_HEADER` too, so a cache or CDN in front of your API keeps a copy for each tenant instead of serving one tenant's response to another.
+
+::: danger An origin is a claim, not proof
+A browser can't lie about the page it's on, but any other client can send any `Origin`. As with the header, your routes still have to check that the caller may act for the tenant.
 :::
 
 ## A path that names the tenant

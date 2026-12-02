@@ -39,6 +39,12 @@ pub struct TenancyConfig {
     #[env("TENANCY_SCHEMA_ROLES", default = false)]
     pub schema_roles: bool,
 
+    /// With `database` isolation on MySQL or MariaDB, whether each tenant's connection signs in
+    /// as a user of the tenant's own, which can use the tenant's database and no other. Its
+    /// password is worked out from `APP_KEY`, so nothing has to store it.
+    #[env("TENANCY_DATABASE_USERS", default = false)]
+    pub database_users: bool,
+
     /// How long, in seconds, the tenant a request names is remembered before it's looked up
     /// again. `0`, the default, looks it up on every request.
     #[env("TENANCY_CACHE_SECONDS", default = 0)]
@@ -53,6 +59,12 @@ pub struct TenancyConfig {
     /// central domain on your `api` routes. Without one, headers never identify a tenant.
     #[env("TENANCY_HEADER")]
     pub header: Option<String>,
+
+    /// Whether the `Origin` header names the tenant on your `api` routes, for a frontend on a
+    /// tenant's domain that calls an API on a central domain. The page's host is matched like a
+    /// request's: a tenant's subdomain, or a domain of its own.
+    #[env("TENANCY_ORIGIN", default = false)]
+    pub origin: bool,
 
     /// The most tenants that keep a connection pool at once. Past it, the pool of the tenant that
     /// has gone unused longest, and that nothing is using, is closed, and opens again the next

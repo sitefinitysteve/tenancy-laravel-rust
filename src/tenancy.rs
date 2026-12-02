@@ -3,11 +3,13 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
+use hmac::{Hmac, KeyInit, Mac};
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::container::Inject;
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, Migrations};
+use sha2::Sha256;
 
 use crate::config::TenancyConfig;
 use crate::scope::{Bound, Lease};
@@ -145,6 +147,21 @@ impl Tenancy {
         };
 
         tenant.open()
+    }
+
+    /// The tenant `host` belongs to, by its subdomain or a domain of its own, or a `404`.
+    ///
+    /// A host is a central domain, a tenant's, or nobody's, and nobody's host reaches nothing: it
+    /// never falls through to the central application. Ask about a host only once it's known not
+    /// to be central.
+    pub(crate) async fn find_by_host(&self, host: &str) -> Result<Entry> {
+        match self.subdomain(host) {
+            Some(key) => self.find_or_404(&key).await,
+            None => self
+                .find_by_domain(host)
+                .await?
+                .ok_or_else(|| laravel::abort(404)),
+        }
     }
 
     /// The tenant that owns the domain `host`, when one does and it takes requests.
@@ -429,6 +446,69 @@ impl Tenancy {
         }
     }
 
+    /// With `TENANCY_DATABASE_USERS`, the MySQL user that the tenant's database `database`, on the
+    /// server at `url`, is reached as, and its password. `None` without the setting.
+    ///
+    /// The user is named after the database. Its password is a signature of that name under
+    /// `APP_KEY`, so it's the same every time it's worked out, and nothing has to store it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a server that isn't MySQL or MariaDB, a name longer than a MySQL user
+    /// name may be, or an application without `APP_KEY`.
+    pub(crate) fn database_user(
+        &self,
+        url: &str,
+        database: &str,
+    ) -> Result<Option<(String, String)>> {
+        if !self.config.database_users {
+            return Ok(None);
+        }
+        if !(url.starts_with("mysql:") || url.starts_with("mariadb:")) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`TENANCY_DATABASE_USERS` gives each tenant a MySQL or MariaDB user of its own, and \
+                     the database `{database}` is on another kind of server"
+                ),
+            ));
+        }
+        // MySQL's limit on the length of a user name.
+        if database.len() > 32 {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{database}` is too long to name a MySQL user, which has 32 characters at most: \
+                     shorten `TENANCY_DATABASE_PREFIX`, or the tenant's key"
+                ),
+            ));
+        }
+        let config = laravel::config();
+        let key = config
+            .app
+            .key
+            .as_deref()
+            .filter(|key| !key.is_empty())
+            .ok_or_else(|| {
+                laravel::abort_with(
+                    500,
+                    "`TENANCY_DATABASE_USERS` works out each tenant's password from `APP_KEY`: set it",
+                )
+            })?;
+        let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
+            .map_err(|error| laravel::abort_with(500, error.to_string()))?;
+        mac.update(b"tenancy database user:");
+        mac.update(database.as_bytes());
+        let password = mac
+            .finalize()
+            .into_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+
+        Ok(Some((database.to_owned(), password)))
+    }
+
     /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
     /// database or schema, with a pool of the tenant's own.
     pub(crate) fn connection_config(&self, tenant: &Entry) -> Result<ConnectionConfig> {
@@ -477,6 +557,10 @@ impl Tenancy {
                         ),
                     ));
                 }
+                let url = match self.database_user(self.server_url(tenant)?, &database)? {
+                    Some((user, password)) => with_credentials(&url, &user, &password)?,
+                    None => url,
+                };
                 config.source = Source::Url(url);
 
                 Ok(config)
@@ -672,7 +756,7 @@ pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
 }
 
 /// The host of a URL such as `https://example.com:8000/path`.
-fn host_of(url: &str) -> &str {
+pub(crate) fn host_of(url: &str) -> &str {
     let authority = url.split_once("://").map_or(url, |(_, rest)| rest);
     let authority = authority.split(['/', '?', '#']).next().unwrap_or_default();
     let host = authority
@@ -852,6 +936,20 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         Some(query) => format!("{location}?{query}"),
         None => location,
     })
+}
+
+/// `url`, signing in as `user` with `password` in place of its own credentials.
+pub(crate) fn with_credentials(url: &str, user: &str, password: &str) -> Result<String> {
+    let (scheme, rest) = url
+        .split_once("://")
+        .ok_or_else(|| laravel::abort_with(500, "the central database URL has no scheme"))?;
+    let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let host = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, host)| host);
+
+    Ok(format!("{scheme}://{user}:{password}@{host}{path}"))
 }
 
 /// The PostgreSQL setting that names a connection's tenant to the row-level security policies.

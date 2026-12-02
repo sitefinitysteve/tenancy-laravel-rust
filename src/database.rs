@@ -3,9 +3,9 @@
 use std::sync::PoisonError;
 
 use laravel::Result;
-use laravel::config::database::{ConnectionConfig, Source};
+use laravel::config::database::{ConnectionConfig, Database, Source};
 use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, Driver};
+use laravel::db::{self, AnyConnection, DatabaseManager, Driver};
 
 use crate::framework::Seeder;
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
@@ -27,6 +27,21 @@ impl Tenancy {
         server.max_connections = 1;
 
         db::manager().connect(server)
+    }
+
+    /// A connection to the server at `url`, like [`server`](Self::server), that the application's
+    /// query listeners don't hear, for the statements that set a tenant's password.
+    ///
+    /// MySQL takes no placeholder for a password, so it's written into those statements, and a
+    /// listener that logs SQL would log it. A connection of a manager of its own reports to that
+    /// manager's listeners, of which there are none.
+    fn unheard_server(&self, url: &str) -> Result<(DatabaseManager, AnyConnection)> {
+        let mut server = ConnectionConfig::new(tenant_url(url, "information_schema")?);
+        server.max_connections = 1;
+        let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
+        let connection = manager.connect(server)?;
+
+        Ok((manager, connection))
     }
 
     /// In tests, drops the databases that finished test runs left behind, once.
@@ -169,17 +184,47 @@ impl Tenancy {
             }
         };
 
+        let user = self.database_user(url, &database)?;
         let server = self.server(url, driver)?;
-        // PostgreSQL has no `IF NOT EXISTS` for databases, so look first.
-        let created = if driver == Driver::Postgres && exists(&server, &database).await? {
-            Ok(())
-        } else {
-            match server.query(AssertSqlSafe(sql)).statement().await {
-                // Another worker may have created it since the look.
-                Err(_) if driver == Driver::Postgres && exists(&server, &database).await? => Ok(()),
-                created => created.map(drop),
+        let created = async {
+            // PostgreSQL has no `IF NOT EXISTS` for databases, so look first.
+            if driver != Driver::Postgres || !exists(&server, &database).await? {
+                match server.query(AssertSqlSafe(sql)).statement().await {
+                    // Another worker may have created it since the look.
+                    Err(_) if driver == Driver::Postgres && exists(&server, &database).await? => {}
+                    created => {
+                        created?;
+                    }
+                }
             }
-        };
+            if let Some((user, password)) = user {
+                // The password is set every time, so it follows a new `APP_KEY`.
+                let (_manager, unheard) = self.unheard_server(url)?;
+                let account = format!("{}@'%'", quote(&user, '\''));
+                let quoted = quote(&password, '\'');
+                // MySQL takes no placeholder for a password, so it's written into the statement.
+                // The statement is kept out of any error, which would otherwise show it.
+                for sql in [
+                    format!("CREATE USER IF NOT EXISTS {account} IDENTIFIED BY {quoted}"),
+                    format!("ALTER USER {account} IDENTIFIED BY {quoted}"),
+                ] {
+                    let set = unheard.query(AssertSqlSafe(sql)).statement().await;
+                    if let Err(error) = set {
+                        unheard.close().await;
+                        return Err(without_password(&error, &user, &password));
+                    }
+                }
+                unheard.close().await;
+                let sql = format!(
+                    "GRANT ALL PRIVILEGES ON {}.* TO {account}",
+                    quote(&granted(&server, &database).await, '`')
+                );
+                server.query(AssertSqlSafe(sql)).statement().await?;
+            }
+
+            Ok(())
+        }
+        .await;
         server.close().await;
 
         created
@@ -267,8 +312,18 @@ impl Tenancy {
             }
         };
 
+        let user = self.database_user(server, &database)?;
         let server = self.server(server, driver)?;
-        let dropped = server.query(AssertSqlSafe(sql)).statement().await.map(drop);
+        let dropped = async {
+            server.query(AssertSqlSafe(sql)).statement().await?;
+            if let Some((user, _)) = user {
+                let sql = format!("DROP USER IF EXISTS {}@'%'", quote(&user, '\''));
+                server.query(AssertSqlSafe(sql)).statement().await?;
+            }
+
+            Ok(())
+        }
+        .await;
         server.close().await;
 
         dropped
@@ -297,11 +352,19 @@ impl Tenancy {
                 Driver::MySql | Driver::MariaDb
             );
 
+        // A new database is built from the tenant schema dump, when there is one. Only a database
+        // of the tenant's own: a dump is of a whole database, which a schema can't hold.
+        let dump = match self.isolation()? {
+            Isolation::Database => framework::tenant_dump().await?,
+            _ => None,
+        };
+
         scope::enter(bound, async {
             if !apart {
                 return framework::migrate(
                     db::connection(&connection)?,
                     &self.migrations,
+                    dump.as_ref(),
                     starting,
                 )
                 .await;
@@ -309,12 +372,28 @@ impl Tenancy {
             let mut config = self.connection_config(tenant)?;
             config.max_connections = 1;
             let own = db::manager().connect(config)?;
-            let ran = framework::migrate(own.clone(), &self.migrations, starting).await;
+            let ran =
+                framework::migrate(own.clone(), &self.migrations, dump.as_ref(), starting).await;
             own.close().await;
 
             ran
         })
         .await
+    }
+
+    /// Writes the schema of the tenant's database to `path`, for new tenants' databases to be
+    /// built from.
+    pub(crate) async fn dump(&self, tenant: &Entry, path: &std::path::Path) -> Result<()> {
+        if self.isolation()? != Isolation::Database {
+            return Err(laravel::abort_with(
+                500,
+                "a tenant schema dump is of a whole database, so it needs `TENANCY_ISOLATION=database`",
+            ));
+        }
+        let bound = self.bound(tenant).await?;
+        let connection = db::connection(&bound.connection)?;
+
+        framework::dump(&connection, path).await
     }
 
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
@@ -337,10 +416,72 @@ fn driver_of(url: &str) -> Result<Driver> {
     }
 }
 
+/// The error a statement that set `user`'s password failed with, without the statement, which
+/// holds the password. MySQL's own reason is kept, unless it quotes the password.
+fn without_password(error: &laravel::Error, user: &str, password: &str) -> laravel::Error {
+    let reason = error
+        .chain()
+        .last()
+        .map(ToString::to_string)
+        .filter(|reason| !reason.contains(password))
+        .unwrap_or_else(|| "MySQL refused it".to_owned());
+
+    laravel::abort_with(
+        500,
+        format!(
+            "the MySQL user `{user}` for the tenant's database couldn't be set up ({reason}): \
+             your application's user needs `CREATE USER`, and the `GRANT OPTION`"
+        ),
+    )
+}
+
+/// `database`'s name as a MySQL `GRANT` must write it to mean that database and no other.
+///
+/// MySQL reads `_` in a granted database's name as any one character, so a grant on
+/// `tenant_a_b` would also cover `tenant_a1b`, another tenant's. Escaped, it covers its own. With
+/// MySQL's `partial_revokes` on, names are read as they're written, and nothing is escaped.
+async fn granted(server: &AnyConnection, database: &str) -> String {
+    // MariaDB has no `partial_revokes`, and always reads `_` as a wildcard.
+    let literal = match server
+        .query("SELECT @@GLOBAL.partial_revokes")
+        .select()
+        .await
+    {
+        Ok(rows) => rows
+            .first()
+            .and_then(|row| row.try_get::<i64>(0).ok())
+            .is_some_and(|on| on == 1),
+        Err(_) => false,
+    };
+
+    if literal {
+        database.to_owned()
+    } else {
+        database.replace('_', "\\_")
+    }
+}
+
 async fn exists(server: &AnyConnection, database: &str) -> Result<bool> {
     let name = database.replace('\'', "''");
     let sql = format!("SELECT 1 FROM pg_database WHERE datname = '{name}'");
     let rows = server.query(AssertSqlSafe(sql)).select().await?;
 
     Ok(!rows.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::without_password;
+
+    #[test]
+    fn a_failed_password_statement_doesnt_show_the_password() {
+        let failed = laravel::Error::msg(
+            "1064 (42000): syntax error (SQL: ALTER USER 'tenant_acme'@'%' IDENTIFIED BY 'c0ffee')",
+        );
+
+        let error = without_password(&failed, "tenant_acme", "c0ffee").to_string();
+
+        assert!(!error.contains("c0ffee"), "{error}");
+        assert!(error.contains("tenant_acme"), "{error}");
+    }
 }
