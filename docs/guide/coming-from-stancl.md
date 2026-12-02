@@ -28,6 +28,8 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
 | Maintenance mode | [`Tenantable::is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
 | Pending tenants | [`Tenantable::is_pending`](/guide/tenants#pending-tenants) |
+| `central_connection`, `CentralConnection` | [`TENANCY_CENTRAL_CONNECTION`](/guide/central#a-central-connection-of-its-own) and `#[model(connection = "..")]` |
+| `PreventAccessFromUnwantedDomains` | Built in: the tenant is identified on [every request](/guide/central#where-central-code-runs) |
 | User impersonation | [`tenancy::impersonation`](/guide/impersonation) |
 | Universal routes | A route with neither `RequireTenant` nor `RequireCentral` |
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | The same commands |

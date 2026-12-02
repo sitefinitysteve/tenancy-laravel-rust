@@ -305,29 +305,100 @@ async fn a_body_read_after_the_request_reads_the_tenants_database(
 }
 
 #[laravel::test(app = common::create)]
-async fn middleware_around_identification_are_central(app: Application) -> laravel::Result<()> {
+async fn an_applications_global_middleware_runs_as_the_requests_tenant(
+    app: Application,
+) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let acme = tenant("acme").await?;
     acme.run(async { create!(Project { name: "Rocket" }).await })
         .await?;
     create!(Project { name: "Central" }).await?;
 
-    // Once the rest of the request has returned to a global middleware, the middleware is back on
-    // the central database. It must not also believe it's the tenant.
-    app.get("/projects")
+    let response = app
+        .get("/projects")
         .header("x-audit", "1")
         .for_tenant(&acme)
-        .await
-        .assert_ok()
-        .assert_see("Rocket")
-        .assert_header("x-audit", "key=None connection=central projects=[Central]");
+        .await;
+    response.assert_ok().assert_see("Rocket");
 
-    // The job that middleware dispatched inside `tenancy::central` ran centrally, though the
-    // request's context still named the tenant.
+    // A middleware the application appends runs inside the tenant, before and after the rest of
+    // the request, so what it reads and memoizes is the tenant's.
+    response.assert_header(
+        "x-audit",
+        "key=Some(\"acme\") connection=tenant_acme projects=[Rocket]",
+    );
+    // One it puts ahead of every other runs around identification. Once the rest of the request
+    // has returned to it, it's back on the central database, and doesn't believe it's the tenant.
+    response.assert_header(
+        "x-outermost",
+        "key=None connection=central projects=[Central,ran as central]",
+    );
+
+    // The job the first middleware dispatched inside `tenancy::central` ran centrally, which the
+    // outermost one could already see.
     assert_eq!(names().await?, ["Central", "ran as central"]);
     assert_eq!(acme.run(names()).await?, ["Rocket"]);
 
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_route_in_no_group_still_runs_as_the_hosts_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    create!(Project { name: "Central" }).await?;
+
+    // A route outside the `web` and `api` groups, such as a package's, is on the tenant's domain
+    // all the same. It mustn't run as the central application there.
+    let response = app.get("/ungrouped").for_tenant(&acme).await;
+    response.assert_ok();
+    assert_eq!(
+        response.text(),
+        "key=Some(\"acme\") connection=tenant_acme projects=[Rocket]"
+    );
+    // Nor does a subdomain that isn't a tenant reach it.
+    app.get("/ungrouped")
+        .header("host", "nobody.localhost")
+        .await
+        .assert_not_found();
+
+    let response = app.get("/ungrouped").await;
+    assert_eq!(
+        response.text(),
+        "key=None connection=central projects=[Central]"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_central_session_isnt_taken_at_a_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([("SESSION_DRIVER", "cookie")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let remembered = app.get("/central/remember").await;
+        app.get("/central/recall")
+            .with_cookies_from(&remembered)
+            .await
+            .assert_see("central");
+
+        // A cookie from the central domain, sent to a tenant.
+        let elsewhere = app
+            .get("/recall")
+            .with_cookies_from(&remembered)
+            .for_tenant(&acme)
+            .await;
+        assert_eq!(elsewhere.text(), "");
+
+        Ok(())
+    })
+    .await
 }
 
 async fn a_session_stays_in_its_tenant(driver: &'static str) -> laravel::Result<()> {
@@ -1061,6 +1132,91 @@ async fn schema_tenants_share_a_refreshed_test_database() -> laravel::Result<()>
                 .await?,
             value("select current_database()".to_owned()).await?
         );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test]
+async fn the_central_application_can_live_in_a_schema_of_its_own() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let builder = common::configure()
+        .with_env("TENANCY_SEARCH_PATH", "extensions")
+        .with_config(|config, _| {
+            let central = config.database.connections["central"].clone();
+            config.database.add_connection(
+                "central",
+                central.initialize("SET search_path TO central, extensions"),
+            );
+        });
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        // The schemas come before the migrations that put tables in them, so the database has to
+        // be there first.
+        let laravel::config::database::Source::Url(url) =
+            &laravel::config().database.connections["central"].source
+        else {
+            panic!("the test application's central connection has a URL");
+        };
+        let (server, database) = url.rsplit_once('/').expect("a database in the URL");
+        let postgres = db::manager().connect(laravel::config::database::ConnectionConfig::new(
+            format!("{server}/postgres"),
+        ))?;
+        postgres
+            .query(db::sqlx::AssertSqlSafe(format!(
+                "create database \"{database}\""
+            )))
+            .statement()
+            .await?;
+        postgres.close().await;
+        execute("create schema central").await?;
+        execute("create schema extensions").await?;
+        execute(
+            "create function extensions.shout(text) returns text language sql \
+             as 'select upper($1)'",
+        )
+        .await?;
+        app.command("migrate --force").await.assert_successful();
+        create!(Project { name: "Central" }).await?;
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // The central tables are in `central`, each tenant's in its own, and `public` is empty.
+        assert_eq!(
+            value("select current_schema()".to_owned()).await?,
+            "central"
+        );
+        assert_eq!(names().await?, ["Central"]);
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        let public = value(
+            "select count(*)::text from information_schema.tables where table_schema = 'public'"
+                .to_owned(),
+        )
+        .await?;
+        assert_eq!(public, "0");
+        // A tenant still sees the extensions, and not the central tables.
+        assert_eq!(
+            acme.run(value("select shout('rocket')".to_owned())).await?,
+            "ROCKET"
+        );
+        let tenants = acme.run(async { db::table("tenants").count().await }).await;
+        assert!(tenants.is_err());
+
+        // No tenant can be given the central schema, by whatever name it has.
+        let imposter = create!(Tenant {
+            slug: "imposter",
+            name: "db:central"
+        })
+        .await?;
+        assert!(imposter.create_database().await.is_err());
+        assert!(imposter.drop_database().await.is_err());
+        assert_eq!(names().await?, ["Central"]);
 
         Ok(())
     })

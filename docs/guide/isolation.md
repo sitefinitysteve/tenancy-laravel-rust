@@ -21,6 +21,8 @@ That holds through everything async code does:
 
 **No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, or the name of a database the server keeps for itself, such as `postgres`. A tenant's schema can't be `public`, or a schema on `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant's database all refuse.
 
+**A tenant's domain never runs the central application.** The tenant is identified on every request, whichever group its route is in, or none. For the strictest setup, where work that's lost its tenant reaches no data at all, give central [a connection of its own](/guide/central#a-central-connection-of-its-own).
+
 **A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
 
 **A session stays in the tenant it began in**, with [every session driver](/guide/identification#sessions).
@@ -43,12 +45,12 @@ Laravel Rust has no hook for a package to do these for you. Each one links to th
 
 ## Middleware around identification
 
-Your global middleware run around the middleware that identifies the tenant. Before the request reaches a tenant, and again once the response comes back, they're on the central database, and `tenancy::key()` is `None` there.
+The provider identifies the tenant in your global middleware, after Laravel's own. A global middleware you append runs after it, as the request's tenant, before and after the rest of the request. What it reads, memoizes, and dispatches is the tenant's.
 
-They still share the request's context with the tenant's part of the request, and three things follow:
+A global middleware you `prepend` runs around identification instead. Before the request reaches a tenant, and again once the response comes back, it's on the central database, and `tenancy::key()` is `None` there. It still shares the request's context with the tenant's part of the request, and three things follow:
 
 - **A job dispatched there still carries the request's tenant.** Wrap central work in `tenancy::central(..)`, which leaves the tenant behind entirely.
-- **Memoized values cross over.** A value memoized with `laravel::once`, or read through `laravel::cache::memo()`, before the tenant is identified is served to the tenant's handler, and one memoized by the tenant is served to the middleware afterwards. Don't memoize anything read from the database in a global middleware.
+- **Memoized values cross over.** A value memoized with `laravel::once`, or read through `laravel::cache::memo()`, before the tenant is identified is served to the tenant's handler. Don't read the database in a middleware you put ahead of identification.
 - **Log lines there still name the tenant**, which is what you want from a request log.
 
 ## How it's tested

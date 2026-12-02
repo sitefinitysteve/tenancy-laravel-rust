@@ -59,7 +59,9 @@ impl TenantAware {
     /// Returns an error when the tenant no longer exists, and otherwise whatever `future` returns.
     pub async fn run<T>(future: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
         let Some(key) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
-            return future.await;
+            // Dispatched from the central context, so it's central work, and says so: where
+            // central has a connection of its own, that's the connection it runs on.
+            return scope::central(future).await;
         };
         let tenancy = Tenancy::resolve().await;
         let Some(tenant) = (tenancy.catalog.find)(key.clone()).await? else {

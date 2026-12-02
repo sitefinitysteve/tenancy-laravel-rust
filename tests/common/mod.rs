@@ -113,8 +113,27 @@ pub fn here() -> (Option<String>, String) {
     )
 }
 
+/// A global middleware the application put ahead of every other, so it runs around the middleware
+/// that identifies the tenant. Before and after the rest of the request, it's central.
+#[middleware]
+pub async fn outermost(request: Request, next: Next) -> Response {
+    let audited = request.header("x-audit").is_some();
+    let response = next.run(request).await;
+    if !audited {
+        return response;
+    }
+
+    let (key, connection) = here();
+    let projects = names().await.unwrap_or_default().join(",");
+
+    response.with_header(
+        "x-outermost",
+        format!("key={key:?} connection={connection} projects=[{projects}]"),
+    )
+}
+
 /// A global middleware that works after the rest of the request has returned, as an audit log
-/// would. It runs around the middleware that identifies the tenant.
+/// would. The application appends it, so it runs inside the request's tenant.
 #[middleware]
 pub async fn audit(request: Request, next: Next) -> Response {
     let audited = request.header("x-audit").is_some();
@@ -211,9 +230,22 @@ pub fn configure() -> ApplicationBuilder {
         ])
         .with_migrations(laravel::db::migrations!("tests/database/migrations"))
         .with_routing(|routing, _| {
-            routing.web(routes).api(|route: &mut Router| {
-                route.get("/whoami", whoami);
-            });
+            routing
+                .web(routes)
+                .api(|route: &mut Router| {
+                    route.get("/whoami", whoami);
+                })
+                // In neither group, as a package's routes or a metrics endpoint might be.
+                .routes(|route: &mut Router| {
+                    route.get("/ungrouped", async || -> laravel::Result<String> {
+                        let (key, connection) = here();
+                        let projects = names().await?.join(",");
+
+                        Ok(format!(
+                            "key={key:?} connection={connection} projects=[{projects}]"
+                        ))
+                    });
+                });
         })
         .with_seeders(|seeders, _| {
             seeders.discover(env!("CARGO_CRATE_NAME"));
@@ -223,6 +255,7 @@ pub fn configure() -> ApplicationBuilder {
         })
         .with_middleware(|middleware, _| {
             middleware.append(audit);
+            middleware.prepend(outermost);
         })
         .with_providers(|providers| {
             providers.add(
@@ -336,6 +369,14 @@ fn routes(route: &mut Router) {
         // A central route whose parameter happens to be called `{tenant}`.
         route.get("/central/tenants/{tenant}", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()
+        });
+        route.get("/central/remember", async |session: Session| {
+            session.put("secret", "central");
+
+            "Remembered"
+        });
+        route.get("/central/projects", async || -> laravel::Result<String> {
+            Ok(names().await?.join(","))
         });
         route.get("/central/recall", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()

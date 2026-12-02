@@ -71,6 +71,7 @@ impl Tenancy {
 
     /// Creates the tenant's database, or its schema. One that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<()> {
+        self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         if self.isolation()? == Isolation::Rows {
             // There's nothing to create. What must be true is that row-level security applies
@@ -78,7 +79,6 @@ impl Tenancy {
             return self.bound(tenant).await.map(drop);
         }
         if self.isolation()? == Isolation::Schema {
-            self.find_test_database().await?;
             let central = self.schemas()?;
             let swept = self
                 .sweep
@@ -187,6 +187,7 @@ impl Tenancy {
 
     /// Drops the tenant's database, and closes the application's connections to it first.
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
+        self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         if self.isolation()? == Isolation::Rows {
             let bound = self.bound(tenant).await?;
@@ -197,7 +198,6 @@ impl Tenancy {
         }
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
-            self.find_test_database().await?;
             let central = self.schemas()?;
             let schema = quote(&database, '"');
             let role = format!(

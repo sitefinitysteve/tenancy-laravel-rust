@@ -4053,7 +4053,6 @@ dependencies = [
  "laravel-rust-database",
  "serde",
  "serde_json",
- "thiserror",
  "tracing",
 ]
 

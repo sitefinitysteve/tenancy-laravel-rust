@@ -30,6 +30,7 @@ export default defineConfig({
           { text: 'Tenants', link: '/guide/tenants' },
           { text: 'Shared tables, schemas, or databases', link: '/guide/isolation-modes' },
           { text: 'Running code as a tenant', link: '/guide/running-as-a-tenant' },
+          { text: 'The central application', link: '/guide/central' },
           { text: 'How tenants are kept apart', link: '/guide/isolation' },
           { text: 'User impersonation', link: '/guide/impersonation' },
         ],

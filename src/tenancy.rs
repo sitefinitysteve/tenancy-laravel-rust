@@ -50,6 +50,9 @@ pub struct Tenancy {
     found: Mutex<HashMap<String, (Entry, Instant)>>,
     /// Set once the connections tenants may open have been compared with the server's limit.
     budget_checked: OnceLock<()>,
+    /// The schemas on the central connection's search path, once it has been asked. They hold
+    /// the central application's tables, so none of them can be a tenant's.
+    central_schemas: OnceLock<Vec<String>>,
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
     testing: bool,
@@ -87,6 +90,7 @@ impl Tenancy {
             uses: AtomicU64::new(0),
             found: Mutex::default(),
             budget_checked: OnceLock::new(),
+            central_schemas: OnceLock::new(),
             test_database: OnceLock::new(),
             testing,
             sweep: Mutex::new(sweep),
@@ -232,6 +236,10 @@ impl Tenancy {
                     || name == "information_schema"
                     || name.starts_with("pg_")
                     || self.search_path()?.contains(&name.as_str())
+                    || self
+                        .central_schemas
+                        .get()
+                        .is_some_and(|schemas| schemas.contains(&name))
             }
             _ => {
                 central_database(self.central_url()?) == name
@@ -325,22 +333,35 @@ impl Tenancy {
         }
     }
 
-    /// In a test, finds the database the central connection is really on. A test that uses
-    /// `refresh_database` runs on a numbered copy of the central database, and tenants that share
-    /// the central database have to share that copy.
-    pub(crate) async fn find_test_database(&self) -> Result<()> {
-        if !self.testing
-            || self.isolation()? == Isolation::Database
-            || self.test_database.get().is_some()
-        {
+    /// Learns what only the central database can say, the first time a tenant is about to be
+    /// named: the schemas the central application's own tables are in, and, in a test, the
+    /// database the central connection is really on.
+    ///
+    /// A test that uses `refresh_database` runs on a numbered copy of the central database, and
+    /// tenants that share the central database have to share that copy.
+    pub(crate) async fn prepare(&self) -> Result<()> {
+        if self.isolation()? == Isolation::Database {
             return Ok(());
         }
-        let rows = db::connection(&self.central.0)?
-            .query("select current_database()")
-            .select()
-            .await?;
-        if let Some(row) = rows.first() {
-            let _ = self.test_database.set(row.try_get(0)?);
+        let central = db::connection(&self.central.0)?;
+        if self.isolation()? == Isolation::Schema && self.central_schemas.get().is_none() {
+            // The central connection's own search path: `public`, unless your central tables
+            // live in a schema of their own.
+            let rows = central
+                .query("select unnest(current_schemas(false))::text")
+                .select()
+                .await?;
+            let mut schemas = Vec::new();
+            for row in rows.iter() {
+                schemas.push(row.try_get::<String>(0)?);
+            }
+            let _ = self.central_schemas.set(schemas);
+        }
+        if self.testing && self.test_database.get().is_none() {
+            let rows = central.query("select current_database()").select().await?;
+            if let Some(row) = rows.first() {
+                let _ = self.test_database.set(row.try_get(0)?);
+            }
         }
 
         Ok(())
@@ -440,8 +461,8 @@ impl Tenancy {
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
     async fn bind_entry(&self, tenant: &Entry) -> Result<Bound> {
         let key = &tenant.key;
+        self.prepare().await?;
         let database = self.database(key, tenant.database.as_deref())?;
-        self.find_test_database().await?;
         if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
             // tenant would see every row, so no tenant runs until the role has been checked.

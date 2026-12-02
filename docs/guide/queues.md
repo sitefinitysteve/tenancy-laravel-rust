@@ -33,6 +33,8 @@ impl ExportProjects {
 
 Dispatch it as usual. Inside a tenant's request, or inside `tenant.run(..)`, the job runs as that tenant. Dispatched from the central context, it runs there.
 
+With [a central connection of its own](/guide/central#a-central-connection-of-its-own), a job without `TenantAware` fails instead of running on your central database.
+
 The tenant is looked up again each time the job is attempted. A job for a tenant that has been deleted fails, instead of running against nothing. So does a job whose tenant was deleted and whose key has since been given to another tenant: the job remembers its tenant's primary key, and the new tenant's is different.
 
 ::: danger A job without `TenantAware` runs on your central database

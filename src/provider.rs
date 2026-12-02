@@ -64,7 +64,11 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // Workers look for jobs in the central database, so that's where a tenant's jobs wait,
         // along with its failed jobs and batches. Without this, the database queue would follow
         // the tenant's connection, and store each job where no worker looks.
-        let central = config.database.default.clone();
+        let central = config
+            .section::<TenancyConfig>()
+            .central_connection
+            .clone()
+            .unwrap_or_else(|| config.database.default.clone());
         for connection in config.queue.connections.values_mut() {
             if let QueueConnection::Database(queue) = connection {
                 queue.connection.get_or_insert_with(|| central.clone());
@@ -78,7 +82,11 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
     fn register(&self, app: &mut Registrar) {
         let config = app.config();
-        let name = config.database.default.clone();
+        let name = config
+            .section::<TenancyConfig>()
+            .central_connection
+            .clone()
+            .unwrap_or_else(|| config.database.default.clone());
         let central = config.database.connections.get(&name).cloned();
         let configured = config.section::<TenancyConfig>().database_prefix.clone();
         let mut settings = config.section::<TenancyConfig>().clone();
@@ -90,14 +98,17 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
         app.discover(env!("CARGO_CRATE_NAME"));
 
-        // Ahead of the session, so a tenant's session is read from the tenant's database.
+        // On every request, whichever group its route is in, so that no route on a tenant's
+        // domain runs as the central application. It goes after Laravel's own global middleware,
+        // which reject a host you don't trust before anything is looked up for it, and ahead of
+        // the `web` group, so a tenant's session is read from the tenant's database.
+        app.middleware().append(IdentifyTenant::BY_HOST);
         app.middleware().web(|web| {
-            web.prepend(IdentifyTenant::WEB);
             // After the session starts, so a session can't follow its cookie to another tenant.
             web.append(ScopeSessionsToDomain);
         });
         app.middleware().api(|api| {
-            api.prepend(IdentifyTenant::API);
+            api.prepend(IdentifyTenant::BY_HEADER);
         });
 
         if let Some(central) = central {
@@ -115,7 +126,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let tenancy = app.resolve::<Tenancy>().await.map_err(|_| {
             laravel::abort_with(
                 500,
-                "tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
+                "tenancy needs a central database connection: set `DB_CONNECTION` and `DATABASE_URL`, \
+                 or name a connection your application configures with `TENANCY_CENTRAL_CONNECTION`",
             )
         })?;
         let (central, _) = &tenancy.central;

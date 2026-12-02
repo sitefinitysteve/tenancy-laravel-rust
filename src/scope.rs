@@ -79,9 +79,27 @@ fn held(context: &Context) -> Option<Arc<Bound>> {
     framework::local::<Slot>(context).0.get().cloned()
 }
 
+/// The name of the connection the central application's data is on: the one named by
+/// `TENANCY_CENTRAL_CONNECTION`, or the application's default connection.
+pub(crate) fn central_connection() -> String {
+    let config = laravel::config();
+
+    config
+        .section::<crate::TenancyConfig>()
+        .central_connection
+        .clone()
+        .unwrap_or_else(|| config.database.default.clone())
+}
+
+/// Whether the central connection has a name of its own, which leaves the default connection
+/// for work that's neither a tenant's nor, on purpose, central.
+pub(crate) fn central_is_named() -> bool {
+    central_connection() != laravel::config().database.default
+}
+
 /// Whether queries with no connection of their own go to the central database right now.
 fn on_central() -> bool {
-    db::manager().default_connection_name() == laravel::config().database.default
+    db::manager().default_connection_name() == central_connection()
 }
 
 /// The tenant the current work runs as.
@@ -178,7 +196,9 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
     let connection = bound.connection.clone();
     let _ = framework::local::<Slot>(&fresh).0.set(Arc::new(bound));
 
-    fresh.scope(db::using_connection(connection, future)).await
+    // On the heap, like every future that starts a context: a few of them nested, each holding
+    // the next, would otherwise outgrow a thread's stack.
+    Box::pin(fresh.scope(db::using_connection(connection, future))).await
 }
 
 /// Runs `future` in the central context: on the application's default connection, as no tenant.
@@ -214,7 +234,17 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     hidden.remove(HIDDEN);
     hidden.remove(HIDDEN_ID);
     framework::restore_values(&fresh, logged, hidden);
-    let central = laravel::config().database.default.clone();
+    Box::pin(fresh.scope(db::using_connection(central_connection(), future))).await
+}
 
-    fresh.scope(db::using_connection(central, future)).await
+/// Runs the rest of a request to a central domain on the central connection, when that
+/// connection has a name of its own. A request's context is its own already, so nothing else
+/// about it changes.
+pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
+    db::using_connection(central_connection(), async {
+        let response = next.run(request).await;
+
+        framework::read_body_in_current_context(response)
+    })
+    .await
 }

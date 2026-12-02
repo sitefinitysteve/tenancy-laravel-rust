@@ -47,8 +47,9 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
 
 /// Identifies the request's tenant, and runs the rest of the request as that tenant.
 ///
-/// The provider adds this to the front of the `web` and `api` groups, ahead of the session, so you
-/// don't add it yourself. With `example.com` as a central domain:
+/// The provider adds this to your global middleware, so it runs on every request, whichever
+/// group its route is in, and ahead of the session. You don't add it yourself. With `example.com`
+/// as a central domain:
 ///
 /// - A request to `acme.example.com` runs as the tenant whose key is `acme`. A subdomain that isn't
 ///   a tenant gets a `404`, and never reaches a central route.
@@ -61,15 +62,22 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
 /// - Any other request runs in the central context.
 #[derive(Debug, Clone, Copy)]
 pub struct IdentifyTenant {
-    header: bool,
+    by: By,
+}
+
+/// What a request's tenant is identified by.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum By {
+    Host,
+    Header,
 }
 
 impl IdentifyTenant {
-    /// For the `web` group, where a header never names the tenant.
-    pub(crate) const WEB: Self = Self { header: false };
+    /// For every request: the tenant its host names.
+    pub(crate) const BY_HOST: Self = Self { by: By::Host };
 
-    /// For the `api` group.
-    pub(crate) const API: Self = Self { header: true };
+    /// For the `api` group: the tenant a header names, on a central domain.
+    pub(crate) const BY_HEADER: Self = Self { by: By::Header };
 }
 
 impl Middleware for IdentifyTenant {
@@ -77,26 +85,35 @@ impl Middleware for IdentifyTenant {
         let tenancy = Tenancy::resolve().await;
         // `acme.example.com.` is the same host as `acme.example.com`.
         let host = request.host().trim_end_matches('.').to_ascii_lowercase();
-
         // A central domain is central even when it's also a subdomain of another central domain,
         // so no tenant can take it over by having its first label as a key.
-        let tenant = if tenancy.central_domains().contains(&host) {
-            let header = tenancy.config.header.as_deref().filter(|_| self.header);
+        let central = tenancy.central_domains().contains(&host);
 
-            match header.and_then(|header| request.header(header)) {
-                Some(key) => Some(tenancy.find_or_404(key).await?),
-                None => None,
+        let tenant = match self.by {
+            By::Header => {
+                let header = tenancy.config.header.as_deref().filter(|_| central);
+
+                match header.and_then(|header| request.header(header)) {
+                    Some(key) => Some(tenancy.find_or_404(key).await?),
+                    None => None,
+                }
             }
-        } else if let Some(key) = tenancy.subdomain(&host) {
-            Some(tenancy.find_or_404(&key).await?)
-        } else {
-            tenancy.find_by_domain(&host).await?
-        };
-        let Some(tenant) = tenant else {
-            return Ok(next.run(request).await);
+            By::Host if central => None,
+            By::Host => match tenancy.subdomain(&host) {
+                Some(key) => Some(tenancy.find_or_404(&key).await?),
+                None => tenancy.find_by_domain(&host).await?,
+            },
         };
 
-        scope::bind(tenancy.bound(&tenant).await?, next, request).await
+        match tenant {
+            Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
+            // Where central has a connection of its own, only a request to a central domain is
+            // put on it. Any other host that names no tenant stays on the default connection.
+            None if self.by == By::Host && central && scope::central_is_named() => {
+                Ok(scope::bind_central(next, request).await)
+            }
+            None => Ok(next.run(request).await),
+        }
     }
 }
 

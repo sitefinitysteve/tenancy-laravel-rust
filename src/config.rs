@@ -14,6 +14,13 @@ pub struct TenancyConfig {
     #[env("TENANCY_ISOLATION", default = "database")]
     pub isolation: String,
 
+    /// The connection your central application's data is on, when it isn't your default
+    /// connection. With one named, your default connection can point nowhere, so that a query
+    /// with neither a tenant nor [`tenancy::central`](crate::central) around it fails instead of
+    /// reading central data.
+    #[env("TENANCY_CENTRAL_CONNECTION")]
+    pub central_connection: Option<String>,
+
     /// What a tenant's database or schema name starts with. The tenant's key follows it.
     #[env("TENANCY_DATABASE_PREFIX", default = "tenant_")]
     pub database_prefix: String,

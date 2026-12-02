@@ -27,7 +27,11 @@ Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy needs 
 
 ## Where identification runs
 
-The provider adds `IdentifyTenant` to the front of the `web` and `api` middleware groups. It has to be first: the `web` group starts the session, and with the database session driver, a tenant's session belongs in the tenant's database.
+The provider adds `IdentifyTenant` to your global middleware, so it runs on every request: the routes in your `web` and `api` groups, a package's routes, and routes in no group. No route on a tenant's domain runs as the [central application](/guide/central).
+
+It runs after Laravel's own global middleware, which reject a host you don't trust before anything is looked up for it, and ahead of the `web` group, which starts the session. With the database session driver, a tenant's session belongs in the tenant's database.
+
+Global middleware you append yourself run after it, as the request's tenant. Ones you `prepend` run around it, in the central context.
 
 ## Remembering the tenant
 
