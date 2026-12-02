@@ -11,8 +11,12 @@ export default defineConfig({
     search: { provider: 'local' },
     nav: [
       { text: 'Laravel Rust', link: 'https://laravel.com/rust/docs' },
-      { text: 'Tenancy for Laravel (PHP)', link: 'https://tenancyforlaravel.com' },
     ],
+    socialLinks: [{ icon: 'github', link: 'https://github.com/sitefinitysteve/tenancy-laravel-rust' }],
+    editLink: {
+      pattern: 'https://github.com/sitefinitysteve/tenancy-laravel-rust/edit/main/docs/:path',
+      text: 'Edit this page on GitHub',
+    },
     sidebar: [
       // Groups and order follow Tenancy for Laravel's v3 docs, so the sidebar feels familiar.
       {
