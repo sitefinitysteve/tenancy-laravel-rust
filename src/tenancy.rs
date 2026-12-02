@@ -163,6 +163,9 @@ impl Tenancy {
 
     /// The tenant a request named with `name` within the last `TENANCY_CACHE_SECONDS`.
     fn remembered(&self, name: &str) -> Option<Entry> {
+        if self.config.cache_seconds == 0 {
+            return None;
+        }
         let lifetime = Duration::from_secs(self.config.cache_seconds);
         let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
 
@@ -180,6 +183,10 @@ impl Tenancy {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         // Requests can name any number of hosts, so what's out of date goes before more comes in.
         found.retain(|_, (_, at)| at.elapsed() < lifetime);
+        // Any host can be asked for, so there's a limit to how many are remembered at once.
+        if found.len() >= REMEMBERED {
+            found.clear();
+        }
         found.insert(name.to_owned(), (tenant.clone(), Instant::now()));
     }
 
@@ -221,9 +228,15 @@ impl Tenancy {
         // the name, so none of them can be pointed at the central application's own data.
         let reserved = match self.isolation()? {
             Isolation::Schema => {
-                name == "public" || name == "information_schema" || name.starts_with("pg_")
+                name == "public"
+                    || name == "information_schema"
+                    || name.starts_with("pg_")
+                    || self.search_path()?.contains(&name.as_str())
             }
-            _ => central_database(self.central_url()?) == name,
+            _ => {
+                central_database(self.central_url()?) == name
+                    || SYSTEM_DATABASES.contains(&name.as_str())
+            }
         };
         if reserved {
             return Err(laravel::abort_with(
@@ -312,6 +325,27 @@ impl Tenancy {
         }
     }
 
+    /// In a test, finds the database the central connection is really on. A test that uses
+    /// `refresh_database` runs on a numbered copy of the central database, and tenants that share
+    /// the central database have to share that copy.
+    pub(crate) async fn find_test_database(&self) -> Result<()> {
+        if !self.testing
+            || self.isolation()? == Isolation::Database
+            || self.test_database.get().is_some()
+        {
+            return Ok(());
+        }
+        let rows = db::connection(&self.central.0)?
+            .query("select current_database()")
+            .select()
+            .await?;
+        if let Some(row) = rows.first() {
+            let _ = self.test_database.set(row.try_get(0)?);
+        }
+
+        Ok(())
+    }
+
     /// The central connection's settings, for the tenants that share its database. In a test, they
     /// point at the copy of the database the test runs on.
     pub(crate) fn shared_database(&self) -> Result<ConnectionConfig> {
@@ -386,19 +420,41 @@ impl Tenancy {
         }
     }
 
+    /// The tenant's binding, with its connection registered.
+    ///
+    /// The work of making one is kept on the heap. It would otherwise be part of every future
+    /// that runs as a tenant, and futures that nest a few tenants deep outgrow a thread's stack.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant's key or database name isn't one a tenant may have.
+    pub(crate) async fn bound(&self, tenant: &Entry) -> Result<Bound> {
+        Box::pin(self.bind_entry(tenant)).await
+    }
+
     /// The tenant's binding, with its connection registered. The connection opens on its first
     /// query, and closes again once it's idle.
     ///
     /// # Errors
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
-    pub(crate) async fn bind_entry(&self, tenant: &Entry) -> Result<Bound> {
+    async fn bind_entry(&self, tenant: &Entry) -> Result<Bound> {
         let key = &tenant.key;
         let database = self.database(key, tenant.database.as_deref())?;
+        self.find_test_database().await?;
         if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
             // tenant would see every row, so no tenant runs until the role has been checked.
-            crate::rows::check_role(&db::connection(&self.central.0)?).await?;
+            // Checked on the credentials tenants' connections use: the central connection's own,
+            // and never a read replica's, which may sign in as someone else.
+            let mut config = self.shared_database()?;
+            config.max_connections = 1;
+            config.read = None;
+            config.write = None;
+            let connection = db::manager().connect(config)?;
+            let checked = crate::rows::check_role(&connection).await;
+            connection.close().await;
+            checked?;
             let _ = self.role_checked.set(());
         }
         let connection = format!("tenant_{key}");
@@ -415,20 +471,6 @@ impl Tenancy {
                 ),
             ));
         }
-        if self.testing
-            && self.isolation()? != Isolation::Database
-            && self.test_database.get().is_none()
-        {
-            // A test that uses `refresh_database` runs on a numbered copy of the central
-            // database. Tenants that share the central database have to share that copy.
-            let rows = db::connection(&self.central.0)?
-                .query("select current_database()")
-                .select()
-                .await?;
-            if let Some(row) = rows.first() {
-                let _ = self.test_database.set(row.try_get(0)?);
-            }
-        }
         if self.budget_checked.set(()).is_ok() {
             self.warn_when_over_budget().await;
         }
@@ -439,7 +481,9 @@ impl Tenancy {
             .unwrap_or_else(PoisonError::into_inner);
         // A tenant whose database has moved since it was last seen connects to the new one.
         if connected.get(&connection).map(|open| &open.place) != Some(&place) {
-            self.make_room(&mut connected);
+            if !connected.contains_key(&connection) {
+                self.make_room(&mut connected);
+            }
             db::manager().add_connection(&connection, self.connection_config(tenant)?);
             let leased = connected
                 .remove(&connection)
@@ -533,15 +577,20 @@ impl Tenancy {
     /// Forgets the tenant's connection and closes its pool, as after its database is dropped.
     pub(crate) fn disconnect(&self, key: &str) {
         let connection = format!("tenant_{key}");
-        if self
+        // Held until the framework has forgotten the connection too, so a tenant that's bound
+        // meanwhile can't be left registered here and missing there.
+        let mut connected = self
             .connected
             .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&connection)
-            .is_some()
-        {
+            .unwrap_or_else(PoisonError::into_inner);
+        if connected.remove(&connection).is_some() {
             db::manager().remove_connection(&connection);
         }
+        drop(connected);
+        self.found
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|_, (tenant, _)| tenant.key != key);
     }
 }
 
@@ -615,15 +664,52 @@ pub(crate) fn is_database(name: &str) -> bool {
 /// SQLite file's extension.
 pub(crate) fn central_database(url: &str) -> String {
     let location = url.split(['?', '#']).next().unwrap_or_default();
-    let name = location
-        .trim_end_matches('/')
-        .rsplit(['/', ':'])
-        .next()
-        .unwrap_or_default();
-    let name = name.strip_suffix(".sqlite").unwrap_or(name);
+    if location.starts_with("sqlite") {
+        let file = location
+            .rsplit(['/', ':'])
+            .next()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
 
-    name.to_ascii_lowercase()
+        return [".sqlite3", ".sqlite", ".db"]
+            .into_iter()
+            .find_map(|extension| file.strip_suffix(extension))
+            .unwrap_or(&file)
+            .to_owned();
+    }
+
+    let rest = location
+        .split_once("://")
+        .map_or(location, |(_, rest)| rest);
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let database = path.trim_matches('/');
+    if !database.is_empty() {
+        return database.to_ascii_lowercase();
+    }
+
+    // A URL with no database, such as `postgres://app@host:5432`, connects to the database named
+    // after its user.
+    let user = authority.rsplit_once('@').map_or("", |(user, _)| user);
+
+    user.split(':')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
+
+/// The most tenants a process remembers at once, for `TENANCY_CACHE_SECONDS`.
+const REMEMBERED: usize = 10_000;
+
+/// The databases every server has for itself, which no tenant can be given.
+const SYSTEM_DATABASES: [&str; 7] = [
+    "postgres",
+    "template0",
+    "template1",
+    "mysql",
+    "information_schema",
+    "performance_schema",
+    "sys",
+];
 
 /// The central connection's URL, pointed at the database `database` instead.
 ///
@@ -736,6 +822,11 @@ mod tests {
             "postgres://user:secret@localhost:5432/central",
             "postgres://user:secret@localhost/central/",
             "mysql://root@127.0.0.1:3306/CENTRAL?ssl-mode=disabled",
+            "sqlite:///var/data/central.SQLITE?mode=rwc",
+            "sqlite:central.db",
+            // With no database named, PostgreSQL uses the one named after the user.
+            "postgres://central:secret@127.0.0.1:5433",
+            "postgres://central@localhost",
         ] {
             assert_eq!(central_database(url), "central", "{url}");
         }

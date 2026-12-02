@@ -43,7 +43,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
 
 These migrations are your application's ordinary ones, run with `migrate`. There's no `database/migrations/tenant` directory, and `tenants:migrate` has nothing to do. Don't pass `.migrations(..)` to the provider.
 
-`tenant.create_database()` creates nothing here. It checks the tenant's key, and that row-level security applies. `tenant.drop_database()` deletes the tenant's rows from every table that belongs to tenants, in an order that respects the foreign keys between them.
+`tenant.create_database()` creates nothing here. It checks the tenant's key, and that row-level security applies. `tenant.drop_database()` deletes the tenant's rows from every table that belongs to tenants, in an order that respects the foreign keys between them, and in one transaction: either all of the tenant's rows go, or none do.
 
 ### Reading across tenants
 
@@ -59,9 +59,21 @@ To write one tenant's rows from the central context, use `tenant.run(..)`.
 PostgreSQL doesn't apply row-level security to a superuser, or to a role with `BYPASSRLS`. With either as your default connection's role, every tenant would see every row. The package checks the role before any tenant runs and refuses with an error, so this fails loudly. Give your application a role of its own, as you would in production anyway.
 :::
 
+### What row-level security doesn't cover
+
+The policy applies to reading and writing rows through ordinary queries, which is everything your models and query builder do. PostgreSQL leaves some things outside it:
+
+- **`TRUNCATE`** empties a table for every tenant. Never run it on a tenants' table as a tenant.
+- **The setting can be changed by SQL.** A statement that runs `set_config('tenancy.tenant', ..)` speaks for another tenant from then on. Your code never does this, so it's a matter of SQL injection: a tenant that can run SQL of its choosing isn't held by this mode.
+- **Tables that don't belong to tenants are everyone's.** Your `tenants` table, the queue's tables, the `cache` table, and any table you haven't passed to `belongs_to_tenant` are readable in every tenant's context.
+- **A view owned by a superuser** shows every tenant's rows. Create views as your application's role, or with `security_invoker = true`.
+- **Sequences are shared**, so one tenant's IDs reveal roughly how many rows all tenants have created.
+
+When a tenant must be held even against SQL of its own choosing, give each tenant a database.
+
 ### Unique values
 
-A unique index made with the table allows each value once across every tenant, and its error tells one tenant that another has the value. `belongs_to_tenant` refuses a table that has one. Leave `unique()` out of the table, and add the index afterwards with `tenancy::rows::unique`, which makes the values unique within each tenant:
+A unique index made with the table allows each value once across every tenant, and its error tells one tenant that another has the value. `belongs_to_tenant` refuses a table that has one. The same goes for an exclusion constraint, and for a primary key on anything but `id`: give the table an `id`, and make the natural key unique within each tenant. Leave `unique()` out of the table, and add the index afterwards with `tenancy::rows::unique`, which makes the values unique within each tenant:
 
 ```rust
 tx.schema()
@@ -78,7 +90,7 @@ tenancy::rows::unique(tx, "users", &["email"]).await
 
 ### Foreign keys
 
-PostgreSQL doesn't apply row-level security when it checks a foreign key. A plain foreign key from `tasks.project_id` to `projects.id` would let one tenant's task point at another tenant's project. `belongs_to_tenant` refuses a table that has one to a tenants' table. Leave the constraint out of the table, and add it afterwards with `tenancy::rows::foreign_key`, which ties the row to a row of the same tenant:
+PostgreSQL doesn't apply row-level security when it checks a foreign key. A plain foreign key from `tasks.project_id` to `projects.id` would let one tenant's task point at another tenant's project. `belongs_to_tenant` refuses a table that has one to a tenants' table, to itself, or from a tenants' table. Leave the constraint out of the table, and add it afterwards with `tenancy::rows::foreign_key`, which ties the row to a row of the same tenant:
 
 ```rust
 tenancy::belongs_to_tenant(tx, "tasks").await?;
@@ -126,7 +138,8 @@ TENANCY_SCHEMA_ROLES=true
 
 `tenant.create_database()` then creates a role named after the schema, makes it the schema's owner, and lets it use the schemas of `TENANCY_SEARCH_PATH`. The tenant's connections run as that role, which can't use another tenant's schema or your central tables. `tenant.drop_database()` drops the role with the schema.
 
-- Your application's role needs `CREATEROLE`.
+- Your application's role needs `CREATEROLE`, and has to own the schemas of `TENANCY_SEARCH_PATH`, so that it can let each tenant's role into them.
+- Every role can use the `public` schema and call its functions unless you say otherwise. To close that too, run `REVOKE ALL ON SCHEMA public FROM PUBLIC`.
 - Turn it on before you create tenants. A schema made without it stays owned by your application's role.
 - It stops mistakes, and SQL injection that can only read or write rows. Injected SQL that can run any statement can run `RESET ROLE`, so it isn't a substitute for a separate database per tenant.
 

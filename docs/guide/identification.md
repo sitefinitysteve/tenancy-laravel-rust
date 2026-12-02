@@ -48,6 +48,8 @@ A session belongs to the tenant it began in. That holds whichever session driver
 
 The provider installs that check in the `web` group. There's nothing to add.
 
+A request that only reads goes on with the new, empty session, as a guest. A request that changes something, such as a `POST`, is refused with a `419`, the way a request with a stale forgery token is: it was written for the session it came with.
+
 ## Tenant routes and central routes
 
 Identification alone doesn't stop a tenant's subdomain from serving your central pages, or your central domain from serving a tenant's. Say which is which with route middleware:
@@ -136,4 +138,4 @@ route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).grou
 });
 ```
 
-Such a session is also refused on every route whose `{tenant}` parameter isn't its tenant, which includes your central routes. Keep the name `{tenant}` for the routes this middleware identifies, and call the parameter something else on central routes, such as `/admin/tenants/{account}`.
+Such a session is also refused on every route whose `{tenant}` parameter isn't its tenant, and on every route behind `RequireCentral`. Put your central routes behind `RequireCentral` when you scope sessions this way. A central route without it, whose own parameter happens to be called `{tenant}`, as `route.resource("tenants", ..)` makes it, would take the session of the tenant it names.

@@ -75,9 +75,10 @@ impl Tenancy {
         if self.isolation()? == Isolation::Rows {
             // There's nothing to create. What must be true is that row-level security applies
             // to the role the application connects as.
-            return self.bind_entry(tenant).await.map(drop);
+            return self.bound(tenant).await.map(drop);
         }
         if self.isolation()? == Isolation::Schema {
+            self.find_test_database().await?;
             let central = self.schemas()?;
             let swept = self
                 .sweep
@@ -109,17 +110,26 @@ impl Tenancy {
                     statements.push(format!(
                         "CREATE SCHEMA IF NOT EXISTS {schema} AUTHORIZATION {schema}"
                     ));
-                    for extra in self.search_path()? {
-                        statements.push(format!(
-                            "GRANT USAGE ON SCHEMA {} TO {schema}",
-                            quote(extra, '"')
-                        ));
-                    }
                 } else {
                     statements.push(format!("CREATE SCHEMA IF NOT EXISTS {schema}"));
                 }
                 for sql in statements {
                     central.query(AssertSqlSafe(sql)).statement().await?;
+                }
+                if self.config.schema_roles {
+                    for extra in self.search_path()? {
+                        let sql = format!("GRANT USAGE ON SCHEMA {} TO {schema}", quote(extra, '"'));
+                        central
+                            .query(AssertSqlSafe(sql))
+                            .statement()
+                            .await
+                            .map_err(|error| {
+                                error.context(format!(
+                                    "the tenant's role couldn't be let into the schema `{extra}` of \
+                                     `TENANCY_SEARCH_PATH`: your application's role must own that schema"
+                                ))
+                            })?;
+                    }
                 }
 
                 Ok(())
@@ -179,7 +189,7 @@ impl Tenancy {
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         if self.isolation()? == Isolation::Rows {
-            let bound = self.bind_entry(tenant).await?;
+            let bound = self.bound(tenant).await?;
             let deleted = scope::enter(bound, rows::delete_all()).await;
             self.disconnect(&tenant.key);
 
@@ -187,19 +197,33 @@ impl Tenancy {
         }
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
+            self.find_test_database().await?;
             let central = self.schemas()?;
             let schema = quote(&database, '"');
-            let mut statements = vec![format!("DROP SCHEMA IF EXISTS {schema} CASCADE")];
-            if self.config.schema_roles {
-                // What the role was granted elsewhere goes first, or PostgreSQL keeps the role.
-                for extra in self.search_path()? {
-                    statements.push(format!(
-                        "REVOKE ALL ON SCHEMA {} FROM {schema}",
-                        quote(extra, '"')
-                    ));
-                }
-                statements.push(format!("DROP ROLE IF EXISTS {schema}"));
-            }
+            let role = format!(
+                "SELECT 1 FROM pg_roles WHERE rolname = {}",
+                quote(&database, '\'')
+            );
+            let has_role = self.config.schema_roles
+                && !central
+                    .query(AssertSqlSafe(role))
+                    .select()
+                    .await?
+                    .is_empty();
+            let statements = if has_role {
+                // As the tenant's own role, which owns the schema and everything in it, so this
+                // works whether or not the application's role inherits what its roles may do.
+                vec![
+                    format!("SET ROLE {schema}"),
+                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
+                    // What the role was granted elsewhere goes too, or PostgreSQL keeps the role.
+                    format!("DROP OWNED BY {schema}"),
+                    "RESET ROLE".to_owned(),
+                    format!("DROP ROLE IF EXISTS {schema}"),
+                ]
+            } else {
+                vec![format!("DROP SCHEMA IF EXISTS {schema} CASCADE")]
+            };
             let dropped = async {
                 for sql in statements {
                     central.query(AssertSqlSafe(sql)).statement().await?;
@@ -261,7 +285,7 @@ impl Tenancy {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(0);
         }
-        let bound = self.bind_entry(tenant).await?;
+        let bound = self.bound(tenant).await?;
         let connection = bound.connection.clone();
 
         scope::enter(bound, async {
@@ -272,7 +296,7 @@ impl Tenancy {
 
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
-        scope::enter(self.bind_entry(tenant).await?, framework::seed(seeder)).await
+        scope::enter(self.bound(tenant).await?, framework::seed(seeder)).await
     }
 }
 

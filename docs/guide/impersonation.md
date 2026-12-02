@@ -1,4 +1,4 @@
-# Impersonating a tenant's user
+# User impersonation
 
 Support work often means seeing what a customer sees. From an admin screen on your central domain, you can sign in to a tenant as one of its users.
 

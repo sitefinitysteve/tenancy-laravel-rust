@@ -177,6 +177,29 @@ pub fn configure_with<const N: usize>(envs: [(&'static str, &'static str); N]) -
         .create()
 }
 
+/// As [`create`], on a server, with Laravel's `refresh_database`.
+pub fn configure_refreshed() -> Application {
+    static TESTS: AtomicU32 = AtomicU32::new(0);
+
+    let server = std::env::var("TENANCY_TEST_SERVER").expect("a test server");
+    let name = format!(
+        "tenancy_central_{}_r{}",
+        std::process::id(),
+        TESTS.fetch_add(1, Ordering::Relaxed)
+    );
+    let isolation =
+        std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_else(|_| "database".to_owned());
+
+    configure()
+        .with_env("TENANCY_ISOLATION", isolation)
+        .with_env(
+            "DATABASE_URL",
+            format!("{}/{name}", server.trim_end_matches('/')),
+        )
+        .refresh_database()
+        .create()
+}
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
@@ -309,6 +332,10 @@ fn routes(route: &mut Router) {
     });
     route.middleware(RequireCentral).group(|route| {
         route.get("/pricing", async || "Pricing");
+        // A central route whose parameter happens to be called `{tenant}`.
+        route.get("/central/tenants/{tenant}", async |session: Session| {
+            session.get::<String>("secret").unwrap_or_default()
+        });
         route.get("/central/recall", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()
         });

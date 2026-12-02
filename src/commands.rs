@@ -17,8 +17,11 @@ async fn selected(tenancy: &Tenancy, keys: &[String]) -> laravel::Result<Vec<Ent
         return (tenancy.catalog.all)().await;
     }
 
-    let mut tenants = Vec::new();
+    let mut tenants: Vec<Entry> = Vec::new();
     for key in keys {
+        if tenants.iter().any(|tenant| tenant.key == *key) {
+            continue;
+        }
         let tenant = (tenancy.catalog.find)(key.clone())
             .await?
             .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;

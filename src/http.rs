@@ -96,7 +96,7 @@ impl Middleware for IdentifyTenant {
             return Ok(next.run(request).await);
         };
 
-        scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await
+        scope::bind(tenancy.bound(&tenant).await?, next, request).await
     }
 }
 
@@ -129,7 +129,7 @@ impl Middleware for IdentifyTenantByPath {
             .ok_or_else(|| laravel::abort(404))?;
         let tenant = tenancy.find_or_404(&key).await?;
 
-        scope::bind(tenancy.bind_entry(&tenant).await?, next, request).await
+        scope::bind(tenancy.bound(&tenant).await?, next, request).await
     }
 }
 
@@ -168,6 +168,13 @@ pub struct RequireCentral;
 impl Middleware for RequireCentral {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         laravel::abort_unless(scope::current().is_none(), 404)?;
+        // A session kept under a tenant's path, with [`ScopeSessions`], has no business here,
+        // whatever the route's parameters are called.
+        if let Ok(session) = request.session()
+            && session.exists(PATH_OWNER)
+        {
+            replace_session(&request)?;
+        }
 
         Ok(next.run(request).await)
     }
@@ -179,8 +186,17 @@ const HOST_OWNER: &str = "_tenant";
 /// The session value that names the tenant whose path the session began under.
 const PATH_OWNER: &str = "_tenant_path";
 
-/// The session value every session has, which says nothing about where it began.
-const TOKEN: &str = "_token";
+/// Replaces the request's session, which began somewhere else, with a new, empty one.
+///
+/// A request that only reads goes on as a guest. One that changes something was written for the
+/// session it came with, forgery token and all, so it's refused, the way a request with a stale
+/// token is.
+fn replace_session(request: &Request) -> laravel::Result<()> {
+    request.session()?.invalidate()?;
+    let reads = matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
+
+    laravel::abort_unless(reads, 419)
+}
 
 /// Starts a new, empty session when the request's session belongs to another tenant than `owner`
 /// names, and names the current tenant there.
@@ -190,9 +206,14 @@ fn scope_session(request: &Request, owner: &str) -> laravel::Result<()> {
     };
     let tenant = scope::key();
     if session.get::<String>(owner) != tenant {
-        // A session that holds nothing yet has nothing to keep from anyone.
-        if session.all().keys().any(|key| key != TOKEN) {
-            session.invalidate()?;
+        // A session that holds only what every new session has keeps nothing from anyone. A
+        // sign-in is kept under `_auth`, so it counts as something.
+        let held = session
+            .all()
+            .keys()
+            .any(|key| !matches!(key.as_str(), "_token" | "_flash" | "_previous"));
+        if held {
+            replace_session(request)?;
         }
         if let Some(tenant) = &tenant {
             session.put(owner, tenant);
@@ -227,7 +248,7 @@ impl Middleware for ScopeSessionsToDomain {
                 .current_route()
                 .and_then(|route| route.param("tenant").map(str::to_owned));
             if named.as_deref() != Some(owner.as_str()) {
-                session.invalidate()?;
+                replace_session(&request)?;
             }
         }
 

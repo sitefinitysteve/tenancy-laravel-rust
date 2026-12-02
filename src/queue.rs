@@ -1,7 +1,7 @@
 //! Running queued jobs as the tenant that dispatched them.
 
 use laravel::event::{Event, listener};
-use laravel::queue::events::JobProcessed;
+use laravel::queue::events::{JobOutcome, JobProcessed};
 use laravel::queue::{Attempt, Middleware, Next};
 
 use crate::scope;
@@ -82,7 +82,7 @@ impl TenantAware {
             ));
         }
 
-        scope::enter(tenancy.bind_entry(&tenant).await?, future).await
+        scope::enter(tenancy.bound(&tenant).await?, future).await
     }
 }
 
@@ -108,7 +108,14 @@ pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcess
     let Some(tenant) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
         return;
     };
-    if laravel::context::get_hidden::<String>(RAN).as_deref() != Some(event.job.name.as_str()) {
+    // A job the worker set aside without running, such as a debounced one, did nothing anywhere.
+    let ran = matches!(
+        event.outcome,
+        JobOutcome::Succeeded | JobOutcome::Failed | JobOutcome::Retrying | JobOutcome::Released
+    );
+    if ran
+        && laravel::context::get_hidden::<String>(RAN).as_deref() != Some(event.job.name.as_str())
+    {
         tracing::warn!(
             job = %event.job.name,
             %tenant,

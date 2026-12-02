@@ -4,7 +4,11 @@ Whether tenants share cached values depends on where your cache keeps them.
 
 ## The database store
 
-With `CACHE_STORE=database`, there's nothing to do. The store keeps its values in the `cache` table of the default connection, and inside a tenant's request, that's the tenant's database. Each tenant has a cache of its own, and so does the central application.
+With `CACHE_STORE=database`, and a database or a schema for each tenant, there's nothing to do. The store keeps its values in the `cache` table of the default connection, and inside a tenant's request, that's the tenant's database or schema. Each tenant has a cache of its own, and so does the central application.
+
+::: warning With shared tables, the database store is shared too
+With `TENANCY_ISOLATION=rows`, every tenant uses your central database, so they use one `cache` table. Treat it as a [store every tenant shares](#stores-every-tenant-shares), and name the tenant in your keys.
+:::
 
 Add the cache tables to your tenant migrations, the same way your application's own migration does:
 

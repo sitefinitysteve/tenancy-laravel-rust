@@ -4,7 +4,7 @@ This page says what the package guarantees, what it leaves to you, and how each 
 
 ## What's guaranteed
 
-Everything here holds whichever way you [keep tenants' data apart](/guide/isolation-modes): shared tables, a schema each, or a database each.
+This page holds whichever way you [keep tenants' data apart](/guide/isolation-modes): shared tables, a schema each, or a database each. Shared tables and schemas each have limits of their own, which that page lists.
 
 **A piece of work runs as one tenant, from start to finish.** A request, a job, or a `run` block is bound to its tenant once and never changes. Running as another tenant starts a separate piece of work instead of switching the current one, so two tenants' work can run at the same moment, on the same thread, without seeing each other.
 
@@ -19,7 +19,7 @@ That holds through everything async code does:
 
 **Work with no tenant doesn't guess.** A task started with a bare `tokio::spawn` leaves the application behind, and the tenant with it. A query there panics. It never falls back to the central database. `tenancy::cache::key` and `tenancy::storage::path` panic there too, where they would otherwise return a name every tenant shares. `tenancy::key()` and `Tenant::current()` only answer a question, so there they answer `None`.
 
-**No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, and a tenant's schema can't be `public`. Creating, connecting to, and dropping a tenant's database all refuse.
+**No tenant can be pointed at the central application's data.** A tenant's database can't have the central database's name, however it's capitalized, or the name of a database the server keeps for itself, such as `postgres`. A tenant's schema can't be `public`, or a schema on `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant's database all refuse.
 
 **A request reaches a tenant only by naming it exactly.** A subdomain that isn't a tenant gets a `404`. A key with a capital letter, a space, or a slash gets a `404` without a query. A central domain is always central, whichever tenants exist.
 

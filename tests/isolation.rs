@@ -429,13 +429,12 @@ async fn a_session_can_be_kept_in_the_tenant_its_path_names(
         .with_cookies_from(&remembered)
         .await;
     assert_eq!(elsewhere.text(), "");
-    // Nor does it follow its cookie to a central route.
-    let central = app
-        .get("/central/recall")
-        .with_cookies_from(&remembered)
-        .await;
-    central.assert_ok();
-    assert_eq!(central.text(), "");
+    // Nor does it follow its cookie to a central route, whatever the route's parameter is called.
+    for route in ["/central/recall", "/central/tenants/acme"] {
+        let central = app.get(route).with_cookies_from(&remembered).await;
+        central.assert_ok();
+        assert_eq!(central.text(), "");
+    }
 
     Ok(())
 }
@@ -677,33 +676,49 @@ async fn a_host_with_a_trailing_dot_is_the_same_host(app: Application) -> larave
 
 #[laravel::test(app = common::create)]
 async fn no_tenant_can_be_given_the_central_database(app: Application) -> laravel::Result<()> {
-    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
-        // The harness names the central database after the test run there.
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation != "database") {
         return Ok(());
     }
     app.command("migrate --force").await.assert_successful();
     create!(Project { name: "Central" }).await?;
+    // On a server, the harness names the central database after the test run.
+    let central = match std::env::var("TENANCY_TEST_SERVER") {
+        Ok(server) if server.starts_with("postgres") => {
+            value("select current_database()".to_owned()).await?
+        }
+        Ok(_) => value("select database()".to_owned()).await?,
+        Err(_) => "central".to_owned(),
+    };
 
-    for (number, database) in ["db:central", "db:Central", "db:CENTRAL"]
-        .into_iter()
-        .enumerate()
-    {
+    // The central database under any spelling, and the databases a server keeps for itself.
+    let names = [
+        central.clone(),
+        central.to_uppercase(),
+        "postgres".to_owned(),
+        "template1".to_owned(),
+        "mysql".to_owned(),
+        "information_schema".to_owned(),
+    ];
+    for (number, database) in names.into_iter().enumerate() {
         let imposter = create!(Tenant {
             slug: format!("imposter{number}"),
-            name: database
+            name: format!("db:{database}")
         })
         .await?;
 
-        assert!(imposter.create_database().await.is_err());
-        assert!(imposter.drop_database().await.is_err());
-        let ran = AssertUnwindSafe(imposter.run(names())).catch_unwind().await;
-        assert!(ran.is_err());
+        assert!(imposter.create_database().await.is_err(), "{database}");
+        assert!(imposter.drop_database().await.is_err(), "{database}");
+        assert!(imposter.try_run(names_of()).await.is_err(), "{database}");
     }
 
     // The central database is still there, with its row.
-    assert_eq!(names().await?, ["Central"]);
+    assert_eq!(common::names().await?, ["Central"]);
 
     Ok(())
+}
+
+async fn names_of() -> laravel::Result<Vec<String>> {
+    common::names().await
 }
 
 #[laravel::test(app = common::create)]
@@ -919,6 +934,96 @@ async fn a_tenants_own_role_cant_reach_another_schema() -> laravel::Result<()> {
         ))
         .await?;
         assert_eq!(roles, "0");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_request_that_writes_is_refused_with_another_tenants_session() -> laravel::Result<()> {
+    let app = common::configure_with([("SESSION_DRIVER", "cookie")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let remembered = app.get("/remember").for_tenant(&acme).await;
+
+        // Its own tenant takes the session, forgery token and all.
+        app.post("/record")
+            .with_cookies_from(&remembered)
+            .for_tenant(&acme)
+            .await
+            .assert_ok();
+        // Another tenant refuses to act on it, as it would a stale forgery token.
+        app.post("/record")
+            .with_cookies_from(&remembered)
+            .for_tenant(&globex)
+            .await
+            .assert_status(419);
+        assert!(globex.run(names()).await?.is_empty());
+        // A request with no session of its own is still welcome.
+        app.post("/record").for_tenant(&globex).await.assert_ok();
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test]
+async fn a_schema_on_the_search_path_cant_be_a_tenants() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SEARCH_PATH", "extensions")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        execute("create schema extensions").await?;
+        let imposter = create!(Tenant {
+            slug: "imposter",
+            name: "db:extensions"
+        })
+        .await?;
+
+        assert!(imposter.create_database().await.is_err());
+        assert!(imposter.drop_database().await.is_err());
+        let schemas = value(
+            "select count(*)::text from information_schema.schemata where schema_name = 'extensions'"
+                .to_owned(),
+        )
+        .await?;
+        assert_eq!(schemas, "1");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs only with `TENANCY_TEST_ISOLATION=schema`, on PostgreSQL.
+#[laravel::test]
+async fn schema_tenants_share_a_refreshed_test_database() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_refreshed();
+
+    app.scope(async || {
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert!(globex.run(names()).await?.is_empty());
+        // The tenants' schemas are in the copy of the database the test runs on.
+        assert_eq!(
+            acme.run(value("select current_database()".to_owned()))
+                .await?,
+            value("select current_database()".to_owned()).await?
+        );
 
         Ok(())
     })

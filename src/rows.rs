@@ -52,11 +52,24 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
     let tenant = format!("current_setting('{SETTING}', true)");
     let literal = quote(&name, '\'');
 
-    // A unique index without the tenant in it allows one value across every tenant, and its
-    // errors tell one tenant what another has.
+    if table.contains('.') {
+        return Err(laravel::abort_with(
+            500,
+            format!(
+                "`{table}` names a schema: name the table alone, and it's found on the migration's search path"
+            ),
+        ));
+    }
+
+    // A unique index, a primary key, or an exclusion constraint without the tenant in it allows
+    // one value across every tenant, and its errors tell one tenant what another has. A primary
+    // key on `id` alone is the exception: its values are handed out, never chosen.
     let spanning = format!(
         "SELECT i.relname FROM pg_index x JOIN pg_class i ON i.oid = x.indexrelid \
-         WHERE x.indrelid = {literal}::regclass AND x.indisunique AND NOT x.indisprimary"
+         WHERE x.indrelid = {literal}::regclass AND (x.indisunique OR x.indisexclusion) \
+         AND NOT (x.indisprimary AND x.indnatts = 1 AND EXISTS (\
+             SELECT 1 FROM pg_attribute a \
+             WHERE a.attrelid = x.indrelid AND a.attnum = x.indkey[0] AND a.attname = 'id'))"
     );
     if let Some(row) = tx.query(AssertSqlSafe(spanning)).select().await?.first() {
         let index: String = row.try_get(0)?;
@@ -64,27 +77,39 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
         return Err(laravel::abort_with(
             500,
             format!(
-                "`{table}` has a unique index, `{index}`, that would allow each value once across every tenant: \
-                 leave it out of the table, and add it afterwards with `tenancy::rows::unique(tx, \"{table}\", &[..])`"
+                "`{table}` has a unique index, primary key, or exclusion constraint, `{index}`, that would allow \
+                 each value once across every tenant: give the table an `id` primary key, leave the constraint \
+                 out of the table, and add it afterwards with `tenancy::rows::unique(tx, \"{table}\", &[..])`"
             ),
         ));
     }
     // PostgreSQL doesn't apply row-level security when it checks a foreign key, so a plain one
-    // would let a tenant's row point at another tenant's.
+    // would let a tenant's row point at another tenant's. That's a key from this table to itself
+    // or to a tenants' table, and a key to this table from a tenants' table.
+    let policy = |table: &str| {
+        format!(
+            "EXISTS (SELECT 1 FROM pg_policy o WHERE o.polrelid = {table} AND o.polname = '{POLICY}')"
+        )
+    };
     let crossing = format!(
-        "SELECT c.conname, p.relname FROM pg_constraint c JOIN pg_class p ON p.oid = c.confrelid \
-         WHERE c.conrelid = {literal}::regclass AND c.contype = 'f' \
-         AND EXISTS (SELECT 1 FROM pg_policy o WHERE o.polrelid = c.confrelid AND o.polname = '{POLICY}')"
+        "SELECT c.conname, child.relname, parent.relname FROM pg_constraint c \
+         JOIN pg_class child ON child.oid = c.conrelid JOIN pg_class parent ON parent.oid = c.confrelid \
+         WHERE c.contype = 'f' AND (\
+             (c.conrelid = {literal}::regclass AND (c.confrelid = c.conrelid OR {to})) \
+             OR (c.confrelid = {literal}::regclass AND {from}))",
+        to = policy("c.confrelid"),
+        from = policy("c.conrelid"),
     );
     if let Some(row) = tx.query(AssertSqlSafe(crossing)).select().await?.first() {
-        let (constraint, parent): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+        let (constraint, child, parent): (String, String, String) =
+            (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
 
         return Err(laravel::abort_with(
             500,
             format!(
-                "`{table}` has a foreign key, `{constraint}`, to `{parent}`, whose rows belong to tenants, and \
-                 PostgreSQL would let it point at another tenant's row: leave it out of the table, and add it \
-                 afterwards with `tenancy::rows::foreign_key(tx, \"{table}\", \"..\", \"{parent}\")`"
+                "`{child}` has a foreign key, `{constraint}`, to `{parent}`, whose rows belong to tenants, and \
+                 PostgreSQL would let it point at another tenant's row: leave it out of the table, and once both \
+                 tables belong to tenants, add it with `tenancy::rows::foreign_key(tx, \"{child}\", \"..\", \"{parent}\")`"
             ),
         ));
     }
@@ -204,47 +229,63 @@ pub(crate) async fn check_role(central: &AnyConnection) -> Result<()> {
     Ok(())
 }
 
-/// Deletes the current tenant's rows from every table that belongs to tenants.
+/// Deletes the current tenant's rows from every table that belongs to tenants, or none of them.
 pub(crate) async fn delete_all() -> Result<()> {
     let connection = db::manager().default_connection()?;
+    let qualified =
+        |schema: &str, name: &str| format!("{}.{}", quote(schema, '"'), quote(name, '"'));
     let sql =
         format!("SELECT schemaname, tablename FROM pg_policies WHERE policyname = '{POLICY}'");
-    let tables = connection.query(AssertSqlSafe(sql)).select().await?;
-
-    let mut statements = Vec::new();
-    for table in tables.iter() {
-        let (schema, name): (String, String) = (table.try_get(0)?, table.try_get(1)?);
-        // The policy already limits the statement to the tenant's rows. The `where` says so again.
-        statements.push(format!(
-            "DELETE FROM {}.{} WHERE {} = current_setting('{SETTING}')",
-            quote(&schema, '"'),
-            quote(&name, '"'),
-            quote(COLUMN, '"'),
+    let mut tables = Vec::new();
+    for row in connection.query(AssertSqlSafe(sql)).select().await?.iter() {
+        let (schema, name): (String, String) = (row.try_get(0)?, row.try_get(1)?);
+        tables.push(qualified(&schema, &name));
+    }
+    // Which table refers to which, so that each is emptied before the tables it refers to.
+    let sql = "SELECT cn.nspname, child.relname, pn.nspname, parent.relname FROM pg_constraint c \
+               JOIN pg_class child ON child.oid = c.conrelid JOIN pg_namespace cn ON cn.oid = child.relnamespace \
+               JOIN pg_class parent ON parent.oid = c.confrelid JOIN pg_namespace pn ON pn.oid = parent.relnamespace \
+               WHERE c.contype = 'f' AND c.conrelid <> c.confrelid";
+    let mut refers = Vec::new();
+    for row in connection.query(sql).select().await?.iter() {
+        let (child_schema, child, parent_schema, parent): (String, String, String, String) = (
+            row.try_get(0)?,
+            row.try_get(1)?,
+            row.try_get(2)?,
+            row.try_get(3)?,
+        );
+        refers.push((
+            qualified(&child_schema, &child),
+            qualified(&parent_schema, &parent),
         ));
     }
 
-    // A table whose rows other tables refer to can't be emptied until they are, so the tables
-    // that fail are tried again after the ones that didn't, for as long as that gets anywhere.
-    while !statements.is_empty() {
-        let mut blocked = Vec::new();
-        let mut failure = None;
-        for sql in &statements {
-            if let Err(error) = connection
-                .query(AssertSqlSafe(sql.clone()))
-                .statement()
-                .await
-            {
-                blocked.push(sql.clone());
-                failure = Some(error);
-            }
-        }
-        if blocked.len() == statements.len()
-            && let Some(error) = failure
-        {
-            return Err(error);
-        }
-        statements = blocked;
+    let mut ordered = Vec::new();
+    while !tables.is_empty() {
+        // Free to empty: no table still waiting refers to it.
+        let free = tables.iter().position(|table| {
+            !refers
+                .iter()
+                .any(|(child, parent)| parent == table && tables.contains(child))
+        });
+        // Tables that refer to each other in a circle have no such order. They're tried as they
+        // come, and when PostgreSQL refuses, nothing is deleted.
+        ordered.push(tables.remove(free.unwrap_or(0)));
     }
 
-    Ok(())
+    // In one transaction, so a tenant is never left half deleted.
+    db::transaction(async |_| {
+        for table in &ordered {
+            // The policy already limits the statement to the tenant's rows. The `where` says so
+            // again.
+            let sql = format!(
+                "DELETE FROM {table} WHERE {} = current_setting('{SETTING}')",
+                quote(COLUMN, '"'),
+            );
+            connection.query(AssertSqlSafe(sql)).statement().await?;
+        }
+
+        Ok(())
+    })
+    .await
 }

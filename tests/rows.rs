@@ -321,6 +321,11 @@ async fn dropping_a_tenant_deletes_its_rows_and_no_others() -> laravel::Result<(
 
         acme.drop_database().await?;
 
+        // Every one of the dropped tenant's rows is gone, from every table.
+        assert!(acme.run(names()).await?.is_empty());
+        assert_eq!(acme.run(execute("delete from assignments")).await?, 0);
+        assert_eq!(acme.run(execute("delete from zz_notes")).await?, 0);
+
         assert_eq!(globex.run(names()).await?, ["Reactor"]);
         // `globex` still has its note, and it's the only one left in the table.
         assert_eq!(globex.run(execute("delete from zz_notes")).await?, 1);
@@ -495,6 +500,21 @@ async fn a_unique_index_or_foreign_key_that_spans_tenants_is_refused() -> larave
         (
             laravel::db::migrations!("tests/database/rows_crossing_key"),
             "tenancy::rows::foreign_key",
+        ),
+        // A table that refers to itself.
+        (
+            laravel::db::migrations!("tests/database/rows_self_key"),
+            "tenancy::rows::foreign_key",
+        ),
+        // The table that refers, given to tenants before the one it refers to.
+        (
+            laravel::db::migrations!("tests/database/rows_child_first"),
+            "tenancy::rows::foreign_key",
+        ),
+        // A primary key whose values the application chooses.
+        (
+            laravel::db::migrations!("tests/database/rows_natural_key"),
+            "tenancy::rows::unique",
         ),
     ] {
         let app = configure_with(&server, "sync", migrations).create();

@@ -193,7 +193,7 @@ pub trait Tenantable: Model {
         async move {
             let bound = Tenancy::resolve()
                 .await
-                .bind_entry(&tenant)
+                .bound(&tenant)
                 .await
                 .unwrap_or_else(|error| panic!("{error}"));
 
@@ -223,7 +223,7 @@ pub trait Tenantable: Model {
         let tenant = Entry::of(self);
 
         async move {
-            let bound = Tenancy::resolve().await.bind_entry(&tenant).await?;
+            let bound = Tenancy::resolve().await.bound(&tenant).await?;
 
             Ok(scope::enter(bound, future).await)
         }

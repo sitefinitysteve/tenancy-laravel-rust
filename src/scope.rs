@@ -38,7 +38,7 @@ pub(crate) struct Bound {
 
 impl PartialEq for Bound {
     fn eq(&self, other: &Self) -> bool {
-        self.key == other.key && self.connection == other.connection
+        self.key == other.key && self.id == other.id && self.connection == other.connection
     }
 }
 
