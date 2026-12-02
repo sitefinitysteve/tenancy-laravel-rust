@@ -1,4 +1,4 @@
-use laravel::config::Section;
+use laravel::config::{Env, Section};
 
 /// The package's settings, each read from the environment.
 ///
@@ -55,6 +55,17 @@ pub struct TenancyConfig {
     #[env("TENANCY_CENTRAL_DOMAINS", separator = ",")]
     pub central_domains: Vec<String>,
 
+    /// Keys no tenant may have, because your platform uses them for itself, such as `www`, `api`,
+    /// or `admin`. A request that names one by subdomain, path, or header gets a `404`, and
+    /// `create_database` refuses a tenant that has one. The first label of a central domain that's
+    /// a subdomain of another, such as `admin` for `admin.example.com`, is reserved as well.
+    ///
+    /// The keys in `TENANCY_RESERVED_KEYS` are reserved as well as the built-in ones, so naming a
+    /// few of your own never frees `www` or `admin` by accident. To free a built-in key, or to
+    /// reserve nothing, change the list in `with_config`.
+    #[env(with = reserved_keys_from_env, default = reserved_keys())]
+    pub reserved_keys: Vec<String>,
+
     /// A request header that names the tenant, such as `X-Tenant`, for API clients that call a
     /// central domain on your `api` routes. Without one, headers never identify a tenant.
     #[env("TENANCY_HEADER")]
@@ -75,4 +86,74 @@ pub struct TenancyConfig {
     /// The most connections each tenant's pool may open. A tenant that's idle holds none.
     #[env("TENANCY_MAX_CONNECTIONS", default = 3)]
     pub max_connections: u32,
+}
+
+/// The keys reserved out of the box: names a platform commonly uses for its own hosts, mail, and
+/// marketing.
+fn reserved_keys() -> Vec<String> {
+    [
+        "www",
+        "api",
+        "app",
+        "admin",
+        "console",
+        "portal",
+        "dashboard",
+        "mail",
+        "email",
+        "webmail",
+        "smtp",
+        "imap",
+        "pop",
+        "pop3",
+        "ftp",
+        "mx",
+        "mta-sts",
+        "ns",
+        "ns1",
+        "ns2",
+        "ns3",
+        "ns4",
+        "autodiscover",
+        "autoconfig",
+        "cdn",
+        "static",
+        "assets",
+        "media",
+        "files",
+        "ws",
+        "reverb",
+        "blog",
+        "docs",
+        "help",
+        "support",
+        "status",
+        "auth",
+        "login",
+        "sso",
+        "signup",
+        "register",
+        "account",
+        "billing",
+        "marketing",
+        "dev",
+        "staging",
+        "test",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
+/// The built-in keys, and those in `TENANCY_RESERVED_KEYS`, split at its commas.
+fn reserved_keys_from_env(env: &Env) -> Option<Vec<String>> {
+    let list = env.get::<String>("TENANCY_RESERVED_KEYS")?;
+    let mut keys = reserved_keys();
+    keys.extend(
+        list.split(',')
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+            .map(str::to_owned),
+    );
+
+    Some(keys)
 }

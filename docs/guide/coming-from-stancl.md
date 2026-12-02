@@ -98,6 +98,8 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; their steps opt in with [`TenantAware::run`](/guide/queues#workflows).
 
+**Common platform keys are reserved by default.** Tenancy for Laravel has no built-in reserved subdomain list. Here, keys such as `www`, `api`, and `admin` (plus the first label of any nested central domain) are [reserved out of the box](/guide/identification#reserved-keys): requests naming them return `404`, `create_database()` refuses them, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) checks them at sign-up. Add your own with `TENANCY_RESERVED_KEYS` or free built-in keys in `with_config`.
+
 ## Not here yet
 
 These features from Tenancy for Laravel do not have a counterpart yet. See [Versus stancl/tenancy](/guide/feature-parity) for the complete v4 comparison.

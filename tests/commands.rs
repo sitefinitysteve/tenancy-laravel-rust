@@ -354,3 +354,23 @@ async fn a_tenant_migration_is_made_in_the_tenant_directory(
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_with_a_reserved_key_is_pointed_out(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    // A tenant given its key before the key was reserved.
+    create!(Tenant {
+        slug: "status",
+        name: "status"
+    })
+    .await?;
+
+    app.command("tenants:list")
+        .await
+        .assert_successful()
+        .assert_output_contains("status")
+        .assert_error_output_contains("have reserved keys")
+        .assert_error_output_contains("or header: status.");
+
+    Ok(())
+}

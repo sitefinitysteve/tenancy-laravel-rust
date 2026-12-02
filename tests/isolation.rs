@@ -563,10 +563,69 @@ async fn no_tenant_can_take_over_a_central_domain() -> laravel::Result<()> {
 
     app.scope(async || {
         app.command("migrate --force").await.assert_successful();
-        tenant("admin").await?;
+        // A tenant can't be given the key, and one that has it anyway isn't found by it.
+        let admin = create!(Tenant {
+            slug: "admin",
+            name: "admin"
+        })
+        .await?;
+        assert!(admin.create_database().await.is_err());
 
         app.get("/whoami")
             .header("host", "admin.example.com")
+            .await
+            .assert_ok()
+            .assert_see("central");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_reserved_key_names_no_tenant() -> laravel::Result<()> {
+    // `www` is reserved out of the box, and `partners` because `partners.example.com` is a
+    // central domain under another.
+    let app = common::configure_with([
+        (
+            "TENANCY_CENTRAL_DOMAINS",
+            "example.com,partners.example.com",
+        ),
+        ("TENANCY_HEADER", "X-Tenant"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        assert!(tenancy::is_reserved("www"));
+        assert!(tenancy::is_reserved("partners"));
+        assert!(!tenancy::is_reserved("acme"));
+
+        for key in ["www", "partners"] {
+            // Creating the tenant is refused.
+            let reserved = create!(Tenant {
+                slug: key,
+                name: key
+            })
+            .await?;
+            assert!(reserved.create_database().await.is_err());
+
+            // A tenant that has the key anyway, from before it was reserved, isn't found by it:
+            // not by header, or path.
+            app.get("/api/whoami")
+                .header("x-tenant", key)
+                .await
+                .assert_not_found();
+            app.get(format!("/{key}/dashboard"))
+                .await
+                .assert_not_found();
+        }
+        // Nor by subdomain. `partners.example.com` is central.
+        app.get("/whoami")
+            .header("host", "www.example.com")
+            .await
+            .assert_not_found();
+        app.get("/whoami")
+            .header("host", "partners.example.com")
             .await
             .assert_ok()
             .assert_see("central");

@@ -53,6 +53,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | By cookie or query string | ✅ | ➖ | Browsers send cookies automatically, which risks cross-tenant session hijacking; use a [header](/guide/identification#a-header-that-names-the-tenant) instead |
 | By `Origin` header | ✅ | ✅ | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) (`api` routes only) |
 | Cached tenant lookups | ✅ | ✅ | [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant) |
+| Reserved tenant keys | ❌ | ✅ | Built-in list, [`TENANCY_RESERVED_KEYS`](/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) |
 | Early identification | ✅ | ➖ | No controller constructors run before middleware |
 | Central, tenant, and universal routes | ✅ | ✅ | [`RequireCentral` and `RequireTenant`](/guide/identification#tenant-routes-and-central-routes) |
 | Session scoping | ✅ | ✅ | Automatic for domains; [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for path identification |

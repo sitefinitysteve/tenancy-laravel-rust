@@ -77,6 +77,20 @@ pub async fn list(tenancy: Inject<Tenancy>, console: &mut Console) -> laravel::R
             ]
         }),
     );
+    // A tenant given a key before it was reserved answers no request by that key, so it's
+    // pointed out here rather than found by its customers.
+    let reserved: Vec<&str> = tenants
+        .iter()
+        .map(|tenant| tenant.key.as_str())
+        .filter(|key| tenancy.is_reserved(key))
+        .collect();
+    if !reserved.is_empty() {
+        console.warn(format!(
+            "These tenants have reserved keys, so no request reaches them by subdomain, path, or header: {}. \
+             Give each a new key, or remove theirs from `TENANCY_RESERVED_KEYS`.",
+            reserved.join(", ")
+        ));
+    }
 
     Ok(())
 }
@@ -376,6 +390,7 @@ pub async fn pending_create(
             ));
         }
         let outcome = async {
+            tenancy.refuse_reserved(&tenant.key)?;
             tenancy.create_database(&tenant).await?;
             let ran = tenancy.migrate(&tenant, |_| {}).await?;
 

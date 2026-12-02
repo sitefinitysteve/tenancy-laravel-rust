@@ -115,6 +115,7 @@ What works today:
 - Three ways to keep tenants apart, chosen with one setting: shared tables guarded by PostgreSQL row-level security, a PostgreSQL schema per tenant, or a database per tenant (PostgreSQL, MySQL, SQLite)
 - Tenant databases and schemas created, migrated, and seeded from `database/migrations/tenant`
 - Requests identified by subdomain, by a tenant's own domain, by a header, by the `Origin` of an API call, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware and a `Current<Tenant>` handler argument
+- Reserved tenant keys (`www`, `api`, `admin`, and other platform names, plus nested central domains) blocked from identification and provisioning by default, with `TENANCY_RESERVED_KEYS`, `tenancy::is_reserved`, and the `TenantKey` validation rule
 - `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
 - A tenant identified on every request, so no route on a tenant's domain runs as the central application, and a strict mode where work that's lost its tenant reaches no data
 - Sessions that stay in the tenant they began in, with every session driver

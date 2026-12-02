@@ -21,11 +21,64 @@ With `example.com` configured as a central domain:
 
 An unknown subdomain never falls through to your central routes.
 
-Central domains always stay central. If both `example.com` and `admin.example.com` are listed in `TENANCY_CENTRAL_DOMAINS`, a tenant with the key `admin` cannot take over `admin.example.com`. Reserve those names at sign-up, since a tenant with that key would not be reachable by subdomain.
+Central domains always stay central. If both `example.com` and `admin.example.com` are listed in `TENANCY_CENTRAL_DOMAINS`, `admin` is [reserved](#reserved-keys) automatically, so no new tenant can take that key and `admin.example.com` always reaches your central app.
 
 When one central domain is a subdomain of another, a host matches the longest central domain it ends with, regardless of the order you list them. With `example.com` and `app.example.com`, `acme.app.example.com` identifies the `acme` tenant.
 
 Laravel already trusts every subdomain of `APP_URL`, so subdomain tenancy requires no extra [trusted hosts](https://laravel.com/rust/docs/middleware#trusting-hosts) configuration.
+
+## Reserved keys
+
+Some names belong to your platform rather than a customer, such as `www`, `api`, `admin`, and `mail`. The package reserves a built-in list of these keys so no tenant can claim them:
+
+- Platform hosts: `www`, `api`, `app`, `admin`, `console`, `portal`, `dashboard`
+- Mail and DNS: `mail`, `email`, `webmail`, `smtp`, `imap`, `pop`, `pop3`, `ftp`, `mx`, `mta-sts`, `ns`, `ns1`, `ns2`, `ns3`, `ns4`, `autodiscover`, `autoconfig`
+- Assets and realtime: `cdn`, `static`, `assets`, `media`, `files`, `ws`, `reverb`
+- Content and support: `blog`, `docs`, `help`, `support`, `status`
+- Accounts and billing: `auth`, `login`, `sso`, `signup`, `register`, `account`, `billing`, `marketing`
+- Environments: `dev`, `staging`, `test`
+
+The first label of any central domain that is a subdomain of another central domain is reserved too. With `TENANCY_CENTRAL_DOMAINS=example.com,partners.example.com`, `partners` is reserved automatically.
+
+### Adding and freeing keys
+
+To reserve extra keys for your application, set `TENANCY_RESERVED_KEYS` to a comma-separated list:
+
+```ini
+TENANCY_RESERVED_KEYS=shop,partners
+```
+
+`TENANCY_RESERVED_KEYS` adds to the built-in list rather than replacing it, so listing a few keys of your own never frees `www` or `admin` by accident.
+
+Every entry must be a valid tenant key (letters, digits, `-`, and `_`, up to 48 characters). If an entry is not a valid key, such as a hostname like `www.example.com`, the application refuses to start.
+
+To free a built-in key, edit `reserved_keys` on `TenancyConfig` in `with_config`:
+
+```rust
+Application::configure()
+    .with_config(|config, _| {
+        config
+            .section_mut::<tenancy::TenancyConfig>()
+            .reserved_keys
+            .retain(|key| key != "app");
+    })
+```
+
+Call `.clear()` instead of `.retain(..)` to empty the list and reserve no keys from it. Subdomains listed in `TENANCY_CENTRAL_DOMAINS` still stay reserved.
+
+### How reserved keys behave
+
+A request that names a reserved key by subdomain, path, or header returns `404` before any database lookup. Custom domains matched through [`find_by_domain`](#a-domain-of-the-tenants-own) are not affected.
+
+Reserved does not mean central. A reserved host that is not listed in `TENANCY_CENTRAL_DOMAINS` returns `404` and never runs your central application. If your app serves `api.example.com`, list it in `TENANCY_CENTRAL_DOMAINS`, which routes that host to your central app and reserves `api`.
+
+`tenant.create_database()` and `tenants:pending-create` refuse a reserved key with an error. To reject reserved keys on a sign-up form before creating the row, use [`TenantKey` or `tenancy::is_reserved`](/guide/tenants#validating-keys-at-sign-up).
+
+### When a tenant's key becomes reserved
+
+A key can become reserved after a tenant has it, such as when you add it to `TENANCY_RESERVED_KEYS` or list a new central domain under another. From then on, requests naming that tenant by subdomain, path, or header return `404`. The tenant stays reachable through `tenant.run(..)`, queued jobs, `tenants:migrate`, and its own custom domain.
+
+`laravel tenants:list` warns about any tenant whose key is reserved, naming each one. Run it after you change the reserved keys or your central domains, then either rename those tenants or free their keys in `with_config`.
 
 ## Where identification runs
 

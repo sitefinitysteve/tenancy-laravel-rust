@@ -133,7 +133,8 @@ impl Tenancy {
     /// The tenant a request names with `key`, or a `404`. A key that can't be a tenant's, such as
     /// one with a capital letter, is a `404` without a query.
     pub(crate) async fn find_or_404(&self, key: &str) -> Result<Entry> {
-        if !is_key(key) {
+        // A reserved key names your platform, never a tenant, even one that has it already.
+        if !is_key(key) || reserved(&self.config, key) {
             return Err(laravel::abort(404));
         }
 
@@ -150,6 +151,31 @@ impl Tenancy {
         };
 
         tenant.open()
+    }
+
+    /// Whether `key` is reserved.
+    pub(crate) fn is_reserved(&self, key: &str) -> bool {
+        reserved(&self.config, key)
+    }
+
+    /// Refuses a new tenant whose key is reserved.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when `key` is one of `TENANCY_RESERVED_KEYS`, or names a central domain.
+    pub(crate) fn refuse_reserved(&self, key: &str) -> Result<()> {
+        if reserved(&self.config, key) {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{key}` is a reserved tenant key, which your platform keeps for itself: choose another, and \
+                     check keys at sign-up with `tenancy::is_reserved` or the `TenantKey` rule. \
+                     `TENANCY_RESERVED_KEYS` lists them"
+                ),
+            ));
+        }
+
+        Ok(())
     }
 
     /// The tenant `host` belongs to, by its subdomain or a domain of its own, or a `404`.
@@ -848,6 +874,51 @@ pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
         .iter()
         .map(|domain| domain.trim().to_ascii_lowercase())
         .collect()
+}
+
+/// Returns whether `key` is reserved, so no tenant may have it: it's in `TENANCY_RESERVED_KEYS`,
+/// or it's the first label of a central domain that's a subdomain of another, such as `admin`
+/// with `admin.example.com` and `example.com`.
+///
+/// Check a key a customer picks at sign-up before you create the tenant:
+///
+/// ```ignore
+/// if tenancy::is_reserved(&form.slug) {
+///     invalid!(slug => "That name is taken.");
+/// }
+/// ```
+///
+/// The [`TenantKey`](crate::validation::TenantKey) rule checks this, and that the key is one a
+/// tenant can have.
+///
+/// # Panics
+///
+/// Panics outside the application.
+#[must_use]
+pub fn is_reserved(key: &str) -> bool {
+    reserved(laravel::config().section::<TenancyConfig>(), key)
+}
+
+/// Whether `key` is reserved under `config`.
+pub(crate) fn reserved(config: &TenancyConfig, key: &str) -> bool {
+    let key = key.trim().to_ascii_lowercase();
+    let key = key.as_str();
+    if config
+        .reserved_keys
+        .iter()
+        .any(|reserved| reserved.trim().eq_ignore_ascii_case(key))
+    {
+        return true;
+    }
+    // A tenant with the key couldn't be reached by subdomain: the host is central.
+    let central = central_domains(config);
+
+    central.iter().any(|domain| {
+        domain
+            .strip_prefix(key)
+            .and_then(|parent| parent.strip_prefix('.'))
+            .is_some_and(|parent| central.iter().any(|other| other == parent))
+    })
 }
 
 /// The host of a URL such as `https://example.com:8000/path`.

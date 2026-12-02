@@ -387,12 +387,14 @@ pub trait Tenantable: Model {
     ///
     /// # Errors
     ///
-    /// Returns an error when the database can't be created, or a migration fails.
+    /// Returns an error when the tenant's key is [reserved](crate::is_reserved), the database
+    /// can't be created, or a migration fails.
     fn create_database(&self) -> impl Future<Output = Result<()>> + Send {
         let tenant = Entry::of(self);
 
         async move {
             let tenancy = Tenancy::resolve().await;
+            tenancy.refuse_reserved(&tenant.key)?;
             tenancy.create_database(&tenant).await?;
             tenancy.migrate(&tenant, |_| {}).await?;
 

@@ -1,6 +1,7 @@
 mod common;
 
 use common::{Project, Tenant, tenant};
+use futures_util::FutureExt;
 use laravel::model::create;
 use tenancy::testing::prelude::*;
 
@@ -615,6 +616,87 @@ async fn a_subdomain_of_a_central_domain_inside_another_names_its_tenant() -> la
         })
         .await?;
     }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_reserved_keys_can_be_added_to_or_freed() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("TENANCY_RESERVED_KEYS", "shop, Blog"),
+        (
+            "TENANCY_CENTRAL_DOMAINS",
+            "example.com,partners.example.com",
+        ),
+    ]);
+
+    app.scope(async || {
+        assert!(tenancy::is_reserved("shop"));
+        assert!(tenancy::is_reserved("blog"));
+        // Naming keys of your own keeps the built-in ones.
+        assert!(tenancy::is_reserved("www"));
+        assert!(tenancy::is_reserved("PARTNERS"));
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // A host isn't a key, so it would reserve nothing, and the application won't start.
+    let app = common::configure_with([("TENANCY_RESERVED_KEYS", "www.example.com")]);
+    let booted = std::panic::AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    // A built-in key is freed in code.
+    let builder = common::configure().with_config(|config, _| {
+        config
+            .section_mut::<tenancy::TenancyConfig>()
+            .reserved_keys
+            .retain(|key| key != "www");
+    });
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        assert!(!tenancy::is_reserved("www"));
+        assert!(tenancy::is_reserved("api"));
+        let www = tenant("www").await?;
+        app.get("/whoami")
+            .for_tenant(&www)
+            .await
+            .assert_ok()
+            .assert_see("www");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_sign_up_form_can_check_a_key() -> laravel::Result<()> {
+    use laravel::validation::{Validate, ValidationError};
+
+    #[derive(Validate)]
+    struct SignUp {
+        #[validate(required, tenancy::validation::TenantKey)]
+        slug: String,
+    }
+
+    let invalid = async |slug: &str| {
+        let checked = SignUp {
+            slug: slug.to_owned(),
+        }
+        .validate()
+        .await;
+
+        matches!(checked, Err(ValidationError::Invalid(_)))
+    };
+
+    assert!(!invalid("acme").await);
+    assert!(invalid("www").await);
+    assert!(invalid("Acme").await);
+    assert!(invalid("acme.example").await);
 
     Ok(())
 }

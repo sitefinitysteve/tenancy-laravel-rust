@@ -12,13 +12,39 @@ Every tenant has a short key, such as `acme`. The key is used to:
 
 By default, the key comes from the model's `route_key` column (so with `#[model(route_key = "slug")]`, it is the tenant's `slug`). If you do not set `route_key`, the primary key is used instead.
 
-Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too.
+Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too. A new tenant also cannot take a [reserved key](/guide/identification#reserved-keys), such as `www` or `admin`.
 
 Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, queued jobs, and `TenantAware::run` workflow steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
 
-::: tip Validate the key at sign-up
-If users pick their own tenant key, validate it against these rules and enforce uniqueness before saving the tenant. A tenant with an invalid key can still be inserted into the database, but the package will refuse to run code for it.
-:::
+### Validating keys at sign-up
+
+When customers pick their own tenant key at sign-up, validate the input with the `TenantKey` rule and a `unique` rule:
+
+```rust
+use laravel::prelude::*;
+use tenancy::validation::TenantKey;
+
+use crate::models::Tenant;
+
+#[laravel::input]
+#[validate(anyone)]
+pub struct SignUp {
+    #[validate(bail, required, TenantKey, unique(Tenant::slug))]
+    pub slug: String,
+}
+```
+
+`TenantKey` checks both the key format (lowercase letters, digits, `-`, and `_`, at most 48 characters) and that the key is not [reserved](/guide/identification#reserved-keys). It does not query the database for uniqueness, so pair it with `unique(..)`. When a customer submits a reserved key, the rule responds with `"The :attribute has already been taken."` so your form does not reveal which names are reserved.
+
+To check a key outside a validation struct, call `tenancy::is_reserved`:
+
+```rust
+if tenancy::is_reserved(&slug) {
+    // Reject the key...
+}
+```
+
+A row with an invalid or reserved key can still be inserted into the database directly, but `create_database()` refuses reserved keys and requests naming them return `404`.
 
 To compute the key yourself, implement `tenant_key`:
 
@@ -72,7 +98,7 @@ acme.migrate().await?;           // runs any pending tenant migrations
 acme.drop_database().await?;     // drops the database and all of its data
 ```
 
-`create_database()` is idempotent. If the database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure.
+`create_database()` is idempotent. If the database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
 
 Inserting a tenant row does not automatically create its database. Database creation can fail midway, so you choose when to run it, whether directly during sign-up or in a background job.
 

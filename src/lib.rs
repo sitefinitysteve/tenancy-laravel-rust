@@ -19,11 +19,12 @@ pub mod storage;
 mod tenancy;
 mod tenant;
 pub mod testing;
+pub mod validation;
 
 pub use self::config::TenancyConfig;
 pub use self::http::Current;
 pub use self::provider::TenancyServiceProvider;
 pub use self::rows::belongs_to_tenant;
 pub use self::scope::{central, key};
-pub use self::tenancy::Tenancy;
+pub use self::tenancy::{Tenancy, is_reserved};
 pub use self::tenant::Tenantable;

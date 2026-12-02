@@ -4,7 +4,7 @@ The package registers the following commands automatically. Any command that mod
 
 ## `tenants:list`
 
-Lists all tenants and the database name each one uses:
+Lists all tenants and the database name each one uses. If any tenant has a [reserved key](/guide/identification#reserved-keys), the command prints a warning naming those tenants.
 
 ```shell
 laravel tenants:list

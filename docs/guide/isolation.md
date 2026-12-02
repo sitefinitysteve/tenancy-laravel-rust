@@ -33,6 +33,8 @@ This holds across all async control flow:
 
 **Tenant lookup requires an exact, valid key.** Unknown subdomains return `404`. Keys containing uppercase letters, spaces, or slashes return `404` without even querying the database. Central domains always remain central no matter what tenant keys exist.
 
+**Reserved keys never resolve to a tenant.** A request naming a [reserved key](/guide/identification#reserved-keys) (from the built-in list, `TENANCY_RESERVED_KEYS`, or the first label of a central domain nested under another) returns `404` by subdomain, path, or header before any database lookup. `create_database()` and `tenants:pending-create` also refuse to provision a tenant with a reserved key.
+
 **Sessions stay bound to the tenant where they started**, across [every session driver](/guide/identification#sessions). A session records the tenant's primary key as well as its key, so it isn't taken over by a later tenant that reuses a deleted tenant's key.
 
 **Tenant jobs and workflow runs wait in the central database**, where your workers poll for them. A `TenantAware` job runs as its tenant on every retry attempt, and checks the tenant's primary key so it never runs under a newer tenant that reused the same key.

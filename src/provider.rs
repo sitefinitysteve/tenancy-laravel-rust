@@ -14,7 +14,7 @@ use laravel::session::StartSession;
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::scope;
-use crate::tenancy::{Isolation, Tenancy, central_schema_statements};
+use crate::tenancy::{Isolation, Tenancy, central_schema_statements, is_key};
 use crate::tenant::{Catalog, Tenantable};
 use crate::testing::databases;
 
@@ -165,6 +165,21 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         tenancy.search_path()?;
         tenancy.central_url()?;
         tenancy.central_schema()?;
+        // A reserved key that isn't a key would never match one, and reserve nothing.
+        if let Some(entry) = tenancy
+            .config
+            .reserved_keys
+            .iter()
+            .find(|entry| !is_key(&entry.trim().to_ascii_lowercase()))
+        {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{entry}` in `TENANCY_RESERVED_KEYS` can't be a tenant key, so it reserves nothing: list keys \
+                     such as `www`, made of letters, digits, `-`, and `_`, not hosts"
+                ),
+            ));
+        }
         if tenancy.config.schema_roles && tenancy.isolation()? == Isolation::Schema {
             // Each tenant's role is named after its schema, so the prefix is all that keeps the
             // package's roles apart from every other.
