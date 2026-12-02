@@ -9,7 +9,7 @@ repository = "https://github.com/sitefinitysteve/tenancy-laravel-rust"
 readme = "README.md"
 keywords = ["laravel", "tenancy", "multi-tenancy", "saas"]
 categories = ["web-programming"]
-include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
+include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 
 [lib]
 name = "tenancy"
