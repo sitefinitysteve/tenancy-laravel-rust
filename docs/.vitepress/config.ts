@@ -19,13 +19,12 @@ export default defineConfig({
     },
     sidebar: [
       // Groups and order follow Tenancy for Laravel's v3 docs, so the sidebar feels familiar.
+      // The pages about stancl/tenancy itself come last.
       {
         text: 'Introduction',
         items: [
           { text: 'Introduction', link: '/' },
           { text: 'Installation', link: '/guide/installation' },
-          { text: 'Coming from Tenancy for Laravel', link: '/guide/coming-from-stancl' },
-          { text: 'Feature parity with v4', link: '/guide/feature-parity' },
         ],
       },
       {
@@ -58,6 +57,14 @@ export default defineConfig({
         items: [
           { text: 'Testing', link: '/guide/testing' },
           { text: 'Console commands', link: '/guide/commands' },
+        ],
+      },
+      {
+        // Last, so the docs read as their own package first. Only stancl/tenancy users need these.
+        text: 'stancl/tenancy',
+        items: [
+          { text: 'Coming from stancl/tenancy', link: '/guide/coming-from-stancl' },
+          { text: 'Versus stancl/tenancy', link: '/guide/feature-parity' },
         ],
       },
     ],

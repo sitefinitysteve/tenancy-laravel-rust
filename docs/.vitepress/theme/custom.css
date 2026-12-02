@@ -10,3 +10,18 @@
   --vp-c-brand-2: #ff5a4a;
   --vp-c-brand-3: #f53003;
 }
+
+/* VitePress makes every table a scrolling block, which on wide tables hides the
+   last column off to the right with no visible scrollbar. From tablet width up,
+   fit tables to the page instead, and let long code names wrap. Phones keep the
+   scrolling table, where wrapping would leave one word per line. */
+@media (min-width: 768px) {
+  .vp-doc table {
+    display: table;
+    width: 100%;
+  }
+
+  .vp-doc td code {
+    overflow-wrap: anywhere;
+  }
+}

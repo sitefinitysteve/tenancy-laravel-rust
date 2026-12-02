@@ -1,6 +1,6 @@
-# Feature parity with Tenancy for Laravel v4
+# Versus stancl/tenancy
 
-Each feature of [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com), and whether this package has it. For how the ideas map across, see [Coming from Tenancy for Laravel](/guide/coming-from-stancl).
+Each feature of [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com) (stancl/tenancy), and whether this package has it. For how the ideas map across, see [Coming from stancl/tenancy](/guide/coming-from-stancl).
 
 ✅ has it · 🟡 partly · ❌ not yet · ➖ not needed here
 

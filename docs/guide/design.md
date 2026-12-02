@@ -46,7 +46,7 @@ A session cookie is honoured by whichever host receives it, and a shared session
 
 ## Names follow Laravel, then Tenancy for Laravel
 
-Where Laravel has a word, the package uses it: `strict`, `TenantAware` beside `Queueable`, `RequireTenant` beside `RequireVerifiedEmail`, `Current<Tenant>` beside `Authenticated<User>`. Where it doesn't, the package keeps Tenancy for Laravel's: `run`, `central`, `ScopeSessions`, `tenants:migrate`. Every name that differs from Tenancy for Laravel's is listed in [Coming from Tenancy for Laravel](/guide/coming-from-stancl).
+Where Laravel has a word, the package uses it: `strict`, `TenantAware` beside `Queueable`, `RequireTenant` beside `RequireVerifiedEmail`, `Current<Tenant>` beside `Authenticated<User>`. Where it doesn't, the package keeps Tenancy for Laravel's: `run`, `central`, `ScopeSessions`, `tenants:migrate`. Every name that differs from Tenancy for Laravel's is listed in [Coming from stancl/tenancy](/guide/coming-from-stancl).
 
 ## What the package won't guess
 

@@ -1,6 +1,6 @@
-# Coming from Tenancy for Laravel
+# Coming from stancl/tenancy
 
-If you know [Tenancy for Laravel](https://tenancyforlaravel.com), this page maps what you know onto this package, and says where the two differ on purpose.
+If you know [Tenancy for Laravel](https://tenancyforlaravel.com) (stancl/tenancy), this page maps what you know onto this package, and says where the two differ on purpose.
 
 ## What maps across
 
@@ -82,7 +82,7 @@ Where a name here differs from Tenancy for Laravel's, this is why. Laravel Rust'
 
 ## Not here yet
 
-These parts of Tenancy for Laravel have no counterpart. [Feature parity with v4](/guide/feature-parity) lists every v4 feature, done or not.
+These parts of Tenancy for Laravel have no counterpart. [Versus stancl/tenancy](/guide/feature-parity) lists every v4 feature, done or not.
 
 - **Single-database tenancy on MySQL and SQLite.** It needs model scopes that apply to every query, which Laravel Rust doesn't have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) do the same job in the database.
 - **`tenants:rollback`.** Laravel Rust's migrations only go forward, so there's nothing to roll back to.
