@@ -15,7 +15,8 @@ include = ["src/**", "Cargo.toml", "README.md", "LICENSE"]
 name = "tenancy"
 
 [dependencies]
-# Pinned exactly: `src/framework.rs` uses two things the framework does not export to packages yet.
+# Only the versions the test suite has passed on: `src/framework.rs` uses two things the framework
+# does not export to packages yet. CI runs every job on each version listed here.
 laravel-rust = { version = ">=0.1.3, <=0.1.4", default-features = false, features = ["database"] }
 laravel-internals = { package = "laravel-rust-database", version = ">=0.1.3, <=0.1.4", default-features = false, features = ["database"] }
 serde = { version = "1", features = ["derive"] }

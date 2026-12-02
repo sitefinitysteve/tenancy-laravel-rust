@@ -1,7 +1,7 @@
 //! The things this package needs that Laravel doesn't export to packages yet.
 //!
 //! Everything here reaches into `laravel-rust-database`, a crate Laravel marks as internal. That is
-//! why `Cargo.toml` pins the framework to one exact version. Nothing outside this module touches
+//! why `Cargo.toml` accepts only the framework versions the tests have passed on. Nothing outside this module touches
 //! the internal crate, so a framework upgrade means rechecking this file and nothing else.
 
 use laravel::Result;
