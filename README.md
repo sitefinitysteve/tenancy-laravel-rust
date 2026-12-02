@@ -118,9 +118,10 @@ What works today:
 - Sessions that stay in the tenant they began in, with every session driver
 - A tenant on a database server of its own, maintenance mode for one tenant, tenants created ahead of time, and signing in to a tenant as one of its users
 - Queued jobs that run as the tenant that dispatched them, with the `TenantAware` job middleware
-- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`, `tenants:dump`, and `make:tenant-migration` console commands, with `--tenant` and `--skip-tenant` to choose tenants
+- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`, `tenants:dump`, `tenants:drop`, and `make:tenant-migration` console commands, with `--tenant` and `--skip-tenant` to choose tenants
 - New tenants' databases built from a schema dump, and a MySQL user for each tenant's database with `TENANCY_DATABASE_USERS`
-- A cache of its own for each tenant with the database store, `tenancy::cache::key` for shared stores, and `tenancy::broadcast::channel` for broadcast channels
+- A cache of its own for each tenant with the database store, `tenancy::cache::key` for shared stores, `tenancy::redis::key` for Redis, and `tenancy::broadcast::channel` for broadcast channels
+- Search that finds only the tenant's rows, with Laravel's default `database` engine
 - `tenant.url(..)` for links from jobs and commands, `tenancy::storage::path` to keep tenants' files apart, and `tenancy::storage::asset` to serve them
 - Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
 

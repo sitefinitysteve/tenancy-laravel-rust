@@ -38,7 +38,7 @@ Each feature of [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com) (stan
 | Create and delete tenant databases | ✅ | ✅ | `create_database()`, `drop_database()` |
 | Hardened tenant connections | ✅ | 🟡 | Names are checked, but there's no check on each use |
 | Block SQLite `ATTACH` | ✅ | ❌ | |
-| Drop tenant databases on `migrate:fresh` | ✅ | ❌ | |
+| Drop tenant databases on `migrate:fresh` | ✅ | 🟡 | Run [`tenants:drop`](/guide/commands#tenants-drop) first. stancl's opt-in override waits on Laravel Rust letting a package replace `migrate:fresh` only when asked |
 | Limit on open tenant connections | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](/guide/isolation-modes#connections) |
 
 ## Identification and routes
@@ -75,8 +75,8 @@ Each feature of [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com) (stan
 | Tenant config | ✅ | ➖ | Configuration belongs to the whole application. Read per-tenant settings from [`Current<Tenant>`](/guide/tenants#the-current-tenant) |
 | Mail | ✅ | ❌ | |
 | Broadcasting | ✅ | 🟡 | [`tenancy::broadcast::channel`](/guide/broadcasting) names each channel, and [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) authorizes it. No per-tenant credentials |
-| Redis | ✅ | ❌ | |
-| Scout | ✅ | ❌ | |
+| Redis | ✅ | 🟡 | [`tenancy::redis::key`](/guide/cache#redis) on each key. No prefix on every command |
+| Scout | ✅ | 🟡 | The default `database` engine [searches only the tenant's rows](/guide/search). Other engines share one index |
 
 ## Migrations and commands
 

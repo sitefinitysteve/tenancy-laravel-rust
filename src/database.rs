@@ -396,6 +396,21 @@ impl Tenancy {
         framework::dump(&connection, path).await
     }
 
+    /// Whether the tenant's database is built: there, and every tenant migration run on it. A
+    /// database that's missing, or can't be reached, isn't.
+    pub(crate) async fn is_built(&self, tenant: &Entry) -> Result<bool> {
+        if self.isolation()? == Isolation::Rows {
+            // Tenants share the central database's tables, which your own migrations build.
+            return Ok(true);
+        }
+        let bound = self.bound(tenant).await?;
+        let connection = db::connection(&bound.connection)?;
+
+        Ok(framework::is_migrated(connection, &self.migrations)
+            .await
+            .unwrap_or(false))
+    }
+
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
         scope::enter(self.bound(tenant).await?, framework::seed(seeder)).await

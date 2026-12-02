@@ -18,7 +18,7 @@ A path without `tenancy::storage::path` is shared between tenants. Laravel has n
 
 ### Serving a tenant's files
 
-To show a tenant's files in the browser, such as its logo, route `tenancy::storage::asset` with a wildcard:
+To show a tenant's public files in the browser, such as its logo, route `tenancy::storage::asset` with a wildcard:
 
 ```rust
 route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
@@ -26,7 +26,7 @@ route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
 
 Name the wildcard `path`. The route may sit inside a `/{tenant}` prefix for [path identification](/guide/identification#a-path-that-names-the-tenant).
 
-On `acme`'s domain, `/tenancy/assets/logo.png` serves `tenants/acme/logo.png` from your default disk, which is where `tenancy::storage::path("logo.png")` put it. A request on a central domain gets a `404`, and so does a path that tries to leave the tenant's directory, such as `../globex/logo.png`. The response is sent as Laravel sends any stored file, with `nosniff` and a sandboxed content security policy.
+Only the `public` folder of the tenant's directory is served. On `acme`'s domain, `/tenancy/assets/logo.png` serves `tenants/acme/public/logo.png` from your default disk, so store files you mean to show with `tenancy::storage::path("public/logo.png")`. The tenant's other files, such as `tenancy::storage::path("invoices/42.pdf")`, aren't served, so nobody can download them by guessing their names. A request on a central domain gets a `404`, and so does a path that tries to leave the folder, such as `../invoices/42.pdf`. The response is sent as Laravel sends any stored file, with `nosniff` and a sandboxed content security policy.
 
 Build the path inside the tenant's work. In `acme.run(storage::put(&tenancy::storage::path("logo.png"), bytes))`, the path is worked out before `run` starts, in the central context. Write `acme.run(async { storage::put(&tenancy::storage::path("logo.png"), bytes).await })` instead.
 

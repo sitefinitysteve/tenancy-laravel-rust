@@ -64,13 +64,14 @@ async fn a_task_without_a_context_reaches_nothing(app: Application) -> laravel::
 
     // `tokio::spawn` leaves the application behind, and the tenant with it. Nothing there may
     // fall back to the central database, or to a name that every tenant shares.
-    let (query, cache, storage, channel) = acme
+    let (query, cache, storage, channel, redis) = acme
         .run(async {
             (
                 tokio::spawn(async { names().await.map(drop) }).await,
                 tokio::spawn(async { tenancy::cache::key("report") }).await,
                 tokio::spawn(async { tenancy::storage::path("logo.png") }).await,
                 tokio::spawn(async { tenancy::broadcast::channel("orders") }).await,
+                tokio::spawn(async { tenancy::redis::key("visits") }).await,
             )
         })
         .await;
@@ -79,6 +80,7 @@ async fn a_task_without_a_context_reaches_nothing(app: Application) -> laravel::
     assert!(cache.is_err());
     assert!(storage.is_err());
     assert!(channel.is_err());
+    assert!(redis.is_err());
 
     Ok(())
 }
@@ -1370,6 +1372,43 @@ async fn a_tenants_database_user_reaches_no_other_database() -> laravel::Result<
     Ok(())
 }
 
+/// Runs only on MySQL or MariaDB, with a database for each tenant.
+#[laravel::test]
+async fn a_tenant_cant_take_over_an_account_it_didnt_make() -> laravel::Result<()> {
+    if !on_mysql_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let central_user =
+            value("SELECT SUBSTRING_INDEX(CURRENT_USER(), '@', 1)".to_owned()).await?;
+        // A tenant's database named after the account the application signs in as, and one
+        // outside `TENANCY_DATABASE_PREFIX`, where any other account might be.
+        for (slug, database) in [
+            ("taker", central_user.clone()),
+            ("stray", "elsewhere".to_owned()),
+        ] {
+            let tenant = create!(Tenant {
+                slug: slug,
+                name: format!("db:{database}")
+            })
+            .await?;
+            assert!(
+                tenant.create_database().await.is_err(),
+                "the tenant `{slug}` was given the MySQL user `{database}`"
+            );
+        }
+        // The application's own account is untouched, and still signs in.
+        assert_eq!(value("SELECT 'still here'".to_owned()).await?, "still here");
+        let fresh = db::manager().default_connection()?;
+        assert!(fresh.query("SELECT 1").select().await.is_ok());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
 #[laravel::test]
 async fn database_users_need_mysql_and_a_database_for_each_tenant() -> laravel::Result<()> {
     if on_mysql_databases() {
@@ -1393,7 +1432,11 @@ async fn a_tenants_asset_is_served_only_to_that_tenant(app: Application) -> lara
     let globex = tenant("globex").await?;
     for (tenant, logo) in [(&acme, "acme's logo"), (&globex, "globex's logo")] {
         tenant
-            .run(async { laravel::storage::put(&tenancy::storage::path("logo.png"), logo).await })
+            .run(async {
+                laravel::storage::put(&tenancy::storage::path("public/logo.png"), logo).await?;
+                // A file of the tenant's own, outside the folder that's served.
+                laravel::storage::put(&tenancy::storage::path("invoice.pdf"), "private").await
+            })
             .await?;
     }
 
@@ -1412,6 +1455,11 @@ async fn a_tenants_asset_is_served_only_to_that_tenant(app: Application) -> lara
         .await
         .assert_ok()
         .assert_see("acme's logo");
+    // Only the public folder is served: not even the tenant gets its other files this way.
+    app.get("/tenancy/assets/invoice.pdf")
+        .for_tenant(&acme)
+        .await
+        .assert_not_found();
     // No tenant's files are served on a central domain.
     app.get("/tenancy/assets/tenants/acme/logo.png")
         .await
@@ -1454,6 +1502,47 @@ async fn a_tenants_schema_is_dumped_without_its_data(app: Application) -> larave
     assert!(dump.contains("create_projects_table"));
     // Every new tenant is built from the dump, so no tenant's rows may be in it.
     assert!(!dump.contains("Rocket"));
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_search_finds_only_the_tenants_rows(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    // A search that strayed to the central database, or to another tenant's, would find these.
+    create!(Project {
+        name: "Rocket (central)"
+    })
+    .await?;
+    acme.run(async {
+        create!(Project {
+            name: "Rocket (acme)"
+        })
+        .await
+    })
+    .await?;
+    globex
+        .run(async {
+            create!(Project {
+                name: "Rocket (globex)"
+            })
+            .await
+        })
+        .await?;
+
+    async fn search() -> laravel::Result<Vec<String>> {
+        Ok(common::SearchedProject::search("Rocket")
+            .get()
+            .await?
+            .into_iter()
+            .map(|project| project.name)
+            .collect())
+    }
+
+    assert_eq!(acme.run(search()).await?, ["Rocket (acme)"]);
+    assert_eq!(globex.run(search()).await?, ["Rocket (globex)"]);
 
     Ok(())
 }

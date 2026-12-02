@@ -37,6 +37,22 @@ Inside the `acme` tenant, the key is `tenant:acme:report`. In the central contex
 Nothing stops a key without `tenancy::cache::key` from being shared between tenants on these stores. If every tenant must have a cache of its own without any code remembering to ask, use the database store.
 :::
 
+## Redis
+
+Redis is the same: every tenant shares your server, and a key holds one value. When you use `laravel::redis` yourself, put the tenant in each key with `tenancy::redis::key`:
+
+```rust
+use laravel::redis;
+
+redis::incr(&tenancy::redis::key("visits"), 1).await?;
+```
+
+Inside the `acme` tenant, the key is `tenant:acme:visits`. In the central context, it's `visits`, unchanged. Use it for the names of lists, sets, and channels too.
+
+::: warning This one is on you
+Laravel Rust has no way for a package to put a prefix on every Redis command, so a key without `tenancy::redis::key` is shared between tenants.
+:::
+
 ## What Laravel keeps in the cache for you
 
 Some of Laravel's own features keep their state in your default cache store, under keys that don't name the tenant. On a store every tenant shares, they're shared too:

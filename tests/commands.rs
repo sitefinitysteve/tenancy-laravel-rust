@@ -238,6 +238,54 @@ async fn a_new_tenants_database_is_built_from_the_dump() -> laravel::Result<()> 
 }
 
 #[laravel::test(app = common::create)]
+async fn tenants_databases_are_dropped_and_their_rows_kept(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+    let globex = common::tenant("globex").await?;
+    for tenant in [&acme, &globex] {
+        tenant
+            .run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+    }
+
+    app.command("tenants:drop --skip-tenant globex")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("acme: dropped.")
+        .assert_error_output_missing("globex");
+
+    // acme's database is gone with its data, and its row is still there to build it again.
+    assert_eq!(Tenant::query().count().await?, 2);
+    acme.create_database().await?;
+    assert_eq!(acme.run(async { Project::query().count().await }).await?, 0);
+    assert_eq!(
+        globex.run(async { Project::query().count().await }).await?,
+        1
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_pending_tenant_isnt_handed_out_before_its_database_is_built(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    // The row exists, as it does while `tenants:pending-create` is still building the database.
+    let pending = Tenant::create_pending().await?;
+
+    assert!(Tenant::pull_pending().await?.is_none());
+
+    pending.create_database().await?;
+    let pulled = Tenant::pull_pending().await?.expect("a built tenant");
+    assert_eq!(pulled.slug, pending.slug);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn every_tenant_is_seeded(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let acme = common::tenant("acme").await?;

@@ -98,68 +98,83 @@ impl Middleware for IdentifyTenant {
         // so no tenant can take it over by having its first label as a key.
         let central = tenancy.central_domains().contains(&host);
 
-        // What an `api` request on a central domain is identified by, besides its host. A response
-        // that one of these chose the tenant for says so in `Vary`, so a cache in front of the
-        // application never gives one tenant's response to a request from another.
+        // What an `api` request on a central domain is identified by, besides its host.
         let mut vary = Vec::new();
-        let tenant = match self.by {
-            // On a tenant's own host, the host has already named the tenant.
-            By::Header if !central => None,
-            By::Header => {
-                let header = tenancy.config.header.as_deref();
-                vary.extend(header);
-                vary.extend(tenancy.config.origin.then_some("Origin"));
-                let named = match header {
-                    Some(header) => single(request.headers(), header)?,
-                    None => None,
-                };
-                let origin = if tenancy.config.origin {
-                    single(request.headers(), "origin")?
-                } else {
-                    None
-                };
-                let origin = match origin {
-                    Some(origin) => origin_host(origin)?
-                        .filter(|origin| !tenancy.central_domains().contains(origin)),
-                    None => None,
-                };
+        if self.by == By::Header && central {
+            vary.extend(tenancy.config.header.as_deref());
+            vary.extend(tenancy.config.origin.then_some("Origin"));
+        }
+        let vary = vary.join(", ");
 
-                match (named, origin) {
-                    // When both name a tenant, they must name the same one. A page on one
-                    // tenant's domain doesn't get to act for another by setting a header.
-                    (Some(key), Some(origin)) => {
-                        let tenant = tenancy.find_or_404(key).await?;
-                        if tenancy.find_by_host(&origin).await?.key != tenant.key {
-                            return Err(laravel::abort(404));
+        let responded = async {
+            let tenant = match self.by {
+                // On a tenant's own host, the host has already named the tenant.
+                By::Header if !central => None,
+                By::Header => {
+                    let header = tenancy.config.header.as_deref();
+                    let named = match header {
+                        Some(header) => single(request.headers(), header)?,
+                        None => None,
+                    };
+                    let origin = if tenancy.config.origin {
+                        single(request.headers(), "origin")?
+                    } else {
+                        None
+                    };
+                    let origin = match origin {
+                        Some(origin) => origin_host(origin)?
+                            .filter(|origin| !tenancy.central_domains().contains(origin)),
+                        None => None,
+                    };
+
+                    match (named, origin) {
+                        // When both name a tenant, they must name the same one. A page on one
+                        // tenant's domain doesn't get to act for another by setting a header.
+                        (Some(key), Some(origin)) => {
+                            let tenant = tenancy.find_or_404(key).await?;
+                            if tenancy.find_by_host(&origin).await?.key != tenant.key {
+                                return Err(laravel::abort(404));
+                            }
+
+                            Some(tenant)
                         }
-
-                        Some(tenant)
+                        (Some(key), None) => Some(tenancy.find_or_404(key).await?),
+                        (None, Some(origin)) => Some(tenancy.find_by_host(&origin).await?),
+                        (None, None) => None,
                     }
-                    (Some(key), None) => Some(tenancy.find_or_404(key).await?),
-                    (None, Some(origin)) => Some(tenancy.find_by_host(&origin).await?),
-                    (None, None) => None,
                 }
-            }
-            By::Host if central => None,
-            By::Host => Some(tenancy.find_by_host(&host).await?),
-        };
+                By::Host if central => None,
+                By::Host => Some(tenancy.find_by_host(&host).await?),
+            };
 
-        let mut response = match tenant {
-            Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await?,
-            // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request to
-            // a central domain is.
-            None if self.by == By::Host && scope::strict() => {
-                scope::bind_central(next, request).await
-            }
-            None => next.run(request).await,
-        };
-        for name in vary {
-            if let Ok(name) = HeaderValue::from_str(name) {
-                response.headers_mut().append(VARY, name);
+            match tenant {
+                Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
+                // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request
+                // to a central domain is.
+                None if self.by == By::Host && scope::strict() => {
+                    Ok(scope::bind_central(next, request).await)
+                }
+                None => Ok(next.run(request).await),
             }
         }
+        .await;
 
-        Ok(response)
+        // A response that a header or origin chose the tenant for says so in `Vary`, a `404` or a
+        // `503` as much as a `200`, so a cache in front of the application never gives one
+        // tenant's response, or its error, to a request from another.
+        if vary.is_empty() {
+            return responded;
+        }
+        match responded {
+            Ok(mut response) => {
+                if let Ok(value) = HeaderValue::from_str(&vary) {
+                    response.headers_mut().append(VARY, value);
+                }
+
+                Ok(response)
+            }
+            Err(error) => Err(error.with_header(VARY, vary)),
+        }
     }
 }
 

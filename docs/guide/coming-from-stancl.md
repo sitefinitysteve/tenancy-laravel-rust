@@ -45,6 +45,9 @@ If you know [Tenancy for Laravel](https://tenancyforlaravel.com) (stancl/tenancy
 | `tenants:pending-create`, `tenants:pending-clear` | The same, with [`create_pending`](/guide/tenants#pending-tenants) |
 | `Tenant::pullPending()` | `Tenant::pull_pending()`, with [`claim_pending`](/guide/tenants#pending-tenants) |
 | `tenants:dump` | The same. New tenants' databases are [built from it](/guide/migrations#schema-dumps) |
+| `drop_tenant_databases_on_migrate_fresh` | Run [`tenants:drop`](/guide/commands#tenants-drop) before `migrate:fresh` |
+| `RedisTenancyBootstrapper` | [`tenancy::redis::key`](/guide/cache#redis) |
+| Scout integration | The `database` search engine, which [searches the tenant's own tables](/guide/search) |
 | `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files), a route handler |
 | `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
@@ -102,4 +105,6 @@ These parts of Tenancy for Laravel have no counterpart. [Versus stancl/tenancy](
 - **`tenants:rollback`.** Laravel Rust's migrations only go forward, so there's nothing to roll back to.
 - **`tenants:run`.** Laravel Rust starts every command in a context of its own, on the central database, so a command run from another command can't be made to run as a tenant. [Write a command](/guide/commands#writing-a-command-of-your-own) that uses `tenant.run(..)` instead.
 - **`tenants:pending-clear --older-than-days`**, and `--older-than-hours`. The package can't read when a tenant became pending.
+- **Dropping tenant databases as part of `migrate:fresh`.** Laravel Rust has no way for a package to replace a framework command only when a setting asks for it, so run `tenants:drop` first.
+- **A Redis prefix and a search index for each tenant.** Laravel Rust has no hook to prefix every Redis command or name an index per tenant. Use `tenancy::redis::key`, and the `database` search engine.
 - **Resource syncing**, which copies a model such as a user between your central database and tenants' databases.

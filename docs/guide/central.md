@@ -34,7 +34,7 @@ With it, work has to say where it runs. There are three places it can be:
 | --- | --- | --- |
 | A tenant | A tenant's requests, `tenant.run(..)`, a `TenantAware` job a tenant dispatched | The tenant's data |
 | Central | Requests to a central domain, `tenancy::central(..)`, a `TenantAware` job dispatched with no tenant | Your central data |
-| Nowhere | Everything else | Nothing: the query fails, and the error says to run it as a tenant or inside `tenancy::central(..)` |
+| Nowhere | Everything else | Nothing: the query fails, and the error says to run it as a tenant or inside `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic there, where they'd otherwise give a name every tenant shares |
 
 There's nothing else to configure. Your central connection stays your default connection in `DB_CONNECTION`, with one pool, and your central models stay pinned to it by name.
 

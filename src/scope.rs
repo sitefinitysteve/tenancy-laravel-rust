@@ -131,9 +131,15 @@ pub fn key() -> Option<String> {
 #[track_caller]
 pub(crate) fn key_in(helper: &str) -> Option<String> {
     let context = context(helper);
+    // With `TENANCY_STRICT`, work that's neither a tenant's nor central gets no name at all. The
+    // name unchanged would be the one every tenant shares.
+    assert!(
+        !nowhere(),
+        "`{helper}` ran nowhere: with `TENANCY_STRICT`, run it as a tenant, or inside `tenancy::central(..)`"
+    );
 
     held(&context)
-        .filter(|_| !on_central() && !nowhere())
+        .filter(|_| !on_central())
         .map(|bound| bound.key.clone())
 }
 

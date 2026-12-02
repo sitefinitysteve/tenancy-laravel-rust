@@ -167,6 +167,7 @@ TENANCY_DATABASE_USERS=true
 - A MySQL user name has 32 characters at most, and the user is named after the database, prefix and all.
 - It works with MySQL and MariaDB, and `database` isolation. The application doesn't start with it on anything else.
 - Turn it on before you create tenants, or run `tenants:migrate` afterwards, which makes the users for the tenants you have.
+- The package resets the password of the user it names, and drops it with the database, so it only ever names users of its own. `TENANCY_DATABASE_PREFIX` can't be empty, a tenant's database must start with it, and it can't be an account your application signs in as, or `root`. Keep the prefix apart from every other account's name on the server.
 
 ## Connections
 

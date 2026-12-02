@@ -473,6 +473,33 @@ impl Tenancy {
                 ),
             ));
         }
+        // The package resets the password of the user it names, and drops it with the database, so
+        // it may only name users of its own: never one an application signs in as, and only in
+        // the namespace of `TENANCY_DATABASE_PREFIX`. A tenant whose database were called `root`
+        // would otherwise take that account over.
+        let prefix = &self.config.database_prefix;
+        if prefix.is_empty() {
+            return Err(laravel::abort_with(
+                500,
+                "`TENANCY_DATABASE_USERS` names each tenant's MySQL user after its database, so it needs a \
+                 `TENANCY_DATABASE_PREFIX` to keep those users apart from every other account",
+            ));
+        }
+        let signed_in = [url, self.central_url()?].map(user_of);
+        if !database.is_empty()
+            && (!database.starts_with(prefix.as_str())
+                || database == "root"
+                || signed_in.contains(&Some(database)))
+        {
+            return Err(laravel::abort_with(
+                500,
+                format!(
+                    "`{database}` can't name a tenant's MySQL user: with `TENANCY_DATABASE_USERS`, a tenant's \
+                     database starts with `TENANCY_DATABASE_PREFIX` (`{prefix}`), and isn't an account \
+                     your application signs in as"
+                ),
+            ));
+        }
         // MySQL's limit on the length of a user name.
         if database.len() > 32 {
             return Err(laravel::abort_with(
@@ -936,6 +963,15 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         Some(query) => format!("{location}?{query}"),
         None => location,
     })
+}
+
+/// The user a database URL signs in as, such as `root` in `mysql://root:secret@db/app`.
+fn user_of(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
+    let authority = rest.split(['/', '?']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+
+    Some(userinfo.split(':').next().unwrap_or(userinfo))
 }
 
 /// `url`, signing in as `user` with `password` in place of its own credentials.

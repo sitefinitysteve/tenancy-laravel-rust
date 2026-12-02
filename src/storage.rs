@@ -37,8 +37,8 @@ pub struct Asset {
     pub path: String,
 }
 
-/// Serves a file from the current tenant's directory on your default disk, as a route handler,
-/// for files such as a tenant's logo:
+/// Serves a file from the `public` folder of the current tenant's directory on your default disk,
+/// as a route handler, for files such as a tenant's logo:
 ///
 /// ```ignore
 /// route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
@@ -46,9 +46,10 @@ pub struct Asset {
 ///
 /// Name the wildcard `path`. It may sit inside a `/{tenant}` prefix too.
 ///
-/// On `acme`'s domain, `/tenancy/assets/logo.png` is `tenants/acme/logo.png`, where
-/// [`path`] put it. A request on a central domain gets a `404`, as does a path that tries to
-/// leave the tenant's directory.
+/// On `acme`'s domain, `/tenancy/assets/logo.png` is `tenants/acme/public/logo.png`, which
+/// `path("public/logo.png")` names. Only that folder is served: the tenant's other files, such as
+/// its invoices, aren't anyone's to download by guessing their names. A request on a central
+/// domain gets a `404`, as does a path that tries to leave the folder.
 ///
 /// # Errors
 ///
@@ -66,5 +67,5 @@ pub async fn asset(Params(Asset { path: file }): Params<Asset>) -> laravel::Resu
         return Err(laravel::abort(404));
     }
 
-    laravel::storage::response(&path(&file))
+    laravel::storage::response(&path(&format!("public/{file}")))
 }

@@ -193,3 +193,38 @@ async fn strictness_holds_in_a_refreshed_test_database() -> laravel::Result<()> 
     })
     .await
 }
+
+#[laravel::test]
+async fn a_name_isnt_shared_by_work_that_says_nowhere() -> laravel::Result<()> {
+    use futures_util::FutureExt as _;
+    use std::panic::AssertUnwindSafe;
+
+    let app = application([]);
+
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        // Work that's neither a tenant's nor central would get the name every tenant shares.
+        let names = [
+            async { tenancy::cache::key("report") }.boxed(),
+            async { tenancy::redis::key("report") }.boxed(),
+            async { tenancy::storage::path("report") }.boxed(),
+            async { tenancy::broadcast::channel("report") }.boxed(),
+        ];
+        for name in names {
+            assert!(AssertUnwindSafe(name).catch_unwind().await.is_err());
+        }
+        assert_eq!(
+            tenancy::central(async { tenancy::cache::key("report") }).await,
+            "report"
+        );
+        assert_eq!(
+            acme.run(async { tenancy::cache::key("report") }).await,
+            "tenant:acme:report"
+        );
+
+        Ok(())
+    })
+    .await
+}

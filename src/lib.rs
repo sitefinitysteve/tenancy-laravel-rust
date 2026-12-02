@@ -12,6 +12,7 @@ pub mod http;
 pub mod impersonation;
 mod provider;
 pub mod queue;
+pub mod redis;
 pub mod rows;
 mod scope;
 pub mod storage;

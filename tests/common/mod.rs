@@ -115,6 +115,18 @@ pub struct Project {
     pub updated_at: Timestamp,
 }
 
+/// A project, searched with Laravel's default `database` search engine.
+#[model(table = "projects", searchable)]
+pub struct SearchedProject {
+    pub id: i64,
+    #[search]
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl laravel::search::Searchable for SearchedProject {}
+
 /// A tenant's user. Each tenant has users of its own.
 #[model]
 #[derive(Authenticatable)]

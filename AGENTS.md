@@ -47,6 +47,8 @@ TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --tes
 
 Plain `cargo test` covers SQLite only. If your change touches connections, schemas, SQL, migrations or queues, run the PostgreSQL and MySQL variants too, or say clearly that you didn't.
 
+To release, run `scripts/release 0.7.0` on a clean, up-to-date `main`. It bumps the version, runs the checks, commits and pushes, waits for CI to pass, then tags the release and asks before publishing to crates.io. Only release when asked.
+
 To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain: Rust 1.99+ and edition 2024. No custom lint or rustfmt config exists, so stock `clippy` and `rustfmt` apply. Leave clippy clean, and put an `#[allow(...)]` with a reason only where a lint is genuinely wrong.
 
 ## Rules that protect isolation

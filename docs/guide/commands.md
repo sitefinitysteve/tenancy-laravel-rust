@@ -31,6 +31,17 @@ Drops each tenant's database and builds it again from your tenant migrations. It
 laravel tenants:migrate-fresh --tenant acme --seed
 ```
 
+## `tenants:drop`
+
+Drops tenants' databases, and keeps their rows. Run it before `migrate:fresh`, which empties your central database, tenants table and all, and would leave every tenant's database behind with nothing pointing at it:
+
+```shell
+laravel tenants:drop
+laravel migrate:fresh
+```
+
+It takes `--tenant` and `--skip-tenant`, and asks for confirmation in production. A tenant whose database is dropped still has its row, so its requests fail until the database is created again: take tenants [down](#tenants-down-and-tenants-up) first if they're still in use. With shared tables, a tenant has no database of its own, so its rows are deleted instead.
+
 ## `tenants:seed`
 
 Runs a [seeder](https://laravel.com/rust/docs/seeding) on each tenant's database: your default seeder, or the one you name.

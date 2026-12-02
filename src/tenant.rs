@@ -191,6 +191,7 @@ pub trait Tenantable: Model {
     }
 
     /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
+    /// Only a tenant whose database is fully built is handed out.
     ///
     /// ```ignore
     /// let tenant = match Tenant::pull_pending().await? {
@@ -208,10 +209,17 @@ pub trait Tenantable: Model {
     /// fails.
     fn pull_pending() -> impl Future<Output = Result<Option<Self>>> + Send {
         async {
+            let tenancy = Tenancy::resolve().await;
+
             scope::central(async {
                 for mut tenant in framework::all::<Self>().await? {
-                    // Another sign-up may claim it first, so a tenant that's gone is passed over.
-                    if tenant.is_pending() && tenant.claim_pending().await? {
+                    // A tenant whose database is still being built, or failed to be, isn't ready
+                    // for a customer, and another sign-up may claim one first. Either is passed
+                    // over.
+                    if tenant.is_pending()
+                        && matches!(tenancy.is_built(&Entry::of(&tenant)).await, Ok(true))
+                        && tenant.claim_pending().await?
+                    {
                         return Ok(Some(tenant));
                     }
                 }

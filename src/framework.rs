@@ -57,6 +57,25 @@ pub(crate) async fn dump(connection: &AnyConnection, path: &std::path::Path) -> 
     schema_dump::dump(connection, path, true).await
 }
 
+/// Whether every one of `migrations` has run on `connection`'s database.
+pub(crate) async fn is_migrated(
+    connection: AnyConnection,
+    migrations: &Migrations,
+) -> Result<bool> {
+    let migrator = Migrator {
+        connection,
+        migrations,
+    };
+    let ran: std::collections::BTreeSet<String> = migrator
+        .ran()
+        .await?
+        .into_iter()
+        .map(|ran| ran.name)
+        .collect();
+
+    Ok(migrations.by_name().keys().all(|name| ran.contains(*name)))
+}
+
 /// Runs the migrations that haven't run on `connection` yet, and returns how many ran. A database
 /// no migration has run on is built from `dump` first, when there is one.
 pub(crate) async fn migrate(

@@ -203,6 +203,12 @@ async fn the_origin_names_the_tenant_when_turned_on() -> laravel::Result<()> {
             .header("origin", "https://acme.test")
             .await
             .assert_header("vary", "Origin");
+        // A `404` depends on it as much, and a cache must not give one origin's to another.
+        app.get("/api/whoami")
+            .header("origin", "https://nobody.test")
+            .await
+            .assert_not_found()
+            .assert_header("vary", "Origin");
 
         Ok(())
     })
@@ -234,7 +240,8 @@ async fn a_header_and_an_origin_must_name_the_same_tenant() -> laravel::Result<(
             .header("origin", "https://nobody.test")
             .header("x-tenant", "acme")
             .await
-            .assert_not_found();
+            .assert_not_found()
+            .assert_header("vary", "X-Tenant, Origin");
 
         Ok(())
     })
@@ -326,6 +333,11 @@ async fn a_cache_key_names_the_tenant(app: Application) -> laravel::Result<()> {
     let acme = tenant("acme").await?;
 
     assert_eq!(tenancy::cache::key("report"), "report");
+    assert_eq!(tenancy::redis::key("visits"), "visits");
+    assert_eq!(
+        acme.run(async { tenancy::redis::key("visits") }).await,
+        "tenant:acme:visits"
+    );
     assert_eq!(
         acme.run(async { tenancy::cache::key("report") }).await,
         "tenant:acme:report"

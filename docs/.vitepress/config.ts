@@ -50,6 +50,7 @@ export default defineConfig({
           { text: 'Queues', link: '/guide/queues' },
           { text: 'Cache', link: '/guide/cache' },
           { text: 'Broadcasting', link: '/guide/broadcasting' },
+          { text: 'Search', link: '/guide/search' },
           { text: 'Files and URLs', link: '/guide/files-and-urls' },
         ],
       },

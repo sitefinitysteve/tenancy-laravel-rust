@@ -76,6 +76,8 @@ acme.drop_database().await?;     // drops it, with everything in it
 
 Creating a tenant's row doesn't create its database. That's deliberate: creating a database can fail halfway, and you decide when it happens, whether that's in the request that signs the tenant up or in a queued job afterwards.
 
+Deleting a tenant's row doesn't drop its database either, and neither does `migrate:fresh`, which empties your central database and leaves every tenant's database behind. Run [`tenants:drop`](/guide/commands#tenants-drop) first.
+
 ### Connections
 
 Each tenant has a connection pool of its own, opened the first time the tenant is used. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (3 by default), and an idle tenant's connections close after the same idle timeout as your central connection, so a tenant nobody is using holds no connections at all.
@@ -192,7 +194,7 @@ let tenant = match Tenant::pull_pending().await? {
 };
 ```
 
-`pull_pending` claims the first pending tenant nobody else has, so two sign-ups at the same moment never get the same one, which would put two customers in one database. Keep the tenant's key: it names the database that was built for it.
+`pull_pending` claims the first pending tenant whose database is fully built and that nobody else has, so a sign-up never gets one that's still being built, and two sign-ups at the same moment never get the same one, which would put two customers in one database. Keep the tenant's key: it names the database that was built for it.
 
 To keep a supply of them with `tenants:pending-create`, tell the package how to make one:
 
@@ -216,6 +218,6 @@ laravel tenants:pending-create --count 10
 laravel tenants:pending-clear
 ```
 
-`tenants:pending-create` creates pending tenants, and builds their databases, until there are as many as `--count`, which is `5` if you leave it out. Run it on a schedule to top the supply up. A tenant `create_pending` makes must be pending, or the command stops: a tenant that isn't takes requests as soon as it exists.
+`tenants:pending-create` creates pending tenants, and builds their databases, until there are as many as `--count`, which is `5` if you leave it out. Run it on a schedule to top the supply up. A tenant whose database can't be built is removed again. A tenant `create_pending` makes must be pending, or the command stops: a tenant that isn't takes requests as soon as it exists.
 
 `tenants:pending-clear` claims each pending tenant, deletes its row, and then drops its database, so it needs `claim_pending` too. A tenant a customer claims first is kept.

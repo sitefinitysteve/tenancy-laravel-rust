@@ -230,6 +230,35 @@ pub async fn fresh(
     Ok(report(outcomes, console))
 }
 
+/// Drop tenants' databases, and keep their rows. Run it before `migrate:fresh`, which empties your
+/// central database and would leave every tenant's database behind.
+#[command("tenants:drop")]
+pub async fn drop_databases(
+    /// Drop only this tenant's database. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+
+    let mut outcomes = Vec::new();
+    for tenant in selected(&tenancy, &tenants, &skipped).await? {
+        let outcome = tenancy.drop_database(&tenant).await;
+        outcomes.push((tenant.key, outcome.map(|()| "dropped.".to_owned())));
+    }
+
+    Ok(report(outcomes, console))
+}
+
 /// Seed each tenant's database, with the default seeder or the one you name.
 #[command("tenants:seed")]
 pub async fn seed(
@@ -354,9 +383,19 @@ pub async fn pending_create(
             tenancy.create_database(&tenant).await?;
             let ran = tenancy.migrate(&tenant, |_| {}).await?;
 
-            Ok(format!("created, {}", migrated(ran)))
+            Ok::<_, laravel::Error>(format!("created, {}", migrated(ran)))
         }
         .await;
+        // A tenant whose database couldn't be built would wait in the supply for good, so it's
+        // removed. `pull_pending` never hands out one that isn't built in the meantime.
+        let outcome = match outcome {
+            Err(error) => {
+                let _ = tenancy.drop_database(&tenant).await;
+                let _ = (tenancy.catalog.delete)(tenant.key.clone()).await;
+                Err(error.context("the tenant couldn't be built, so it was removed"))
+            }
+            built => built,
+        };
         outcomes.push((tenant.key, outcome));
     }
 
