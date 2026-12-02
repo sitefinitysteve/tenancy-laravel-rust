@@ -58,9 +58,12 @@ for _ in $(seq 1 30); do
     sleep 5
 done
 [[ -n "$run" ]] || fail "CI didn't start for $sha. Nothing was tagged or published."
-if ! gh run watch "$run" --exit-status --interval 20; then
+gh run view "$run" --json url --jq .url
+if ! gh run watch "$run" --exit-status --interval 20 >/dev/null 2>&1; then
+    gh run view "$run" --json jobs --jq '.jobs[] | select(.conclusion != "success") | "  ✗ \(.name)"' >&2
     fail "CI failed. The version commit is pushed, but nothing was tagged or published. Fix it, and release again with the next version."
 fi
+gh run view "$run" --json jobs --jq '.jobs[] | "  ✓ \(.name)"'
 
 step "Tagging $tag"
 git tag "$tag"
