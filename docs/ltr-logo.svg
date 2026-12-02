@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 900 300" width="900" height="300" role="img" aria-label="LTR — Tenancy for Laravel Rust">
+  <title>LTR — Tenancy for Laravel Rust</title>
+
+  <!-- Isometric multitenancy mark: three distinct buildings on a shared platform -->
+  <g id="mark">
+    <!-- Shared foundation platform (extruded isometric slab) -->
+    <g id="platform" fill="none" stroke="#615fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 332.37 159.24 L 370.71 181.37"/>
+      <path d="M 370.71 181.37 L 227.35 264.14"/>
+      <path d="M 227.35 264.14 L 83.99 181.37"/>
+      <path d="M 83.99 181.37 L 121.5 159.72"/>
+      <path d="M 370.71 181.37 L 370.71 195.23"/>
+      <path d="M 227.35 264.14 L 227.35 278"/>
+      <path d="M 83.99 181.37 L 83.99 195.23"/>
+      <path d="M 370.71 195.23 L 227.35 278"/>
+      <path d="M 227.35 278 L 83.99 195.23"/>
+    </g>
+
+    <!-- Rear-center tall tower with stepped rooftop crown -->
+    <g id="building-back-tower">
+      <g fill="none" stroke="#615fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 249.35 40.09 L 270.69 52.41"/>
+      <path d="M 270.69 52.41 L 270.69 121.71"/>
+      <path d="M 250.69 156.35 L 227.35 169.83"/>
+      <path d="M 227.35 169.83 L 202.35 155.39"/>
+      <path d="M 184.01 104.38 L 184.01 52.41"/>
+      <path d="M 184.01 52.41 L 205.35 40.09"/>
+      <path d="M 184.01 52.41 L 227.35 77.43"/>
+      <path d="M 270.69 52.41 L 227.35 77.43"/>
+      <path d="M 227.35 77.43 L 227.35 169.83"/>
+      <path d="M 227.35 22 L 249.35 34.7 L 249.35 52.41 L 227.35 65.12 L 205.35 52.41 L 205.35 34.7 Z"/>
+      <path d="M 205.35 34.7 L 227.35 47.41 L 249.35 34.7"/>
+      <path d="M 227.35 47.41 L 227.35 65.12"/>
+      </g>
+      <g fill="#615fff">
+      <path d="M 191.01 80.32 L 202.01 86.67 L 202.01 98.22 L 191.01 91.87 Z"/>
+      <path d="M 191.01 62.61 L 202.01 68.97 L 202.01 80.51 L 191.01 74.16 Z"/>
+      <path d="M 209.35 90.91 L 220.35 97.26 L 220.35 108.81 L 209.35 102.46 Z"/>
+      <path d="M 209.35 73.2 L 220.35 79.55 L 220.35 91.1 L 209.35 84.75 Z"/>
+      <path d="M 263.69 80.32 L 252.69 86.67 L 252.69 98.22 L 263.69 91.87 Z"/>
+      <path d="M 263.69 62.61 L 252.69 68.97 L 252.69 80.51 L 263.69 74.16 Z"/>
+      <path d="M 245.35 90.91 L 234.35 97.26 L 234.35 108.81 L 245.35 102.46 Z"/>
+      <path d="M 245.35 73.2 L 234.35 79.55 L 234.35 91.1 L 245.35 84.75 Z"/>
+      </g>
+    </g>
+
+    <!-- Front-left mid-rise office building -->
+    <g id="building-front-left">
+      <g fill="none" stroke="#615fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 164.84 93.31 L 202.35 114.97 L 202.35 177.52 L 159.01 202.55 L 121.5 180.89 L 121.5 118.34 Z"/>
+      <path d="M 121.5 118.34 L 159.01 139.99 L 202.35 114.97"/>
+      <path d="M 159.01 139.99 L 159.01 202.55"/>
+      </g>
+      <g fill="#615fff">
+      <path d="M 127.5 131.62 L 137.17 137.2 L 137.17 151.06 L 127.5 145.48 Z"/>
+      <path d="M 143.34 140.76 L 153 146.34 L 153 160.2 L 143.34 154.62 Z"/>
+      <path d="M 134.5 165.69 L 146 172.33 L 146 195.04 L 134.5 188.4 Z"/>
+      <path d="M 194.51 152.41 L 166.84 168.38 L 166.84 178.39 L 194.51 162.42 Z"/>
+      <path d="M 194.51 132.39 L 166.84 148.36 L 166.84 158.37 L 194.51 142.4 Z"/>
+      </g>
+    </g>
+
+    <!-- Front-right lower wide modern building -->
+    <g id="building-front-right">
+      <g fill="none" stroke="#615fff" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M 289.03 111.12 L 332.37 136.14 L 332.37 181.37 L 294.03 203.51 L 250.69 178.49 L 250.69 133.25 Z"/>
+      <path d="M 250.69 133.25 L 294.03 158.28 L 332.37 136.14"/>
+      <path d="M 294.03 158.28 L 294.03 203.51"/>
+      </g>
+      <g fill="#615fff">
+      <path d="M 258.52 163.76 L 286.19 179.74 L 286.19 188.98 L 258.52 173 Z"/>
+      <path d="M 258.52 147.21 L 286.19 163.18 L 286.19 172.42 L 258.52 156.45 Z"/>
+      <path d="M 325.2 149.71 L 301.2 163.57 L 301.2 172.81 L 325.2 158.95 Z"/>
+      <path d="M 318.86 169.54 L 307.53 176.08 L 307.53 195.71 L 318.86 189.17 Z"/>
+      </g>
+    </g>
+  </g>
+
+  <!-- Bold uppercase LTR wordmark (pure vector geometry) -->
+  <g id="wordmark-ltr" fill="#615fff" fill-rule="evenodd">
+    <path id="letter-l" d="M 434.71 70 H 480.3 V 192.97 H 546.23 V 234 H 434.71 Z"/>
+    <path id="letter-t" d="M 531.47 70 H 661.03 V 111.03 H 619.04 V 234 H 573.45 V 111.03 H 531.47 Z"/>
+    <path id="letter-r" d="M 674.97 70 H 756.15 A 50.02 50.02 0 0 1 782.65 162.44 L 816.01 234 H 765.2 L 735.39 170.04 H 720.56 V 234 H 674.97 Z M 720.56 104.47 V 135.57 H 753.69 A 15.55 15.55 0 0 0 753.69 104.47 Z"/>
+  </g>
+</svg>

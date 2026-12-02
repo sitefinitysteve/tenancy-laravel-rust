@@ -1,3 +1,4 @@
+use laravel::cookie::EncryptCookies;
 use laravel::foundation::ApplicationBuilder;
 use laravel::{Application, inertia, model};
 use tenancy::TenancyServiceProvider;
@@ -27,6 +28,8 @@ pub fn configure() -> ApplicationBuilder {
                 .health("/up");
         })
         .with_middleware(|middleware, _| {
+            // The page's script reads these two before it renders, so they're left unencrypted.
+            middleware.replace(EncryptCookies::except(["appearance", "sidebar_state"]));
             middleware.web(|web| {
                 web.append(inertia::middleware(HandleInertiaRequests))
                     .append(example_middleware);

@@ -1,0 +1,96 @@
+# Tenancy for Laravel Rust
+
+Multi-tenancy for Laravel Rust applications: a community package inspired by Tenancy for Laravel (stancl/tenancy v4). The library crate is called `tenancy`. Its one job is to make sure **tenants never see each other's data**. Every change is judged by that first.
+
+It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl can switch the application over to a tenant and switch it back. Laravel Rust runs many requests at once on the same threads, so here tenancy is a *scope*. A piece of work (a request, a job, a `run` block) is bound to one tenant for its whole life. Running as another tenant starts a separate piece of work. It never switches the current one. Don't bring in PHP-style "switch the global connection" designs.
+
+## Layout
+
+| Path | What it is |
+| --- | --- |
+| `src/` | The package. `lib.rs` sets the public surface. |
+| `src/scope.rs` | Binding a context to a tenant (`enter`, `bind`, `central`, `key`). The heart of the isolation guarantees. |
+| `src/tenancy.rs` | `Tenancy`: per-tenant connections and pools, name validation, the pool budget, isolation modes. |
+| `src/database.rs` | Creating, migrating and dropping tenant databases and schemas. |
+| `src/rows.rs` | Shared-table isolation with PostgreSQL row-level security (`belongs_to_tenant`). |
+| `src/http.rs` | Tenant identification middleware (domain, subdomain, path, header) and session scoping. |
+| `src/queue.rs` | `TenantAware` jobs. |
+| `src/cache.rs`, `src/storage.rs` | Tenant-prefixed cache keys and storage paths. |
+| `src/impersonation.rs` | Single-use impersonation tokens. |
+| `src/commands.rs` | The `tenants:*` and `make:tenant-migration` console commands. They're auto-discovered. |
+| `src/config.rs` | `TenancyConfig`. Every setting comes from a `TENANCY_*` env var. |
+| `src/framework.rs` | **The only file allowed to touch Laravel internals.** See below. |
+| `src/testing/` | Helpers the package ships for *applications'* tests (tenant databases of their own, `for_tenant`). |
+| `tests/` | The package's integration tests. `tests/common/mod.rs` builds the test app. |
+| `docs/` | The VitePress docs site, published to GitHub Pages on every push to `main` that touches `docs/`. |
+| `example-app/` | A real Laravel Rust app that uses this checkout (`path = ".."`). It has its own `AGENTS.md`. Follow that file when you work inside `example-app/`. |
+
+## Commands
+
+Run these from the repository root:
+
+```shell
+cargo test                                   # SQLite, no server needed
+cargo clippy --all-targets
+cargo fmt
+
+# The same suite on PostgreSQL or MySQL: set a server URL with no database name
+TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 cargo test
+
+# A schema for each tenant instead of a database (PostgreSQL only)
+TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_ISOLATION=schema cargo test
+
+# Shared tables with row-level security. Use an ordinary role, NOT a superuser:
+# superusers bypass row-level security, so the tests would pass while proving nothing.
+TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --test rows
+```
+
+Plain `cargo test` covers SQLite only. If your change touches connections, schemas, SQL, migrations or queues, run the PostgreSQL and MySQL variants too, or say clearly that you didn't.
+
+To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain: Rust 1.99+ and edition 2024. No custom lint or rustfmt config exists, so stock `clippy` and `rustfmt` apply. Leave clippy clean, and put an `#[allow(...)]` with a reason only where a lint is genuinely wrong.
+
+## Rules that protect isolation
+
+1. **Fail closed. Never fall back to the central database.** Work with no tenant context panics or aborts. It never quietly runs against central data or an unprefixed name. `cache::key` and `storage::path` panic outside a context. `tenancy::key()` and `Tenant::current()` answer `None`. Shared-table policies match no rows when no tenant is set. Keep it that way.
+2. **Every isolation fix ships with a regression test** that fails without the fix. That's how this project works: see commits like "Close the tenant leaks an audit found, and add a regression test for each".
+3. **Tests must be able to catch a leak.** The central test database has a `projects` table on purpose, with the same name as the tenants' table (`tests/database/migrations/2026_01_01_000000_create_tenants_table.rs`). A query that strays to central then finds rows and fails the test. Don't "fix" this by removing the table or by asserting on errors.
+4. **No tenant may reach central or system data.** Name validation in `src/tenancy.rs` refuses the central database (however its URL is spelled), system databases, `public` and other system schemas, and over-long or malformed keys. New ways to name a database, schema, role or connection need the same checks.
+5. **Queues live in the central database.** `TenantAware` carries the tenant's key *and* primary key, so a job never runs as a later tenant that reused the key. Don't weaken that check.
+6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
+7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** That boundary is why `Cargo.toml` pins Laravel Rust exactly (`=0.1.3`). A framework upgrade should mean rechecking that one file. Don't change the pin as a side effect of other work.
+
+`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each. If you add, change or remove a guarantee, update both.
+
+## Writing tests
+
+- Use `#[laravel::test(app = common::create)]` and the helpers in `tests/common/mod.rs` (`create`, `configure_with`, `configure_refreshed`). Look at a sibling test before you write a new one.
+- The test `Tenant` model gets special behavior from its fields. A `name` of `db:<name>` sets the database name, `Down` puts the tenant in maintenance, `Pending` makes it pending, a `slug` of `remote` gives it its own server, and `<slug>.test` is its domain. Reuse these. Don't invent parallel fixtures.
+- A test that only makes sense in one mode returns early when the mode doesn't match. Check `TENANCY_TEST_ISOLATION` like the existing ones in `tests/isolation.rs` do. `tests/rows.rs` is self-contained, with its own app and migrations under `tests/database/rows*`.
+- Name tests as plain sentences about behavior: `a_spawned_task_keeps_its_tenant`, `no_tenant_can_be_given_the_central_database`.
+- Test behavior through the public API and real HTTP requests or jobs. Don't test Laravel Rust itself.
+
+## Code style
+
+- Return `laravel::Result` and use `laravel::abort*` for request-facing errors. Panic only on programmer or boot mistakes, such as no context, the provider not registered, or a bad key passed to `run` (`try_run` is the fallible version). Validate configuration eagerly in `TenancyServiceProvider::boot`.
+- No `unsafe`. No `.unwrap()` in `src/` outside tests. Recover poisoned mutexes with `PoisonError::into_inner` like the existing code does.
+- Keep the public surface small. `lib.rs` re-exports deliberately, and most modules are private. Mark pure functions and builders `#[must_use]`.
+- New settings go in `TenancyConfig` with a `TENANCY_*` env var, a default, and a doc comment, and get documented in the docs.
+- Comments explain *why*, in plain sentences. Doc comments say what something does for the caller.
+- Match the backend behavior that's already there. `schema` and `rows` isolation are PostgreSQL-only. Schema DDL uses its own single-connection pool, so it never joins a caller's transaction.
+
+## Docs live alongside the code
+
+A change that a user would notice isn't finished until the docs say so. Each module has a guide page: `http.rs` maps to `identification.md`, `queue.rs` to `queues.md`, `commands.rs` to `commands.md`, and so on. Also:
+
+- `docs/guide/feature-parity.md` and `docs/guide/coming-from-stancl.md` track every stancl/tenancy v4 feature. Update them whenever a feature lands, changes or is dropped.
+- New pages go in the sidebar in `docs/.vitepress/config.ts`.
+- The README's feature list and Contributing section should stay true.
+
+Write docs the way the existing pages are written: short, plain sentences, second person, concrete examples, no marketing.
+
+## Working in this repo (agents)
+
+- Don't guess. Look up config keys, env vars, Laravel Rust APIs and file paths in the code, in `Cargo.toml`, or in the installed framework's docs. Never guess from Laravel PHP or other Rust frameworks. If you can't verify something, say so.
+- Don't create branches. Don't commit or push unless asked. When you do commit, write the message as plain sentences that say what changed and why, like the existing history ("Limit how many tenants keep a connection pool, add try_run, ...").
+- Report what you ran honestly: which backends the tests ran on, what failed, and what you skipped.
+- Don't commit `.env` files or database files. `Cargo.lock` is not committed at the root, because this is a library. The example app's lockfile *is* committed.

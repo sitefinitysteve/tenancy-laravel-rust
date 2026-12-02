@@ -1,9 +1,12 @@
 use laravel::auth::{Authenticatable, RememberToken};
 use laravel::hash::PasswordHash;
-use laravel::model::{Faker, IntoCreate, create, factory, model};
+use laravel::model::{BelongsToMany, Faker, IntoCreate, create, factory, model};
 use laravel::time::Timestamp;
 
-#[model]
+use crate::models::Tenant;
+
+// Users are central: pinned to the central connection, they're the same person at every tenant.
+#[model(connection = "postgres")]
 #[derive(Authenticatable)]
 pub struct User {
     pub id: i64,
@@ -16,6 +19,10 @@ pub struct User {
     pub remember_token: Option<RememberToken>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+
+    /// The tenants the user is a member of.
+    #[belongs_to_many]
+    pub tenants: BelongsToMany<Tenant>,
 }
 
 #[factory(User)]

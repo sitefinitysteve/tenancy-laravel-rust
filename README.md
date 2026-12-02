@@ -3,6 +3,14 @@
   <a href="https://laravel.com/rust" target="_blank"><img src="https://raw.githubusercontent.com/laravel/art/master/logo-lockup/5%20SVG/2%20CMYK/1%20Full%20Color/laravel-logolockup-cmyk-red.svg" width="280" alt="Laravel Logo"></a>
 </p>
 
+<p align="center">
+  <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/"><strong>📖 Read the documentation</strong></a>
+  &nbsp;·&nbsp;
+  <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation">Installation</a>
+  &nbsp;·&nbsp;
+  <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl">Coming from Tenancy for Laravel</a>
+</p>
+
 # Tenancy for Laravel Rust
 
 Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as a package you add to an existing app.
@@ -12,8 +20,6 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 
 > [!WARNING]
 > Early and unreleased. Laravel Rust is in beta, and this package pins one exact version of it (`0.1.3`). A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
-
-**[Read the documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/)**
 
 ## Installation
 
@@ -109,9 +115,17 @@ What works today:
 - `tenant.url(..)` for links from jobs and commands, and `tenancy::storage::path` to keep tenants' files apart
 - Tests that get tenant databases of their own, cleaned up automatically, and a `for_tenant` helper for test requests
 
-Tenants must never see each other's data, so [how tenants are kept apart](docs/guide/isolation.md) says what is guaranteed, what is left to you, and how each guarantee is tested.
+Tenants must never see each other's data, so [how tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) says what is guaranteed, what is left to you, and how each guarantee is tested.
 
-The [documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/) covers each of these, and lists [what isn't here yet](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl#not-here-yet).
+## Documentation
+
+The [full documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/) goes through everything above, page by page:
+
+- **Introduction:** [Introduction](https://sitefinitysteve.github.io/tenancy-laravel-rust/), [Installation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation), [Coming from Tenancy for Laravel](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl) (including [what isn't here yet](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl#not-here-yet))
+- **Concepts:** [Tenants](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants), [Shared tables, schemas, or databases](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes), [Running code as a tenant](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant), [How tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation), [User impersonation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation)
+- **Identifying tenants:** [Tenant identification](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification)
+- **Tenant data:** [Migrations](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations), [Queues](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues), [Cache](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache), [Files and URLs](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls)
+- **Digging deeper:** [Testing](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing), [Console commands](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands)
 
 ## Where the ideas come from
 
@@ -126,7 +140,90 @@ It is not a port. A PHP process handles one request at a time, so Tenancy for La
 | `src/` | The package. |
 | `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar, and each tenant's dashboard reads only its own database. Run `laravel migrate --seed`, then log in as `test@example.com` with `password`. |
+| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar, and each tenant's dashboard reads only its own database. See [Running the example app](#running-the-example-app). |
+
+## Contributing
+
+### What you need
+
+- **Rust 1.99 or newer.** Both the package and the example app set it as `rust-version`.
+- **Node.js** 22.18+, 24.11+, or 26+, for the example app's frontend and the docs site.
+- **PostgreSQL**, for the example app. Its database user must be allowed to create databases, because every tenant gets its own database and the tests make copies of the central one. The default `postgres` superuser is fine.
+- **The [Laravel CLI](https://laravel.com/rust/docs/installation)**, optional. Without it, use `cargo run -- <command>` from `example-app/` wherever this section says `laravel <command>`.
+
+### Testing the package
+
+From the repository root:
+
+```shell
+cargo test
+```
+
+These tests use SQLite files in temporary directories, so you don't need a database server. To run them against PostgreSQL or MySQL, set `TENANCY_TEST_SERVER` to a server URL with no database name. Each test creates and cleans up its own databases there:
+
+```shell
+TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 cargo test
+
+# The same tests with a schema for each tenant instead of a database (PostgreSQL only)
+TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_ISOLATION=schema cargo test
+```
+
+The shared-table tests in `tests/rows.rs` only run when `TENANCY_TEST_ROWS_SERVER` is set to a PostgreSQL URL. Use an ordinary role, not a superuser, because superusers skip row-level security:
+
+```shell
+TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --test rows
+```
+
+Run `cargo clippy --all-targets` and `cargo fmt` before you open a pull request.
+
+### Running the example app
+
+The example app uses the package straight from this checkout (`path = ".."` in its `Cargo.toml`), so your changes to `src/` show up the next time it builds.
+
+1. Install the frontend dependencies and create your `.env`:
+
+   ```shell
+   cd example-app
+   npm install
+   cp .env.example .env
+   laravel key:generate
+   ```
+
+2. Check `DATABASE_URL` in `.env`. It defaults to `postgres://postgres@127.0.0.1/laravel`.
+
+3. Create the central tables and seed the demo data:
+
+   ```shell
+   laravel migrate --seed
+   ```
+
+   If the `laravel` database doesn't exist yet, `migrate` offers to create it. The seeder creates three tenants (`acme`, `globex` and `initech`), creates each one's database with its projects, and adds two users.
+
+4. Start the app, a queue worker and Vite together:
+
+   ```shell
+   laravel dev
+   ```
+
+   Without the Laravel CLI, `npm run dev` starts the same three processes. The app rebuilds and restarts when you change its Rust code or `.env`.
+
+5. Open `http://127.0.0.1:8000` and log in:
+
+   | Email | Password | Tenants |
+   | --- | --- | --- |
+   | `test@example.com` | `password` | Acme and Globex. Switch between them with the picker in the sidebar. |
+   | `peter@example.com` | `password` | Initech only. |
+
+To start over, run `laravel migrate:fresh --seed`. That rebuilds the central database. Tenant databases from earlier seeds stay and keep their projects. To empty those as well, run `laravel tenants:migrate-fresh` first, while the tenants are still listed in the central database; the seed then puts their projects back. `laravel tenants:list` shows each tenant and its database.
+
+### Testing the example app
+
+```shell
+cd example-app
+cargo test
+```
+
+The tests read `DATABASE_URL` from `.env`, so do step 2 above first. Each test gets a numbered copy of that database, such as `laravel_1`, and its own tenant databases. Nothing needs cleaning up afterwards. `npm run types:check` and `npm run check` check the frontend.
 
 ## License
 
