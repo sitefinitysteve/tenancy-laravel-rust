@@ -53,6 +53,7 @@ export default defineConfig({
           { text: 'Broadcasting', link: '/guide/broadcasting' },
           { text: 'Search', link: '/guide/search' },
           { text: 'Files and URLs', link: '/guide/files-and-urls' },
+          { text: 'Syncing resources', link: '/guide/syncing' },
         ],
       },
       {

@@ -62,6 +62,10 @@ pub struct Tenancy {
     pub(crate) sweep: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.
     role_checked: OnceLock<()>,
+    /// The central models whose records are copied into tenants, from `TenancyServiceProvider::sync`.
+    pub(crate) synced: Vec<crate::sync::Resource>,
+    /// The tenant connections' copy tables found to have a unique index on their link column.
+    pub(crate) linked: Mutex<std::collections::HashSet<String>>,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -97,7 +101,28 @@ impl Tenancy {
             testing,
             sweep: Mutex::new(sweep),
             role_checked: OnceLock::new(),
+            synced: Vec::new(),
+            linked: Mutex::default(),
         }
+    }
+
+    /// The synced model whose records the table of attachments names `name`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when no synced model is registered under that name, as for a job queued
+    /// before the model stopped being synced.
+    pub(crate) fn resource(&self, name: &str) -> Result<crate::sync::Resource> {
+        self.synced
+            .iter()
+            .find(|resource| resource.name == name)
+            .copied()
+            .ok_or_else(|| {
+                laravel::abort_with(
+                    500,
+                    format!("no synced model's records are kept in `{name}`: register it with `.sync::<..>()`"),
+                )
+            })
     }
 
     /// # Panics

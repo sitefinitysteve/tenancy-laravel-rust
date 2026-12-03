@@ -105,9 +105,22 @@ pub(crate) async fn find_by_route_key<M: laravel::model::Model>(key: String) -> 
     laravel::model::__find_by_route_key::<M>(key).await
 }
 
+/// Finds the `M` whose primary key is `key`.
+pub(crate) async fn find<M: laravel::model::Model>(key: M::Key) -> Result<Option<M>> {
+    laravel::model::__query::<M>()
+        .filter(M::META.key.eq(key))
+        .first()
+        .await
+}
+
 /// Returns every `M`.
 pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
     laravel::model::__query::<M>().get().await
+}
+
+/// The key of `model`, as text: how the package records a synced record outside its table.
+pub(crate) fn key_text<M: laravel::model::Model>(model: &M) -> String {
+    M::META.key.get(model).to_string()
 }
 
 /// Deletes `model`'s row.

@@ -23,6 +23,8 @@ hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.11"
+# For a task-local flag only. Laravel Rust already depends on it.
+tokio = { version = "1", default-features = false, features = ["rt"] }
 tracing = "0.1"
 
 # Laravel Rust's database crate only compiles once a database driver is enabled, which every

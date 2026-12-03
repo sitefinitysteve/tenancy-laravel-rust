@@ -511,7 +511,7 @@ impl Entry {
         Ok(self)
     }
 
-    fn of<T: Tenantable>(tenant: &T) -> Self {
+    pub(crate) fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
             key: tenant.tenant_key(),
             id: primary_key(tenant),
@@ -528,6 +528,8 @@ impl Entry {
 pub(crate) struct Catalog {
     pub model: &'static str,
     pub find: fn(String) -> Boxed<Option<Entry>>,
+    /// Finds the tenant whose primary key, as text, is the one given.
+    pub find_by_id: fn(String) -> Boxed<Option<Entry>>,
     pub find_by_domain: fn(String) -> Boxed<Option<Entry>>,
     pub all: fn() -> Boxed<Vec<Entry>>,
     /// The tenants that are pending.
@@ -546,6 +548,16 @@ impl Catalog {
         Self {
             model: T::META.name,
             find: |key| Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(Entry::of)) }),
+            find_by_id: |id| {
+                Box::pin(async move {
+                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+                        return Ok(None);
+                    };
+                    let tenant = scope::central(framework::find::<T>(key)).await?;
+
+                    Ok(tenant.as_ref().map(Entry::of))
+                })
+            },
             find_by_domain: |domain| {
                 Box::pin(async move {
                     let tenant = scope::central(async { T::find_by_domain(&domain).await }).await?;

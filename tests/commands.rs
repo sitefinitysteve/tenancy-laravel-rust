@@ -39,8 +39,8 @@ async fn every_tenant_is_migrated(app: Application) -> laravel::Result<()> {
     app.command("tenants:migrate")
         .await
         .assert_successful()
-        .assert_error_output_contains("acme: ran 4 migration(s).")
-        .assert_error_output_contains("globex: ran 4 migration(s).");
+        .assert_error_output_contains("acme: ran 5 migration(s).")
+        .assert_error_output_contains("globex: ran 5 migration(s).");
     app.command("tenants:migrate --tenant acme")
         .await
         .assert_successful()
@@ -313,7 +313,7 @@ async fn a_tenants_database_is_rebuilt_and_seeded(app: Application) -> laravel::
     app.command("tenants:migrate-fresh --seed")
         .await
         .assert_successful()
-        .assert_error_output_contains("acme: rebuilt, ran 4 migration(s).");
+        .assert_error_output_contains("acme: rebuilt, ran 5 migration(s).");
 
     assert_eq!(acme.run(common::names()).await?, ["Welcome"]);
 

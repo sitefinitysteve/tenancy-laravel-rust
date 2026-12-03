@@ -9,7 +9,7 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
-use laravel::model::{self, create, model, update};
+use laravel::model::{self, Changes, Draft, Hooks, create, model, update};
 use laravel::queue::{Queueable, job};
 use laravel::routing::Params;
 use laravel::routing::Router;
@@ -19,7 +19,8 @@ use laravel::time::ToSpan;
 use tenancy::broadcast::TenantChannel;
 use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant, ScopeSessions};
 use tenancy::queue::TenantAware;
-use tenancy::{Current, TenancyServiceProvider, Tenantable};
+use tenancy::sync::Columns;
+use tenancy::{Current, Synced, TenancyServiceProvider, Tenantable};
 
 #[model(connection = "central", route_key = "slug")]
 pub struct Tenant {
@@ -148,6 +149,54 @@ pub struct User {
     pub remember_token: Option<RememberToken>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// A customer's account, kept in the central database and copied into each tenant it's attached
+/// to.
+#[model(connection = "central")]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+    pub email: String,
+    pub plan: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Synced for Account {
+    type TenantModel = Member;
+
+    fn columns() -> Columns<Self, Member> {
+        Columns::linked_by(Member::account_id)
+            .column(Account::name, Member::name)
+            .column(Account::email, Member::email)
+    }
+}
+
+/// A tenant's copy of an account, with a role of the tenant's own.
+#[model(hooks)]
+pub struct Member {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+    pub email: String,
+    pub role: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Hooks for Member {
+    async fn creating(_: &mut Draft<Self>) -> laravel::Result<()> {
+        tenancy::sync::creating::<Account>()
+    }
+
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        tenancy::sync::updating::<Account>(changes)
+    }
+
+    async fn deleting(&self) -> laravel::Result<()> {
+        tenancy::sync::deleting::<Account>()
+    }
 }
 
 /// The names of the projects in the database the caller's queries go to.
@@ -281,6 +330,22 @@ pub fn create_refreshed_from(builder: ApplicationBuilder) -> Application {
 }
 
 pub fn configure() -> ApplicationBuilder {
+    configure_providing(provider())
+}
+
+/// The package's provider as the test application registers it.
+pub fn provider() -> TenancyServiceProvider<Tenant> {
+    bare_provider().sync::<Account>()
+}
+
+/// The package's provider with the test tenant migrations, and nothing synced.
+pub fn bare_provider() -> TenancyServiceProvider<Tenant> {
+    TenancyServiceProvider::<Tenant>::new()
+        .migrations(laravel::db::migrations!("tests/database/migrations/tenant"))
+}
+
+/// As [`configure`], with the package's provider set up another way.
+pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([
@@ -322,11 +387,8 @@ pub fn configure() -> ApplicationBuilder {
             middleware.append(audit);
             middleware.prepend(outermost);
         })
-        .with_providers(|providers| {
-            providers.add(
-                TenancyServiceProvider::<Tenant>::new()
-                    .migrations(laravel::db::migrations!("tests/database/migrations/tenant")),
-            );
+        .with_providers(move |providers| {
+            providers.add(provider);
         })
 }
 

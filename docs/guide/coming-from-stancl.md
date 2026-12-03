@@ -53,6 +53,10 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
+| `SyncMaster`, `Syncable` | [`impl tenancy::Synced`](/guide/syncing) on the central model and optional [`Hooks` guards](/guide/syncing#guarding-the-copy-model) on `TenantModel` |
+| `getSyncedAttributeNames()` | [`Synced::columns()`](/guide/syncing#declaring-synced-columns) returning typed `Columns` pairs |
+| `$centralUser->tenants()->attach($tenant)` | [`user.attach(&tenant).await?`](/guide/syncing#attaching-and-detaching) (and `user.detach(&tenant).await?`) |
+| `$centralUser->tenants` | [`user.attached_tenants().await?`](/guide/syncing#attaching-and-detaching) |
 
 ## Names that changed
 
@@ -83,6 +87,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns the user ID and redirect path so you perform the login yourself |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
 | `--tenants=` | `--tenant` (repeatable) | One tenant per flag, matching Laravel Rust CLI conventions |
+| `$centralUser->tenants()` | `user.attached_tenants()` | An app-declared `#[belongs_to_many] tenants` would shadow a trait method named `tenants` |
 
 ## What's different
 
@@ -100,6 +105,8 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Common platform keys are reserved by default.** Tenancy for Laravel has no built-in reserved subdomain list. Here, keys such as `www`, `api`, and `admin` (plus the first label of any nested central domain) are [reserved out of the box](/guide/identification#reserved-keys): requests naming them return `404`, `create_database()` refuses them, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) checks them at sign-up. Add your own with `TENANCY_RESERVED_KEYS` or free built-in keys in `with_config`.
 
+**Resource syncing is one-way.** In Tenancy for Laravel, editing a synced model inside one tenant bubbles back up to the central database and fans out to every other tenant. That lets a tenant admin or a bug in one tenant rewrite a shared user across other tenants they have no access to. Here, [resource syncing](/guide/syncing#why-changes-flow-only-one-way) flows only from central to attached tenants, and optional `Hooks` guards on the copy model protect copy integrity by refusing local creates, deletes, and edits to synced columns.
+
 ## Not here yet
 
 These features from Tenancy for Laravel do not have a counterpart yet. See [Versus stancl/tenancy](/guide/feature-parity) for the complete v4 comparison.
@@ -110,4 +117,3 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
 - Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust does not yet allow a package to conditionally wrap `migrate:fresh`, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.
-- Resource syncing (copying shared models like users between central and tenant databases).

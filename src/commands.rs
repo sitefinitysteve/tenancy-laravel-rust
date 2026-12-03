@@ -8,6 +8,7 @@ use laravel::db::Seeders;
 use laravel::str::Str as _;
 use laravel::task;
 
+use crate::sync;
 use crate::tenancy::{Tenancy, is_key};
 use crate::tenant::Entry;
 
@@ -229,6 +230,11 @@ pub async fn fresh(
             tenancy.drop_database(&tenant).await?;
             tenancy.create_database(&tenant).await?;
             let ran = tenancy.migrate(&tenant, |_| {}).await?;
+            // The rebuilt database lost the tenant's synced copies, which its attachments still
+            // say it has.
+            if !tenancy.synced.is_empty() {
+                sync::sync_tenant(&tenancy, &tenant, &tenancy.synced).await?;
+            }
             if let Some(seeder) = seeder {
                 tenancy.seed(&tenant, seeder).await?;
             }
@@ -236,6 +242,66 @@ pub async fn fresh(
             Ok(format!("rebuilt, {}", migrated(ran)))
         }
         .await;
+
+        Ok::<_, laravel::Error>((tenant.key, outcome))
+    })
+    .await?;
+
+    Ok(report(outcomes, console))
+}
+
+/// Bring tenants' synced copies up to date: make missing ones, put back changed columns, and
+/// remove copies of records no longer attached.
+#[command("tenants:sync")]
+pub async fn sync_copies(
+    /// Sync only the copies of this model, named as its struct is, such as `User`.
+    model: Option<String>,
+    /// Sync only this tenant. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY")]
+    tenants: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
+    skipped: Vec<String>,
+    /// How many tenants to sync at the same time.
+    #[arg(long, default_value_t = 4)]
+    concurrency: usize,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let resources: Vec<_> = tenancy
+        .synced
+        .iter()
+        .filter(|resource| model.as_deref().is_none_or(|model| resource.model == model))
+        .copied()
+        .collect();
+    if resources.is_empty() {
+        return Err(laravel::abort_with(
+            404,
+            match model {
+                Some(model) => {
+                    format!("`{model}` isn't synced: register it with `.sync::<{model}>()`")
+                }
+                None => "no models are synced: register one with `.sync::<..>()`".to_owned(),
+            },
+        ));
+    }
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+    let tenants = selected(&tenancy, &tenants, &skipped).await?;
+
+    let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
+        let outcome = sync::sync_tenant(&tenancy, &tenant, &resources)
+            .await
+            .map(|copies| {
+                format!(
+                    "{copies} synced cop{}.",
+                    if copies == 1 { "y" } else { "ies" }
+                )
+            });
 
         Ok::<_, laravel::Error>((tenant.key, outcome))
     })

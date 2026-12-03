@@ -93,6 +93,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `--skip-tenants` | ✅ | ✅ | `--skip-tenant` (repeatable) |
 | `tenants:migrate-fresh` | ✅ | ✅ | |
 | `tenants:seed` | ✅ | ✅ | |
+| `tenants:sync` | ❌ | ✅ | Reconciles [synced resources](/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
 | `tenants:rollback` | ✅ | ➖ | Laravel Rust migrations are forward-only |
 | `tenants:run` | ✅ | ❌ | [Write a command](/guide/commands#writing-a-command-of-your-own) using `tenant.run(..)` |
 | `tenant:tinker` | ✅ | ➖ | Laravel Rust has no `tinker` |
@@ -104,7 +105,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | --- | :---: | :---: | --- |
 | User impersonation | ✅ | ✅ | [`tenancy::impersonation`](/guide/impersonation) |
 | Testing helpers | ✅ | ✅ | [`for_tenant`](/guide/testing) |
-| Resource syncing | ✅ | ❌ | |
+| Resource syncing | ✅ | 🟡 | [One-way syncing](/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | Route [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |
 | Inertia | ✅ | ✅ | Used in the [example app](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/example-app) |
 | Telescope tags | ✅ | ➖ | No Telescope in Laravel Rust |

@@ -72,6 +72,21 @@ fn configure_with(
     queue: &'static str,
     migrations: laravel::db::Migrations,
 ) -> laravel::foundation::ApplicationBuilder {
+    configure_providing(
+        server,
+        queue,
+        migrations,
+        TenancyServiceProvider::<Tenant>::new(),
+    )
+}
+
+/// As [`configure_with`], with the package's provider set up another way.
+fn configure_providing(
+    server: &str,
+    queue: &'static str,
+    migrations: laravel::db::Migrations,
+    provider: TenancyServiceProvider<Tenant>,
+) -> laravel::foundation::ApplicationBuilder {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let name = format!(
@@ -102,8 +117,8 @@ fn configure_with(
                 });
             });
         })
-        .with_providers(|providers| {
-            providers.add(TenancyServiceProvider::<Tenant>::new());
+        .with_providers(move |providers| {
+            providers.add(provider);
         })
 }
 
@@ -568,6 +583,56 @@ async fn a_unique_index_or_foreign_key_that_spans_tenants_is_refused() -> larave
         })
         .await;
     }
+
+    Ok(())
+}
+
+/// A central record that would be copied into tenants' shared tables.
+#[model(connection = "central", table = "accounts")]
+pub struct Account {
+    pub id: i64,
+    pub name: String,
+}
+
+/// A tenant's copy of an account, in a table every tenant shares.
+#[model(table = "members")]
+pub struct Member {
+    pub id: i64,
+    pub account_id: i64,
+    pub name: String,
+}
+
+impl tenancy::Synced for Account {
+    type TenantModel = Member;
+
+    fn columns() -> tenancy::sync::Columns<Self, Member> {
+        tenancy::sync::Columns::linked_by(Member::account_id).column(Account::name, Member::name)
+    }
+}
+
+#[laravel::test]
+async fn syncing_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    // A copy's link column is unique across the table, which every tenant shares here, so one
+    // tenant's copy would stand in the way of another's.
+    let app = configure_providing(
+        &server,
+        "sync",
+        laravel::db::Migrations::default(),
+        TenancyServiceProvider::<Tenant>::new().sync::<Account>(),
+    )
+    .create();
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("`TENANCY_ISOLATION=rows`"),
+        "{error:#}"
+    );
 
     Ok(())
 }

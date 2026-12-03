@@ -41,6 +41,8 @@ This holds across all async control flow:
 
 **With `TENANCY_SCHEMA_ROLES=true`, the package only uses roles under `TENANCY_DATABASE_PREFIX` and refuses privileged existing roles.** A role name must start with `TENANCY_DATABASE_PREFIX` and cannot be the role your application signs in as. When creating, connecting to, or dropping a tenant, any existing role of that name that can sign in, has privileges of its own (such as `SUPERUSER` or `CREATEROLE`), or belongs to another role is refused. PostgreSQL does not record who made a role, so dedicate `TENANCY_DATABASE_PREFIX` to tenant roles.
 
+**Synced resources only reach attached tenants and flow one way.** In `database` and `schema` isolation (`TENANCY_ISOLATION=rows` is refused at boot), only tenants explicitly attached to a central record receive a copy; unattached tenants receive nothing. At boot, the package verifies that the central model is pinned to the central connection, `TenantModel` is not pinned to central, and `columns()` is non-empty and excludes the copy's primary key and link column; unregistered models fail closed if you call `attach`, `detach`, `attached_tenants`, or `tenancy::resync` on them. Memberships store the tenant's primary key alongside its key, so a later tenant that reuses a deleted tenant's key never receives old copies, and a tenant whose key changes keeps its own. Rolled-back central writes never sync, because membership marks roll back with the transaction and sync jobs dispatch only after commit. See [Syncing resources](/guide/syncing).
+
 ## What's yours to do
 
 Laravel Rust does not yet provide hooks for a package to enforce these automatically. Each item links to the guide that covers it:
@@ -60,6 +62,7 @@ Laravel Rust does not yet provide hooks for a package to enforce these automatic
 - Implement `claim_pending` with a single conditional update so concurrent sign-ups cannot claim the same pending tenant. See [Pending tenants](/guide/tenants#pending-tenants).
 - Use the database cache driver when tenants have their own users, because Laravel stores password reset tokens in the cache keyed by user ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
 - Do not copy `users` rows with their password hashes between tenants. If two tenants have identical user rows and password hashes, anyone with the password on one tenant can sign in on the other.
+- Call `tenancy::resync(..)` (or run `laravel tenants:sync`) after quiet writes, bulk query writes, or raw SQL on a synced central model, and add the optional `Hooks` guards on the copy model if you want to prevent accidental local edits to synced columns (guards protect the copy's integrity rather than isolation, and `tenants:sync` repairs any drift). See [Syncing resources](/guide/syncing#bulk-writes-and-repairing-drift).
 - Authorize the caller for the tenant. Identification selects a database; it does not prove the caller has permission to use it. This is especially important for [header](/guide/identification#a-header-that-names-the-tenant) and [origin](/guide/identification#the-page-that-made-the-request) identification.
 
 ## Middleware around identification
@@ -74,6 +77,6 @@ Global middleware you `prepend` runs around identification instead: both before 
 
 ## How it's tested
 
-`tests/isolation.rs` has a regression test for every guarantee on this page. The test suite deliberately creates a `projects` table in the central database with the same name as the tenant table: if any query accidentally strays to the central database, it returns central rows and fails the test immediately.
+`tests/isolation.rs` has a regression test for every guarantee on this page, and `tests/sync.rs` has one for each guarantee of synced resources. The test suite deliberately creates `projects` and `members` tables in the central database with the same names as the tenants' tables: if any query accidentally strays to the central database, it returns central rows and fails the test immediately.
 
 The full suite runs on SQLite, PostgreSQL, and MySQL, including a test that starts a real queue worker and verifies that both a tenant job and its `failed` hook execute against the right tenant database.

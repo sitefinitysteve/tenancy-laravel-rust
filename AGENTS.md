@@ -63,7 +63,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
 7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** That boundary is why `Cargo.toml` accepts only the versions of Laravel Rust the suite has passed on (`>=0.1.4, <=0.1.5`), and CI runs every job on each of them. Accepting a new version means rechecking that one file, running the full matrix on it, and adding it to the range and to CI's `laravel` lists. Don't widen the range as a side effect of other work.
 
-`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each. If you add, change or remove a guarantee, update both.
+`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources). If you add, change or remove a guarantee, update both.
 
 ## Writing tests
 

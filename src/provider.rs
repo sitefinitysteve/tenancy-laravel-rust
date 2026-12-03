@@ -8,14 +8,17 @@ use laravel::container::{Container, Registrar};
 use laravel::db;
 use laravel::db::Migrations;
 use laravel::db::sqlx::AssertSqlSafe;
+use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
+use laravel::model::Deleted;
 use laravel::session::StartSession;
 
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::scope;
+use crate::sync::{self, Resource, Synced};
 use crate::tenancy::{Isolation, Tenancy, central_schema_statements, is_key};
-use crate::tenant::{Catalog, Tenantable};
+use crate::tenant::{Catalog, Entry, Tenantable};
 use crate::testing::databases;
 
 /// Installs tenancy into an application, for the tenants kept in the model `T`.
@@ -33,6 +36,7 @@ use crate::testing::databases;
 /// ```
 pub struct TenancyServiceProvider<T> {
     migrations: Migrations,
+    synced: Vec<Resource>,
     tenants: PhantomData<fn() -> T>,
 }
 
@@ -41,6 +45,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     pub fn new() -> Self {
         Self {
             migrations: Migrations::default(),
+            synced: Vec::new(),
             tenants: PhantomData,
         }
     }
@@ -52,6 +57,21 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     #[must_use]
     pub fn migrations(mut self, migrations: Migrations) -> Self {
         self.migrations = migrations;
+        self
+    }
+
+    /// Copies `M`'s records into the tenants they're attached to, and keeps the copies up to date.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(laravel::db::migrations!("database/migrations/tenant"))
+    ///     .sync::<User>();
+    /// ```
+    ///
+    /// See [`Synced`](crate::Synced) for declaring what's copied.
+    #[must_use]
+    pub fn sync<M: Synced>(mut self) -> Self {
+        self.synced.push(Resource::of::<M>());
         self
     }
 }
@@ -127,14 +147,29 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             api.prepend(IdentifyTenant::BY_HEADER);
         });
 
+        if !self.synced.is_empty() {
+            for resource in &self.synced {
+                (resource.listen)(app.events());
+            }
+            // A deleted tenant's attachments go with it, so no later tenant given its key could be
+            // mistaken for it.
+            app.events().listen(|event: Event<Deleted<T>>| {
+                let id = Entry::of(&event.model).id;
+
+                sync::forget_tenant(id)
+            });
+        }
+
         if let Some(central) = central {
-            app.instance(Tenancy::new(
+            let mut tenancy = Tenancy::new(
                 settings,
                 Catalog::of::<T>(),
                 self.migrations.clone(),
                 (name, central),
                 testing.then_some(configured),
-            ));
+            );
+            tenancy.synced.clone_from(&self.synced);
+            app.instance(tenancy);
         }
     }
 
@@ -179,6 +214,26 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                      such as `www`, made of letters, digits, `-`, and `_`, not hosts"
                 ),
             ));
+        }
+        if !tenancy.synced.is_empty() && tenancy.isolation()? == Isolation::Rows {
+            return Err(laravel::abort_with(
+                500,
+                "synced models aren't supported with `TENANCY_ISOLATION=rows` yet: a copy's link column \
+                 would need to be unique within each tenant. Use `database` or `schema` isolation",
+            ));
+        }
+        let mut names = std::collections::HashSet::new();
+        for resource in &tenancy.synced {
+            if !names.insert(resource.name) {
+                return Err(laravel::abort_with(
+                    500,
+                    format!(
+                        "`{}` is registered with `.sync::<..>()` twice, or shares its table with another synced model",
+                        resource.model
+                    ),
+                ));
+            }
+            (resource.check)(&tenancy)?;
         }
         if tenancy.config.schema_roles && tenancy.isolation()? == Isolation::Schema {
             // Each tenant's role is named after its schema, so the prefix is all that keeps the

@@ -31,6 +31,8 @@ Drops each tenant's database and rebuilds it from scratch using your tenant migr
 laravel tenants:migrate-fresh --tenant acme --seed
 ```
 
+If you use [resource syncing](/guide/syncing), it resyncs that tenant's memberships afterwards since rebuilding wipes its copies.
+
 ## `tenants:drop`
 
 Drops tenant databases while keeping their rows in the central `tenants` table. Run this before `migrate:fresh`, which wipes your central database (including `tenants`) and would otherwise leave orphaned tenant databases behind:
@@ -53,6 +55,17 @@ laravel tenants:seed --skip-tenant globex
 ```
 
 Each seeder runs inside the tenant's context, so any models it creates are written to that tenant's database. `db:seed` still runs against your central database using the same seeder registry; create a dedicated seeder name if your central and tenant seed data differ.
+
+## `tenants:sync`
+
+Reconciles [synced resources](/guide/syncing) across tenants: creates missing copies, overwrites drifted synced columns, and removes copies that no longer have a matching membership. Uses the same tenant-selection flags and per-tenant reporting as `tenants:migrate`, and accepts an optional model name to sync a single resource:
+
+```shell
+laravel tenants:sync
+laravel tenants:sync User
+laravel tenants:sync User --tenant acme --tenant globex
+laravel tenants:sync --skip-tenant globex --concurrency 4
+```
 
 ## `tenants:down` and `tenants:up`
 
