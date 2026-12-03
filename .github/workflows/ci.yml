@@ -7,6 +7,10 @@ on:
   pull_request:
     paths-ignore: ['docs/**', 'example-app/**', '**.md']
   workflow_dispatch:
+  # Every day, so a new Laravel Rust release is tested even when nothing here changed. The
+  # 'latest' jobs pick it up because the package has no lockfile.
+  schedule:
+    - cron: '0 6 * * *'
 
 permissions:
   contents: read
@@ -39,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.1.4', '0.1.5']
+        laravel: ['0.1.4', 'latest']
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -47,6 +51,7 @@ jobs:
         with:
           key: laravel-${{ matrix.laravel }}
       - name: Use Laravel Rust ${{ matrix.laravel }}
+        if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
 
@@ -57,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         isolation: [database, schema]
-        laravel: ['0.1.4', '0.1.5']
+        laravel: ['0.1.4', 'latest']
     services:
       postgres:
         image: postgres:18
@@ -76,6 +81,7 @@ jobs:
         with:
           key: laravel-${{ matrix.laravel }}
       - name: Use Laravel Rust ${{ matrix.laravel }}
+        if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
 
@@ -85,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.1.4', '0.1.5']
+        laravel: ['0.1.4', 'latest']
     services:
       postgres:
         image: postgres:18
@@ -106,6 +112,7 @@ jobs:
       - name: Create the ordinary role
         run: psql postgres://postgres:postgres@127.0.0.1:5432/postgres -c "create role app login password 'password' createdb"
       - name: Use Laravel Rust ${{ matrix.laravel }}
+        if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test --test rows
 
@@ -115,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.1.4', '0.1.5']
+        laravel: ['0.1.4', 'latest']
     services:
       mysql:
         image: mysql:8.4
@@ -133,5 +140,6 @@ jobs:
         with:
           key: laravel-${{ matrix.laravel }}
       - name: Use Laravel Rust ${{ matrix.laravel }}
+        if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
