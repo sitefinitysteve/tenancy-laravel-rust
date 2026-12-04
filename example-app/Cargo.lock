@@ -4047,7 +4047,7 @@ dependencies = [
 
 [[package]]
 name = "tenancy-laravel-rust"
-version = "0.10.1"
+version = "0.11.0"
 dependencies = [
  "hmac",
  "laravel-rust",
