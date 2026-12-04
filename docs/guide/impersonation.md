@@ -6,11 +6,11 @@ Because each tenant has its own isolated session, your central app cannot log yo
 
 ## The tokens table
 
-Impersonation tokens live in your central database. Add a migration in `database/migrations` containing the `tables!` macro:
+Impersonation tokens live in your central database. Add a migration in `database/migrations` containing the `table!` macro:
 
 ```rust
 // database/migrations/2026_12_01_000002_create_tenant_impersonation_tokens_table.rs
-tenancy::impersonation::tables!();
+tenancy::impersonation::table!();
 ```
 
 ## Making a token
@@ -19,7 +19,7 @@ From your central application, generate a token for the target tenant and user I
 
 ```rust
 use laravel::prelude::*;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 pub async fn impersonate(/* tenant and user_id from your admin screen */) -> laravel::Result<Redirect> {
     let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
@@ -45,12 +45,13 @@ use laravel::routing::Params;
 
 route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Auth<User>| -> laravel::Result<Redirect> {
     let impersonation = tenancy::impersonation::redeem(&token).await?;
-    let id: i64 = impersonation.user_id.parse().map_err(|_| laravel::abort(403))?;
-    let user = User::find_or_fail(id).await?;
+    let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
     auth.login(&user).await?;
 
-    Ok(Redirect::to(impersonation.redirect_url))
+    Ok(impersonation.redirect())
 });
 ```
 
-Tokens are single-use, expire after 1 minute, and only work on the tenant they were issued for. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.
+`impersonation.user_id::<K>()?` parses the stored user ID and returns `403` if it cannot be parsed as `K`. Use `impersonation.redirect()` to build the `Redirect`, or `impersonation.redirect_url()` if you need the path string directly.
+
+Tokens are single-use, expire after `TENANCY_IMPERSONATION_LIFETIME` seconds (default `60`), and follow Laravel's clock (`laravel::now()`), so `app.travel(..)` expires them in tests. Each token records the tenant's primary key (`tenant_id`) as well as its key, so a token made for a deleted tenant is refused at a newer tenant given the same key. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.

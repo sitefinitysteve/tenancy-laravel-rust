@@ -1,7 +1,7 @@
 use laravel::db;
 use laravel::inertia::{self, Page, props};
 use laravel::prelude::*;
-use tenancy::Current;
+use tenancy::http::Current;
 
 use crate::models::{Project, Tenant};
 

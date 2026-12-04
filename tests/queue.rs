@@ -101,7 +101,7 @@ impl RecordStep {
     async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
         run.step(
             "record",
-            tenancy::queue::TenantAware::run(async {
+            tenancy::queue::as_tenant(async {
                 let tenant = tenancy::key().unwrap_or_else(|| "central".to_owned());
                 laravel::model::create!(Project {
                     name: format!("step ran as {tenant}")

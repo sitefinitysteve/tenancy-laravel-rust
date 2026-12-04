@@ -3,7 +3,7 @@
 Requests to a tenant's subdomain already run in that tenant's context. Everywhere else, such as console commands, scheduled tasks, or central admin pages, use `run` to execute code as a specific tenant:
 
 ```rust
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 let count = acme.run(async { Project::query().count().await }).await?;
 ```

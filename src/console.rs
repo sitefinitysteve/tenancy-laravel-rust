@@ -1,0 +1,115 @@
+//! Choosing tenants in your own console commands.
+
+use laravel::Result;
+use laravel::console::clap;
+
+use crate::tenancy::{Tenancy, is_key};
+use crate::tenant::{Entry, Tenantable, find};
+
+/// The `--tenant` and `--skip-tenant` options the `tenants:*` commands take, for a command of
+/// your own:
+///
+/// ```ignore
+/// use laravel::console::command;
+/// use tenancy::console::Tenants;
+///
+/// /// Send each tenant's weekly report.
+/// #[command("reports:send")]
+/// pub async fn send(#[command(flatten)] tenants: Tenants) -> laravel::Result<()> {
+///     for tenant in tenants.get::<Tenant>().await? {
+///         tenant.run(async { WeeklyReport::send().await }).await?;
+///     }
+///
+///     Ok(())
+/// }
+/// ```
+///
+/// `laravel reports:send` runs for every tenant, `--tenant acme --tenant globex` for those two,
+/// and `--skip-tenant acme` for every tenant but `acme`.
+#[derive(Debug, Clone, Default, clap::Args)]
+pub struct Tenants {
+    /// Run for only this tenant. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY")]
+    keys: Vec<String>,
+    /// Leave out this tenant. Repeat the option to name several.
+    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "keys")]
+    skipped: Vec<String>,
+}
+
+impl Tenants {
+    /// The tenants named with `--tenant`, or every tenant, less the ones named with
+    /// `--skip-tenant`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when a key names no tenant, or `T` isn't the model you gave
+    /// `TenancyServiceProvider`.
+    pub async fn get<T: Tenantable>(&self) -> Result<Vec<T>> {
+        let tenancy = Tenancy::resolve().await;
+        if tenancy.catalog.model != T::META.name {
+            return Err(laravel::Error::msg(format!(
+                "`{}` isn't your tenant model: `TenancyServiceProvider` was given `{}`",
+                T::META.name,
+                tenancy.catalog.model
+            )));
+        }
+
+        let mut tenants = Vec::new();
+        for entry in self.entries(&tenancy).await? {
+            // A tenant deleted since it was listed is left out, as it would have been a moment
+            // later.
+            tenants.extend(find::<T>(entry.key).await?);
+        }
+
+        Ok(tenants)
+    }
+
+    /// Just the tenant `key`.
+    pub(crate) fn only(key: String) -> Self {
+        Self {
+            keys: vec![key],
+            skipped: Vec::new(),
+        }
+    }
+
+    /// The tenants to run for, as the package's commands use them.
+    pub(crate) async fn entries(&self, tenancy: &Tenancy) -> Result<Vec<Entry>> {
+        // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant
+        // it meant to protect in the run, which for `tenants:migrate-fresh` drops its database.
+        // The tenants are skipped by the keys they were found with, since a database that
+        // compares without case would find `acme` for `ACME`, which a comparison here wouldn't
+        // match.
+        let mut skipping = Vec::new();
+        for key in &self.skipped {
+            let found = if is_key(key) {
+                (tenancy.catalog.find)(key.clone()).await?
+            } else {
+                None
+            };
+            let Some(tenant) = found else {
+                return Err(laravel::abort_with(
+                    404,
+                    format!("there's no tenant `{key}` to skip"),
+                ));
+            };
+            skipping.push(tenant.key);
+        }
+
+        let mut tenants: Vec<Entry> = Vec::new();
+        if self.keys.is_empty() {
+            tenants = (tenancy.catalog.all)().await?;
+        }
+        for key in &self.keys {
+            if tenants.iter().any(|tenant| tenant.key == *key) {
+                continue;
+            }
+            let tenant = (tenancy.catalog.find)(key.clone())
+                .await?
+                .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
+            tenants.push(tenant);
+        }
+        tenants.retain(|tenant| !skipping.contains(&tenant.key));
+
+        Ok(tenants)
+    }
+}

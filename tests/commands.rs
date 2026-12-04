@@ -2,6 +2,7 @@ mod common;
 
 use common::{Project, Tenant};
 use laravel::model::{create, update};
+use tenancy::HasPending as _;
 use tenancy::testing::prelude::*;
 
 #[laravel::test(app = common::create)]

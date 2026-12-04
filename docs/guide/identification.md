@@ -90,13 +90,31 @@ Global middleware you `append` runs after identification, inside the tenant's co
 
 ## Remembering the tenant
 
-By default, every request looks up its tenant in the central database. To cache lookups in memory for a short window, set `TENANCY_CACHE_SECONDS`:
+By default, every request looks up its tenant in the central database. To cache lookups in memory for a short window, set `TENANCY_LOOKUP_CACHE` in seconds:
 
 ```ini
-TENANCY_CACHE_SECONDS=30
+TENANCY_LOOKUP_CACHE=30
 ```
 
-Each server process caches the tenants it sees, so changes to a tenant (such as putting it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it) can take up to that many seconds to reach every process. Queued jobs always load their tenant fresh from the database.
+Each server process caches the tenants it sees, so changes to a tenant (such as putting it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it) can take up to that many seconds to reach every process. Queued jobs always load their tenant fresh from the database. (`TENANCY_CACHE_SECONDS`, its name before 0.11, is still read as a fallback.)
+
+## Custom error pages
+
+Identification failures return typed errors that derive Laravel's `Status`:
+
+- `tenancy::http::TenantNotFound` (`404`): unknown key, reserved key, pending tenant, malformed or conflicting headers, or a route behind `RequireTenant` / `Current<T>` hit centrally.
+- `tenancy::http::TenantDownForMaintenance` (`503`): a tenant that is down for maintenance. The provider calls `dont_report::<TenantDownForMaintenance>()` so maintenance responses do not fill your error logs.
+
+Match either type in `with_errors` to render your own error page:
+
+```rust
+Application::configure()
+    .with_errors(|errors| {
+        errors.render(|_: &tenancy::http::TenantNotFound, _request, status| {
+            Some((status, view("errors/no-workspace", data! {})).into_response())
+        });
+    })
+```
 
 ## Sessions
 
@@ -125,7 +143,7 @@ route.middleware(RequireTenant).group(|route| {
 });
 ```
 
-`RequireTenant` returns `404` in the central context, and `RequireCentral` returns `404` on a tenant's domain. Routes with neither middleware are accessible in both, which is useful for shared pages like a login form.
+`RequireTenant` returns `404` in the central context, and `RequireCentral` returns `404` on a tenant's domain. Routes with neither middleware are accessible in both, which is useful for shared pages like a login form; take `Option<Current<Tenant>>` in their handlers to tell whether a request came from a tenant or a central domain.
 
 ## A domain of the tenant's own
 

@@ -11,6 +11,7 @@ use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, Migrations};
 use sha2::Sha256;
 
+pub(crate) use crate::config::Isolation;
 use crate::config::TenancyConfig;
 use crate::scope::{Bound, Lease};
 use crate::tenant::{Catalog, Entry};
@@ -25,18 +26,6 @@ struct Open {
     used: u64,
 }
 
-/// How tenants' data is kept apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Isolation {
-    /// Each tenant has a database.
-    Database,
-    /// Each tenant has a schema in the central PostgreSQL database.
-    Schema,
-    /// Every tenant's rows share the central PostgreSQL database's tables, and row-level security
-    /// shows each tenant its own.
-    Rows,
-}
-
 /// The package's service: the application's tenants, and the database connection of each.
 pub struct Tenancy {
     pub(crate) config: TenancyConfig,
@@ -48,7 +37,7 @@ pub struct Tenancy {
     connected: Mutex<HashMap<String, Open>>,
     /// Counts the uses of tenants' connections, to tell which has gone unused longest.
     uses: AtomicU64,
-    /// The tenants that requests named lately, for `TENANCY_CACHE_SECONDS`.
+    /// The tenants that requests named lately, for `TENANCY_LOOKUP_CACHE`.
     found: Mutex<HashMap<String, (Entry, Instant)>>,
     /// Set once the connections tenants may open have been compared with the server's limit.
     budget_checked: OnceLock<()>,
@@ -118,9 +107,7 @@ impl Tenancy {
             .find(|resource| resource.name == name)
             .copied()
             .ok_or_else(|| {
-                laravel::abort_with(
-                    500,
-                    format!("no synced model's records are kept in `{name}`: register it with `.sync::<..>()`"),
+                laravel::Error::msg(format!("no synced model's records are kept in `{name}`: register it with `.sync::<..>()`"),
                 )
             })
     }
@@ -160,7 +147,7 @@ impl Tenancy {
     pub(crate) async fn find_or_404(&self, key: &str) -> Result<Entry> {
         // A reserved key names your platform, never a tenant, even one that has it already.
         if !is_key(key) || reserved(&self.config, key) {
-            return Err(laravel::abort(404));
+            return Err(laravel::Error::from(crate::http::TenantNotFound));
         }
 
         let tenant = match self.remembered(key) {
@@ -168,7 +155,7 @@ impl Tenancy {
             None => {
                 let tenant = (self.catalog.find)(key.to_owned())
                     .await?
-                    .ok_or_else(|| laravel::abort(404))?;
+                    .ok_or_else(|| laravel::Error::from(crate::http::TenantNotFound))?;
                 self.remember(key, &tenant);
 
                 tenant
@@ -190,14 +177,11 @@ impl Tenancy {
     /// Returns an error when `key` is one of `TENANCY_RESERVED_KEYS`, or names a central domain.
     pub(crate) fn refuse_reserved(&self, key: &str) -> Result<()> {
         if reserved(&self.config, key) {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{key}` is a reserved tenant key, which your platform keeps for itself: choose another, and \
+            return Err(laravel::Error::msg(format!(
+                "`{key}` is a reserved tenant key, which your platform keeps for itself: choose another, and \
                      check keys at sign-up with `tenancy::is_reserved` or the `TenantKey` rule. \
                      `TENANCY_RESERVED_KEYS` lists them"
-                ),
-            ));
+            )));
         }
 
         Ok(())
@@ -214,7 +198,7 @@ impl Tenancy {
             None => self
                 .find_by_domain(host)
                 .await?
-                .ok_or_else(|| laravel::abort(404)),
+                .ok_or_else(|| laravel::Error::from(crate::http::TenantNotFound)),
         }
     }
 
@@ -236,12 +220,12 @@ impl Tenancy {
         tenant.map(Entry::open).transpose()
     }
 
-    /// The tenant a request named with `name` within the last `TENANCY_CACHE_SECONDS`.
+    /// The tenant a request named with `name` within the last `TENANCY_LOOKUP_CACHE`.
     fn remembered(&self, name: &str) -> Option<Entry> {
-        if self.config.cache_seconds == 0 {
+        let lifetime = Duration::from(self.config.lookup_cache);
+        if lifetime.is_zero() {
             return None;
         }
-        let lifetime = Duration::from_secs(self.config.cache_seconds);
         let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
 
         found
@@ -251,10 +235,10 @@ impl Tenancy {
     }
 
     fn remember(&self, name: &str, tenant: &Entry) {
-        if self.config.cache_seconds == 0 {
+        let lifetime = Duration::from(self.config.lookup_cache);
+        if lifetime.is_zero() {
             return;
         }
-        let lifetime = Duration::from_secs(self.config.cache_seconds);
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         // Requests can name any number of hosts, so what's out of date goes before more comes in.
         found.retain(|_, (_, at)| at.elapsed() < lifetime);
@@ -274,13 +258,10 @@ impl Tenancy {
     /// that are safe there.
     pub(crate) fn database(&self, key: &str, database: Option<&str>) -> Result<String> {
         if !is_key(key) {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{key}` can't be a tenant key: a key is made of lowercase letters, digits, `-`, and `_`, \
+            return Err(laravel::Error::msg(format!(
+                "`{key}` can't be a tenant key: a key is made of lowercase letters, digits, `-`, and `_`, \
                      and is at most 48 characters long"
-                ),
-            ));
+            )));
         }
         if self.isolation()? == Isolation::Rows {
             // Tenants share the central database, so a tenant has no database to name.
@@ -291,13 +272,10 @@ impl Tenancy {
             str::to_owned,
         );
         if !is_database(&name) {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{name}` can't be the database of the tenant `{key}`: a database name is made of \
+            return Err(laravel::Error::msg(format!(
+                "`{name}` can't be the database of the tenant `{key}`: a database name is made of \
                      lowercase letters, digits, `-`, and `_`, and is at most 63 characters long"
-                ),
-            ));
+            )));
         }
         // Checked here, where creating, connecting to, and dropping a tenant's database all get
         // the name, so none of them can be pointed at the central application's own data.
@@ -319,10 +297,9 @@ impl Tenancy {
             }
         };
         if reserved {
-            return Err(laravel::abort_with(
-                500,
-                format!("`{name}` holds the central application's data, so it can't be a tenant's"),
-            ));
+            return Err(laravel::Error::msg(format!(
+                "`{name}` holds the central application's data, so it can't be a tenant's"
+            )));
         }
         if self.isolation()? == Isolation::Schema && self.config.schema_roles {
             self.check_role_name(&name)?;
@@ -335,27 +312,18 @@ impl Tenancy {
     ///
     /// # Errors
     ///
-    /// Returns an error when `TENANCY_ISOLATION` names no kind of isolation, or one the central
-    /// database can't provide.
+    /// Returns an error when the central database can't provide the kind `TENANCY_ISOLATION`
+    /// names.
     pub(crate) fn isolation(&self) -> Result<Isolation> {
-        match self.config.isolation.trim().to_ascii_lowercase().as_str() {
-            "database" => Ok(Isolation::Database),
-            "schema" if self.central_url()?.starts_with("postgres") => Ok(Isolation::Schema),
-            "rows" if self.central_url()?.starts_with("postgres") => Ok(Isolation::Rows),
-            kind @ ("schema" | "rows") => Err(laravel::abort_with(
-                500,
-                format!(
-                    "`TENANCY_ISOLATION={kind}` needs a PostgreSQL central database: \
-                     it relies on PostgreSQL's schemas and row-level security"
-                ),
-            )),
-            other => Err(laravel::abort_with(
-                500,
-                format!(
-                    "`TENANCY_ISOLATION` is `{other}`: it can be `database`, `schema`, or `rows`"
-                ),
-            )),
+        let isolation = self.config.isolation;
+        if isolation != Isolation::Database && !self.central_url()?.starts_with("postgres") {
+            return Err(laravel::Error::msg(format!(
+                "`TENANCY_ISOLATION={isolation}` needs a PostgreSQL central database: \
+                 it relies on PostgreSQL's schemas and row-level security"
+            )));
         }
+
+        Ok(isolation)
     }
 
     /// With `TENANCY_SCHEMA_ROLES`, what each tenant's PostgreSQL role starts with.
@@ -367,8 +335,7 @@ impl Tenancy {
     pub(crate) fn role_prefix(&self) -> Result<&str> {
         let prefix = self.config.database_prefix.as_str();
         if prefix.is_empty() {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "`TENANCY_SCHEMA_ROLES` names each tenant's PostgreSQL role after its schema, so it needs a \
                  `TENANCY_DATABASE_PREFIX` to keep those roles apart from every other role",
             ));
@@ -387,14 +354,11 @@ impl Tenancy {
         let prefix = self.role_prefix()?;
         let signed_in = user_of(self.central_url()?).is_some_and(|user| user == name);
         if !name.starts_with(prefix) || signed_in {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{name}` can't name a tenant's PostgreSQL role: with `TENANCY_SCHEMA_ROLES`, a tenant's \
+            return Err(laravel::Error::msg(format!(
+                "`{name}` can't name a tenant's PostgreSQL role: with `TENANCY_SCHEMA_ROLES`, a tenant's \
                      schema starts with `TENANCY_DATABASE_PREFIX` (`{prefix}`), and isn't the role your \
                      application signs in as"
-                ),
-            ));
+            )));
         }
 
         Ok(())
@@ -412,17 +376,13 @@ impl Tenancy {
             return Ok(None);
         };
         if !is_database(schema) || schema == "information_schema" || schema.starts_with("pg_") {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{schema}` in `TENANCY_CENTRAL_SCHEMA` can't be your central schema: a name is made of \
+            return Err(laravel::Error::msg(format!(
+                "`{schema}` in `TENANCY_CENTRAL_SCHEMA` can't be your central schema: a name is made of \
                      lowercase letters, digits, `-`, and `_`, and can't be one of PostgreSQL's own"
-                ),
-            ));
+            )));
         }
         if !self.central_url()?.starts_with("postgres") {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "`TENANCY_CENTRAL_SCHEMA` needs a PostgreSQL central database: other databases have no schemas",
             ));
         }
@@ -447,24 +407,18 @@ impl Tenancy {
             // that's missing a table would read the central table of the same name.
             let central = self.central_schema()?.unwrap_or("public");
             if schema == central {
-                return Err(laravel::abort_with(
-                    500,
-                    format!(
-                        "`TENANCY_SEARCH_PATH` can't include `{central}`, which holds your central tables: a \
+                return Err(laravel::Error::msg(format!(
+                    "`TENANCY_SEARCH_PATH` can't include `{central}`, which holds your central tables: a \
                          tenant that's missing a table would read your central table of the same name. Put \
                          your extensions in a schema of their own, or your central tables in one with \
                          `TENANCY_CENTRAL_SCHEMA`"
-                    ),
-                ));
+                )));
             }
             if !is_database(schema) {
-                return Err(laravel::abort_with(
-                    500,
-                    format!(
-                        "`{schema}` in `TENANCY_SEARCH_PATH` can't be a schema: a name is made of lowercase \
+                return Err(laravel::Error::msg(format!(
+                    "`{schema}` in `TENANCY_SEARCH_PATH` can't be a schema: a name is made of lowercase \
                          letters, digits, `-`, and `_`"
-                    ),
-                ));
+                )));
             }
             path.push(schema);
         }
@@ -476,13 +430,10 @@ impl Tenancy {
     pub(crate) fn central_url(&self) -> Result<&str> {
         match &self.central.1.source {
             Source::Url(url) => Ok(url),
-            _ => Err(laravel::abort_with(
-                500,
-                format!(
-                    "the `{}` connection must be configured with a URL for tenants to connect",
-                    self.central.0
-                ),
-            )),
+            _ => Err(laravel::Error::msg(format!(
+                "the `{}` connection must be configured with a URL for tenants to connect",
+                self.central.0
+            ))),
         }
     }
 
@@ -567,13 +518,10 @@ impl Tenancy {
             return Ok(None);
         }
         if !(url.starts_with("mysql:") || url.starts_with("mariadb:")) {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`TENANCY_DATABASE_USERS` gives each tenant a MySQL or MariaDB user of its own, and \
+            return Err(laravel::Error::msg(format!(
+                "`TENANCY_DATABASE_USERS` gives each tenant a MySQL or MariaDB user of its own, and \
                      the database `{database}` is on another kind of server"
-                ),
-            ));
+            )));
         }
         // The package resets the password of the user it names, and drops it with the database, so
         // it may only name users of its own: never one an application signs in as, and only in
@@ -581,8 +529,7 @@ impl Tenancy {
         // would otherwise take that account over.
         let prefix = &self.config.database_prefix;
         if prefix.is_empty() {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "`TENANCY_DATABASE_USERS` names each tenant's MySQL user after its database, so it needs a \
                  `TENANCY_DATABASE_PREFIX` to keep those users apart from every other account",
             ));
@@ -593,24 +540,18 @@ impl Tenancy {
                 || database == "root"
                 || signed_in.contains(&Some(database)))
         {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{database}` can't name a tenant's MySQL user: with `TENANCY_DATABASE_USERS`, a tenant's \
+            return Err(laravel::Error::msg(format!(
+                "`{database}` can't name a tenant's MySQL user: with `TENANCY_DATABASE_USERS`, a tenant's \
                      database starts with `TENANCY_DATABASE_PREFIX` (`{prefix}`), and isn't an account \
                      your application signs in as"
-                ),
-            ));
+            )));
         }
         // MySQL's limit on the length of a user name.
         if database.len() > 32 {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{database}` is too long to name a MySQL user, which has 32 characters at most: \
+            return Err(laravel::Error::msg(format!(
+                "`{database}` is too long to name a MySQL user, which has 32 characters at most: \
                      shorten `TENANCY_DATABASE_PREFIX`, or the tenant's key"
-                ),
-            ));
+            )));
         }
         let config = laravel::config();
         let key = config
@@ -619,13 +560,11 @@ impl Tenancy {
             .as_deref()
             .filter(|key| !key.is_empty())
             .ok_or_else(|| {
-                laravel::abort_with(
-                    500,
-                    "`TENANCY_DATABASE_USERS` works out each tenant's password from `APP_KEY`: set it",
+                laravel::Error::msg("`TENANCY_DATABASE_USERS` works out each tenant's password from `APP_KEY`: set it",
                 )
             })?;
         let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
-            .map_err(|error| laravel::abort_with(500, error.to_string()))?;
+            .map_err(|error| laravel::Error::msg(error.to_string()))?;
         mac.update(b"tenancy database user:");
         mac.update(database.as_bytes());
         let password = mac
@@ -679,12 +618,9 @@ impl Tenancy {
             Isolation::Database => {
                 let url = tenant_url(self.server_url(tenant)?, &database)?;
                 if url == self.central_url()? {
-                    return Err(laravel::abort_with(
-                        500,
-                        format!(
-                            "`{database}` is the central database, so it can't be a tenant's too"
-                        ),
-                    ));
+                    return Err(laravel::Error::msg(format!(
+                        "`{database}` is the central database, so it can't be a tenant's too"
+                    )));
                 }
                 let url = match self.database_user(self.server_url(tenant)?, &database)? {
                     Some((user, password)) => with_credentials(&url, &user, &password)?,
@@ -740,13 +676,10 @@ impl Tenancy {
             .connections
             .contains_key(&connection)
         {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "the tenant `{key}` would use the connection `{connection}`, which your application \
+            return Err(laravel::Error::msg(format!(
+                "the tenant `{key}` would use the connection `{connection}`, which your application \
                      already configures: rename that connection"
-                ),
-            ));
+            )));
         }
         if self.budget_checked.set(()).is_ok() {
             self.warn_when_over_budget().await;
@@ -1073,7 +1006,7 @@ pub(crate) fn central_database(url: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The most tenants a process remembers at once, for `TENANCY_CACHE_SECONDS`.
+/// The most tenants a process remembers at once, for `TENANCY_LOOKUP_CACHE`.
 const REMEMBERED: usize = 10_000;
 
 /// The databases every server has for itself, which no tenant can be given.
@@ -1098,8 +1031,7 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
     let location = if let Some(path) = location.strip_prefix("sqlite:") {
         let path = path.strip_prefix("//").unwrap_or(path);
         if path.is_empty() || path == ":memory:" {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "tenants can't live beside an in-memory SQLite database: point `DATABASE_URL` at a file",
             ));
         }
@@ -1111,8 +1043,7 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         }
     } else {
         let Some((scheme, rest)) = location.split_once("://") else {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "the central database URL has no scheme",
             ));
         };
@@ -1142,7 +1073,7 @@ fn user_of(url: &str) -> Option<&str> {
 pub(crate) fn with_credentials(url: &str, user: &str, password: &str) -> Result<String> {
     let (scheme, rest) = url
         .split_once("://")
-        .ok_or_else(|| laravel::abort_with(500, "the central database URL has no scheme"))?;
+        .ok_or_else(|| laravel::Error::msg("the central database URL has no scheme"))?;
     let authority_end = rest.find(['/', '?']).unwrap_or(rest.len());
     let (authority, path) = rest.split_at(authority_end);
     let host = authority

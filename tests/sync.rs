@@ -247,7 +247,7 @@ async fn a_tenant_given_a_deleted_tenants_key_never_receives_its_copies(
     let reborn = tenant("acme").await?;
     assert_ne!(reborn.id, acme.id);
 
-    tenancy::resync(&ada).await?;
+    tenancy::sync::resync(&ada).await?;
     update!(ada {
         name: "Ada Lovelace"
     })
@@ -332,7 +332,7 @@ async fn resyncing_after_a_query_brings_the_copies_up_to_date(
         .name("Ada Lovelace")
         .await?;
     assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
-    tenancy::resync(Account::query().filter(Account::id.eq(ada.id))).await?;
+    tenancy::sync::resync(Account::query().filter(Account::id.eq(ada.id))).await?;
     assert_eq!(copies(&acme).await?, [copy("Ada Lovelace", "member")]);
 
     // A record a query deleted has its copies removed.
@@ -340,7 +340,7 @@ async fn resyncing_after_a_query_brings_the_copies_up_to_date(
         .filter(Account::id.eq(ada.id))
         .delete()
         .await?;
-    tenancy::resync(&ada).await?;
+    tenancy::sync::resync(&ada).await?;
     assert!(copies(&acme).await?.is_empty());
     assert_eq!(attachments().await?, 0);
     assert_eq!(strays().await?, 0);

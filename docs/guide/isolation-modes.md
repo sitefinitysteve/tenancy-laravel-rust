@@ -1,6 +1,6 @@
 # Choosing how tenants are kept apart
 
-The package supports three isolation modes, selected with `TENANCY_ISOLATION`. Everything else (identification, `tenant.run(..)`, queues, sessions, and tests) works the same way across all three modes.
+The package supports three isolation modes, selected with `TENANCY_ISOLATION` (parsed case-insensitively into `tenancy::Isolation`; an unknown value stops the application at boot). Everything else (identification, `tenant.run(..)`, queues, sessions, and tests) works the same way across all three modes.
 
 | `TENANCY_ISOLATION` | Where each tenant's data lives | Supported databases | Best for |
 | --- | --- | --- | --- |
@@ -16,7 +16,7 @@ TENANCY_ISOLATION=rows
 
 In `rows` mode, every tenant's data lives in shared tables inside your central PostgreSQL database. Each row is tagged with a tenant key, and PostgreSQL [row-level security](https://www.postgresql.org/docs/current/ddl-rowsecurity.html) restricts every query to the active tenant's rows.
 
-Mark each tenant-owned table in its migration with `tenancy::belongs_to_tenant`:
+Mark each tenant-owned table in its migration with `tenancy::rows::belongs_to_tenant`:
 
 ```rust
 // database/migrations/2026_12_01_000001_create_projects_table.rs
@@ -31,7 +31,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
         })
         .await?;
 
-    tenancy::belongs_to_tenant(tx, "projects").await
+    tenancy::rows::belongs_to_tenant(tx, "projects").await
 }
 ```
 
@@ -73,7 +73,7 @@ If you need isolation strong enough to withstand arbitrary SQL from a tenant, us
 
 ### Unique values
 
-A normal unique index applies across all tenants, which prevents two tenants from using the same value (like an email address) and leaks whether another tenant already has it. `belongs_to_tenant` rejects tables that already have unique indexes, exclusion constraints, or a primary key on anything other than `id`. Use a standard `id` primary key, omit `.unique()` from the table definition, and add a tenant-scoped unique index afterward with `tenancy::rows::unique`:
+A normal unique index applies across all tenants, which prevents two tenants from using the same value (like an email address) and leaks whether another tenant already has it. `belongs_to_tenant` rejects tables that already have unique indexes, exclusion constraints, or a primary key on anything other than `id`. Use a standard `id` primary key, omit `.unique()` from the table definition, and add a tenant-scoped unique index afterward with `tenancy::rows::unique` (passing one column name or an array of columns, matching the schema builder):
 
 ```rust
 tx.schema()
@@ -84,18 +84,25 @@ tx.schema()
     })
     .await?;
 
-tenancy::belongs_to_tenant(tx, "users").await?;
-tenancy::rows::unique(tx, "users", &["email"]).await
+tenancy::rows::belongs_to_tenant(tx, "users").await?;
+tenancy::rows::unique(tx, "users", "email").await?;
+// Multi-column unique index:
+tenancy::rows::unique(tx, "memberships", ["team_id", "user_id"]).await
 ```
 
 ### Foreign keys
 
-PostgreSQL does not enforce row-level security when checking foreign key constraints, so a plain foreign key from `tasks.project_id` to `projects.id` would allow one tenant's task to reference another tenant's project. `belongs_to_tenant` rejects tables with plain foreign keys to, from, or within tenant tables. Omit the constraint during table creation and add a tenant-scoped foreign key afterward with `tenancy::rows::foreign_key`:
+PostgreSQL does not enforce row-level security when checking foreign key constraints, so a plain foreign key from `tasks.project_id` to `projects.id` would allow one tenant's task to reference another tenant's project. `belongs_to_tenant` rejects tables with plain foreign keys to, from, or within tenant tables. Omit the constraint during table creation and add a tenant-scoped foreign key afterward with `tenancy::rows::foreign`:
 
 ```rust
-tenancy::belongs_to_tenant(tx, "tasks").await?;
-tenancy::rows::foreign_key(tx, "tasks", "project_id", "projects").await
+tenancy::rows::belongs_to_tenant(tx, "tasks").await?;
+tenancy::rows::foreign(tx, "tasks", "project_id")
+    .on("projects")
+    .cascade_on_delete()
+    .await
 ```
+
+The builder supports `.cascade_on_delete()`, `.null_on_delete()`, `.restrict_on_delete()`, and `.no_action_on_delete()`. `.null_on_delete()` emits `ON DELETE SET NULL (column)` so only the referencing column is cleared while `tenant_id` stays intact; it requires PostgreSQL 15 or later.
 
 ### Never give a tenant's key to another tenant
 

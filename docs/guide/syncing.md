@@ -240,7 +240,7 @@ Register each synced central model on `TenancyServiceProvider`:
 
 ```rust
 TenancyServiceProvider::<Tenant>::new()
-    .migrations(laravel::db::migrations!("database/migrations/tenant"))
+    .migrations(tenant_migrations())
     .sync::<User>();
 ```
 
@@ -251,7 +251,7 @@ The provider validates each synced model at boot and fails closed if any check f
 - `TENANCY_ISOLATION=rows` is refused in v1: a plain unique link column cannot coexist with `belongs_to_tenant`, and the upsert's conflict target would differ. Use `database` or `schema` isolation.
 - `columns()` must be non-empty and must not include the copy's primary key or the link column.
 
-Calling `attach`, `detach`, `attached_tenants`, or `tenancy::resync` on a model that was not registered with `.sync::<M>()` returns an error instructing you to add `.sync::<User>()` to `TenancyServiceProvider`.
+Calling `attach`, `detach`, `attached_tenants`, or `tenancy::sync::resync` on a model that was not registered with `.sync::<M>()` returns an error instructing you to add `.sync::<User>()` to `TenancyServiceProvider`.
 
 ## Attaching and detaching
 
@@ -317,10 +317,10 @@ To skip syncing for a specific central write, wrap it in `laravel::model::withou
 
 ## Bulk writes and repairing drift
 
-Quiet writes (`delete_quietly`, `update().quietly()`), bulk query writes (`User::query().filter(..).update()..`), and raw SQL fire no model events, so they do not sync by themselves. After a quiet or bulk write, call `tenancy::resync(..)` with a model, a list, or a query to sync the affected rows to their attached tenants:
+Quiet writes (`delete_quietly`, `update().quietly()`), bulk query writes (`User::query().filter(..).update()..`), and raw SQL fire no model events, so they do not sync by themselves. After a quiet or bulk write, call `tenancy::sync::resync(..)` with a model, a list, or a query to sync the affected rows to their attached tenants:
 
 ```rust
-tenancy::resync(User::query().filter(User::id.is_in([3, 7, 42]))).await?;
+tenancy::sync::resync(User::query().filter(User::id.is_in([3, 7, 42]))).await?;
 ```
 
 To reconcile synced copies across your tenants—for example after a bulk migration, a failed queue job, or a direct database edit—run `tenants:sync`:

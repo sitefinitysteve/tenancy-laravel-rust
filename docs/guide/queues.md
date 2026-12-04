@@ -83,11 +83,11 @@ If your central database has a table with the same name (such as `users`), the j
 
 ## The `failed` hook
 
-Laravel runs a job's `failed` hook without running its middleware, so `failed` starts in the central context. Wrap any tenant queries inside `TenantAware::run`:
+Laravel runs a job's `failed` hook without running its middleware, so `failed` starts in the central context. Wrap any tenant queries inside `tenancy::queue::as_tenant`:
 
 ```rust
 async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
-    TenantAware::run(async {
+    tenancy::queue::as_tenant(async {
         Export::find_or_fail(self.export_id).await?.mark_failed().await
     })
     .await
@@ -96,7 +96,7 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 
 ## Chains and batches
 
-Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run without job middleware, starting in the central context. Wrap any tenant work inside them with `TenantAware::run`.
+Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run without job middleware, starting in the central context. Wrap any tenant work inside them with `tenancy::queue::as_tenant`.
 
 ## Debounced jobs
 
@@ -109,46 +109,50 @@ Laravel tracks debounced jobs in your cache under keys that do not include the t
 
 Laravel Rust's [workflows](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md) advance on your queue workers, so their runs are kept where the workers look: the provider pins every `database` workflow store to your central connection, as it does the jobs table. Keep the `laravel::workflow::tables!()` migration in `database/migrations`, not in `database/migrations/tenant`.
 
-A run started inside a tenant remembers the tenant, but a workflow takes no middleware, so its steps start in the central context. Wrap each step that touches tenant data in `TenantAware::run`:
+A run started inside a tenant remembers the tenant, but a workflow takes no middleware, so its steps start in the central context. Wrap each step that touches tenant data in `tenancy::queue::as_tenant`:
 
 ```rust
-use tenancy::queue::TenantAware;
-
-run.step("count projects", TenantAware::run(async {
+run.step("count projects", tenancy::queue::as_tenant(async {
     Project::query().count().await
 }))
 .await?;
 ```
 
-`TenantAware::run` looks the tenant up again and checks its primary key, as a job does, so a step never runs as a later tenant that reused the key.
+`tenancy::queue::as_tenant` looks the tenant up again and checks its primary key, as a job does, so a step never runs as a later tenant that reused the key.
 
-As with jobs, store record IDs rather than model instances on the workflow struct, since Laravel reloads model fields before `handle` runs, outside the tenant. Wrap any tenant work in the workflow's `failed` hook with `TenantAware::run` too.
+As with jobs, store record IDs rather than model instances on the workflow struct, since Laravel reloads model fields before `handle` runs, outside the tenant. Wrap any tenant work in the workflow's `failed` hook with `tenancy::queue::as_tenant` too.
 
-::: danger A step without `TenantAware::run` runs on your central database
-Workers cannot tell whether a workflow's steps ran as their tenant, so they do not log a warning. If you use workflows, turn on [strict mode](/guide/central#strict-mode), so a step that forgets `TenantAware::run` fails instead of reading central data.
+::: danger A step without `tenancy::queue::as_tenant` runs on your central database
+Workers cannot tell whether a workflow's steps ran as their tenant, so they do not log a warning. If you use workflows, turn on [strict mode](/guide/central#strict-mode), so a step that forgets `tenancy::queue::as_tenant` fails instead of reading central data.
 :::
 
 Every tenant's runs share the central tables, along with their wait tokens (including `inbox_for` and `claim`) and `unique` keys. Because two tenants can each have an expense `42`, a plain token like `expenses.42.decision` would collide across tenants: one tenant's resume or webhook could resume another tenant's run, and a `unique` start would return the other tenant's run.
 
-Prefix every wait token and `unique` key with `tenancy::cache::key`. A workflow's `handle` runs outside the tenant's context, where `tenancy::cache::key` leaves keys unprefixed (or panics in strict mode), so build the token when you start the run and store it on the workflow struct:
+Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
+
+- `tenancy::workflow::start(workflow)` returns Laravel's `PendingStart` with `tenant` and `tenant_id` attributes set when called as a tenant (leaving central runs untagged). Chain `.on_queue(..)`, `.unique(..)`, and the rest of the start as usual.
+- `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `name` unchanged in the central context. Use it for `run.wait_for(..)`, `laravel::workflow::resume(..)`, and `.unique(..)` keys.
+- `tenancy::workflow::find(run_id)` and `tenancy::workflow::waiting_for(token)` return a run only if it belongs to the current tenant (both key and primary key match). In the central context they return only runs no tenant started.
 
 ```rust
-// In the tenant's request:
-ApproveExpense {
-    expense_id: expense.id,
-    decision: tenancy::cache::key(&format!("expenses.{}.decision", expense.id)),
-}
-.start()
-.unique(tenancy::cache::key(&format!("expenses.{}", expense.id)))
-.await?;
+// In a tenant request: start the run, tagged with the tenant.
+let run_id = tenancy::workflow::start(ApproveExpense { expense_id: expense.id })
+    .unique(tenancy::workflow::token(format!("expenses.{}", expense.id)))
+    .await?;
 
-// In the workflow's `handle`:
-let approved: bool = run.wait_for(&self.decision).await?;
+// In the workflow's `handle`: wait for this tenant's token.
+let decision: bool = run
+    .wait_for(tenancy::workflow::token(format!("expenses.{}.decision", self.expense_id)))
+    .await?;
+
+// In a tenant request: find or resume only this tenant's run.
+let run = tenancy::workflow::find(run_id).await?.or_abort(404)?;
+let token = tenancy::workflow::token(format!("expenses.{}.decision", expense.id));
+let waiting = tenancy::workflow::waiting_for(&token).await?.or_abort(404)?;
+laravel::workflow::resume(&token, true).await?;
 ```
 
-Build the same key in the tenant's request that resumes the run.
-
-`laravel::workflow::find`, `waiting_for`, `resume`, and `cancel` look up a run by ID or token regardless of which tenant started it. Before showing, resuming, or cancelling a run in a tenant request, load it with `find` or `waiting_for` and verify it belongs to the current tenant. One way is to set a `"tenant"` [attribute](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md#attributes) when starting the run and compare `run.attributes().get("tenant")` with `tenancy::key()`.
+`laravel::workflow::cancel(run_id)` cancels a run by raw ID without checking which tenant started it, so always load the run with `tenancy::workflow::find(run_id)` first before cancelling it from a tenant request.
 
 ## Where the jobs table lives
 

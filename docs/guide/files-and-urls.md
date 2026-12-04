@@ -14,6 +14,17 @@ Inside the `acme` tenant, this resolves to `tenants/acme/logo.png`. In the centr
 
 ::: warning This one is on you
 Paths written without `tenancy::storage::path` are shared across tenants. Laravel Rust does not yet provide a hook for a package to scope a disk automatically.
+
+This trap shows up fast with public URLs. Suppose two tenants both upload an avatar for user `1` to Laravel's `public` disk without prefixing the path:
+
+```rust
+// Wrong: both acme and globex write to storage/app/public/avatars/1.png
+let public = storage::disk("public")?;
+public.put("avatars/1.png", bytes).await?;
+let url = public.url("avatars/1.png").await?;   // https://example.com/storage/avatars/1.png
+```
+
+Both tenants write to the exact same file and generate the exact same URL. When `globex` uploads its avatar, it overwrites `acme`'s file, and `acme`'s users start seeing `globex`'s image. Always prefix every path with `tenancy::storage::path("avatars/1.png")`, or serve tenant files through `tenancy::storage::asset` below.
 :::
 
 ### Serving a tenant's files
@@ -28,15 +39,17 @@ The wildcard parameter must be named `path`. You can also place this route insid
 
 Only files inside the tenant's `public/` subfolder are served. On `acme`'s domain, `/tenancy/assets/logo.png` serves `tenants/acme/public/logo.png` from your default disk, so store public files at `tenancy::storage::path("public/logo.png")`. Other files in the tenant's directory (such as `tenancy::storage::path("invoices/42.pdf")`) are never served, so nobody can download private files by guessing their paths. Requests on central domains and path traversal attempts (like `../invoices/42.pdf`) return `404`. Responses use Laravel's standard file headers, including `nosniff` and a sandboxed content security policy.
 
-Always compute `tenancy::storage::path` *inside* the `async` block passed to `run`. Writing `acme.run(storage::put(&tenancy::storage::path("logo.png"), bytes))` evaluates `path(...)` before `run` starts (in the caller's context). Write `acme.run(async { storage::put(&tenancy::storage::path("logo.png"), bytes).await })` instead.
+Always compute `tenancy::storage::path` *inside* the `async` block passed to `run`. Writing `acme.run(storage::put(&tenancy::storage::path("logo.png"), bytes))` evaluates `path(...)` before `run` starts (in the caller's context, returning `"logo.png"` with no tenant prefix, or panicking in strict mode). Write `acme.run(async { storage::put(&tenancy::storage::path("logo.png"), bytes).await })` instead.
 
 ## URLs
 
 During a tenant HTTP request, Laravel's URL helpers already generate links on the tenant's domain because they use the current request's host.
 
-In jobs and console commands, there is no incoming request, so Laravel's URL helpers fall back to `APP_URL` (your central domain). To build a link to a tenant from background code (such as in an email), call `tenant.url(...)`:
+In jobs and console commands, there is no incoming request, so Laravel's URL helpers fall back to `APP_URL` (your central domain). To build a link to a tenant from background code (such as in an email), call `tenant.url(...)` (with `use tenancy::prelude::*;`):
 
 ```rust
+use tenancy::prelude::*;
+
 let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
 ```
 

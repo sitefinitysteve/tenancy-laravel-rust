@@ -2,6 +2,8 @@
 
 #![allow(dead_code)]
 
+pub mod sweep;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use laravel::Application;
@@ -17,10 +19,15 @@ use laravel::session::Session;
 use laravel::time::Timestamp;
 use laravel::time::ToSpan;
 use tenancy::broadcast::TenantChannel;
+use tenancy::http::Current;
 use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant, ScopeSessions};
+use tenancy::prelude::*;
 use tenancy::queue::TenantAware;
 use tenancy::sync::Columns;
-use tenancy::{Current, Synced, TenancyServiceProvider, Tenantable};
+use tenancy::{HasPending, MaintenanceMode, Synced, TenancyServiceProvider, Tenantable};
+
+laravel::db::migrations!(fn tenant_migrations = "tests/database/migrations/tenant");
+laravel::db::migrations!(fn central_migrations = "tests/database/migrations");
 
 #[model(connection = "central", route_key = "slug")]
 pub struct Tenant {
@@ -52,12 +59,23 @@ impl Tenantable for Tenant {
         self.name.strip_prefix("db:").map(str::to_owned)
     }
 
-    fn is_down_for_maintenance(&self) -> bool {
-        self.name == "Down"
+    /// The tenant named `remote` has a database server of its own.
+    fn database_server(&self) -> Option<String> {
+        (self.slug == "remote").then(remote_server)
     }
 
-    fn is_pending(&self) -> bool {
-        self.name == "Pending"
+    /// The tenant named `acme` also answers at `acme.test`.
+    async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
+        match domain.strip_suffix(".test") {
+            Some(slug) => Tenant::query().filter(Tenant::slug.eq(slug)).first().await,
+            None => Ok(None),
+        }
+    }
+}
+
+impl MaintenanceMode for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.name == "Down"
     }
 
     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
@@ -66,6 +84,12 @@ impl Tenantable for Tenant {
 
     async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
         update!(self { name: "Up" }).await
+    }
+}
+
+impl HasPending for Tenant {
+    fn is_pending(&self) -> bool {
+        self.name == "Pending"
     }
 
     async fn claim_pending(&mut self) -> laravel::Result<bool> {
@@ -83,7 +107,6 @@ impl Tenantable for Tenant {
         Ok(claimed == 1)
     }
 
-    /// As an application with many tenants would, reads only the pending ones.
     async fn only_pending() -> laravel::Result<Vec<Self>> {
         Tenant::query()
             .filter(Tenant::name.eq("Pending"))
@@ -100,19 +123,6 @@ impl Tenantable for Tenant {
             name: "Pending"
         })
         .await
-    }
-
-    /// The tenant named `remote` has a database server of its own.
-    fn database_server(&self) -> Option<String> {
-        (self.slug == "remote").then(remote_server)
-    }
-
-    /// The tenant named `acme` also answers at `acme.test`.
-    async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
-        match domain.strip_suffix(".test") {
-            Some(slug) => Tenant::query().filter(Tenant::slug.eq(slug)).first().await,
-            None => Ok(None),
-        }
     }
 }
 
@@ -282,6 +292,7 @@ pub fn create_from(builder: ApplicationBuilder) -> Application {
 
         return builder.with_env("DATABASE_URL", url).create();
     };
+    sweep::central_databases(&server, "tenancy_central");
     let name = format!(
         "tenancy_central_{}_{}",
         std::process::id(),
@@ -311,6 +322,7 @@ pub fn create_refreshed_from(builder: ApplicationBuilder) -> Application {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let server = std::env::var("TENANCY_TEST_SERVER").expect("a test server");
+    sweep::central_databases(&server, "tenancy_central");
     let name = format!(
         "tenancy_central_{}_r{}",
         std::process::id(),
@@ -341,7 +353,9 @@ pub fn provider() -> TenancyServiceProvider<Tenant> {
 /// The package's provider with the test tenant migrations, and nothing synced.
 pub fn bare_provider() -> TenancyServiceProvider<Tenant> {
     TenancyServiceProvider::<Tenant>::new()
-        .migrations(laravel::db::migrations!("tests/database/migrations/tenant"))
+        .maintenance_mode()
+        .pending_tenants()
+        .migrations(tenant_migrations())
 }
 
 /// As [`configure`], with the package's provider set up another way.
@@ -353,7 +367,7 @@ pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> Applicat
             ("QUEUE_CONNECTION", "sync"),
             ("CACHE_STORE", "memory"),
         ])
-        .with_migrations(laravel::db::migrations!("tests/database/migrations"))
+        .with_migrations(central_migrations())
         .with_routing(|routing, _| {
             routing
                 .web(routes)
@@ -458,11 +472,10 @@ fn routes(route: &mut Router) {
             "/impersonate/{token}",
             async |Params(token): Params<String>, auth: Auth<User>| -> laravel::Result<String> {
                 let impersonation = tenancy::impersonation::redeem(&token).await?;
-                let user =
-                    User::find_or_fail(impersonation.user_id.parse::<i64>().unwrap_or(0)).await?;
+                let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
                 auth.login(&user).await?;
 
-                Ok(impersonation.redirect_url)
+                Ok(impersonation.redirect_url().to_owned())
             },
         );
         route.get("/visits", async || -> laravel::Result<String> {
@@ -571,7 +584,7 @@ impl Explode {
     }
 
     async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
-        TenantAware::run(async {
+        tenancy::queue::as_tenant(async {
             let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
             create!(Project {
                 name: format!("failed as {name}")

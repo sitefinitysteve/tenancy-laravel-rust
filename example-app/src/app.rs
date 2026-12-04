@@ -7,15 +7,15 @@ use crate::http::middleware::{HandleInertiaRequests, example_middleware};
 use crate::models::{Tenant, User};
 use crate::routes;
 
+laravel::db::migrations!(fn migrations = "database/migrations");
+laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+
 pub fn configure() -> ApplicationBuilder {
     Application::configure()
-        .with_migrations(laravel::db::migrations!("database/migrations"))
+        .with_migrations(migrations())
         .with_schema(laravel::db::schema!("database/schema"))
         .with_providers(|providers| {
-            providers.add(
-                TenancyServiceProvider::<Tenant>::new()
-                    .migrations(laravel::db::migrations!("database/migrations/tenant")),
-            );
+            providers.add(TenancyServiceProvider::<Tenant>::new().migrations(tenant_migrations()));
         })
         .with_auth(|auth, _| {
             auth.session::<model::Users<User>>();

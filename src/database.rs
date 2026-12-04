@@ -378,8 +378,7 @@ impl Tenancy {
     /// built from.
     pub(crate) async fn dump(&self, tenant: &Entry, path: &std::path::Path) -> Result<()> {
         if self.isolation()? != Isolation::Database {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "a tenant schema dump is of a whole database, so it needs `TENANCY_ISOLATION=database`",
             ));
         }
@@ -426,13 +425,10 @@ pub(crate) async fn tenant_role(central: &AnyConnection, name: &str) -> Result<b
         return Ok(false);
     };
     if row.try_get::<String>(0)? != "false" {
-        return Err(laravel::abort_with(
-            500,
-            format!(
-                "the PostgreSQL role `{name}` already exists and isn't one the package made: it can sign \
+        return Err(laravel::Error::msg(format!(
+            "the PostgreSQL role `{name}` already exists and isn't one the package made: it can sign \
                  in, has powers of its own, or was granted another role, so no tenant may become it"
-            ),
-        ));
+        )));
     }
 
     Ok(true)
@@ -445,10 +441,9 @@ fn driver_of(url: &str) -> Result<Driver> {
         "mysql" => Ok(Driver::MySql),
         "mariadb" => Ok(Driver::MariaDb),
         "sqlite" => Ok(Driver::Sqlite),
-        scheme => Err(laravel::abort_with(
-            500,
-            format!("`{scheme}` isn't a database a tenant can be on"),
-        )),
+        scheme => Err(laravel::Error::msg(format!(
+            "`{scheme}` isn't a database a tenant can be on"
+        ))),
     }
 }
 
@@ -462,13 +457,10 @@ fn without_password(error: &laravel::Error, user: &str, password: &str) -> larav
         .filter(|reason| !reason.contains(password))
         .unwrap_or_else(|| "MySQL refused it".to_owned());
 
-    laravel::abort_with(
-        500,
-        format!(
-            "the MySQL user `{user}` for the tenant's database couldn't be set up ({reason}): \
+    laravel::Error::msg(format!(
+        "the MySQL user `{user}` for the tenant's database couldn't be set up ({reason}): \
              your application's user needs `CREATE USER`, and the `GRANT OPTION`"
-        ),
-    )
+    ))
 }
 
 /// `database`'s name as a MySQL `GRANT` must write it to mean that database and no other.

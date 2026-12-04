@@ -1,5 +1,6 @@
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 
 use laravel::Result;
 use laravel::db::Value;
@@ -82,61 +83,87 @@ pub trait Tenantable: Model {
         None
     }
 
-    /// Whether the tenant is down for maintenance. Its requests get a `503` while it is, and its
-    /// jobs and your commands still run.
+    /// The tenant's own domain, such as `projects.acme.com`, for a tenant that has one.
     ///
-    /// By default no tenant is. Implement it for the way you record it, such as a nullable
-    /// timestamp on the tenant:
-    ///
-    /// ```ignore
-    /// fn is_down_for_maintenance(&self) -> bool {
-    ///     self.down_since.is_some()
-    /// }
-    /// ```
-    fn is_down_for_maintenance(&self) -> bool {
-        false
+    /// [`url`](TenantOperations::url) builds the tenant's URLs on it.
+    fn domain(&self) -> Option<String> {
+        None
     }
 
-    /// Whether the tenant is pending: created ahead of time, with its database built, and waiting
-    /// for a customer to claim it. A pending tenant's requests get a `404`, as if it didn't exist.
+    /// Finds the tenant that owns `domain`, for a tenant with a domain of its own.
     ///
-    /// By default no tenant is. Implement it for the way you record it:
+    /// Requests to a host that isn't one of your central domains, or a subdomain of one, are
+    /// matched with this. By default no tenant has a domain of its own. Implement it for the way
+    /// you store domains, such as a column on the tenant:
+    ///
+    /// ```ignore
+    /// async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
+    ///     Tenant::query().filter(Tenant::domain.eq(domain)).first().await
+    /// }
+    /// ```
+    ///
+    /// The query runs on your central database. In production, add those domains to your
+    /// application's trusted hosts too, or Laravel rejects their requests before they get here.
+    fn find_by_domain(domain: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
+        let _ = domain;
+
+        async { Ok(None) }
+    }
+}
+
+/// Tenants that can be put down for maintenance, with `tenants:down` and `tenants:up`.
+///
+/// Implement it for the way you record it, such as a nullable timestamp, and turn it on with
+/// [`maintenance_mode`](crate::TenancyServiceProvider::maintenance_mode):
+///
+/// ```ignore
+/// impl MaintenanceMode for Tenant {
+///     fn is_down_for_maintenance(&self) -> bool {
+///         self.down_since.is_some()
+///     }
+///
+///     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+///         update!(self { down_since: Some(Timestamp::now()) }).await
+///     }
+///
+///     async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+///         update!(self { down_since: None }).await
+///     }
+/// }
+/// ```
+///
+/// A tenant that's down answers its requests with a `503`, and its jobs and your commands still
+/// run.
+pub trait MaintenanceMode: Tenantable {
+    /// Whether the tenant is down for maintenance.
+    fn is_down_for_maintenance(&self) -> bool;
+
+    /// Records that the tenant is down for maintenance: writes what
+    /// [`is_down_for_maintenance`](Self::is_down_for_maintenance) reads.
+    fn put_down_for_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// Records that the tenant is back up. The opposite of
+    /// [`put_down_for_maintenance`](Self::put_down_for_maintenance).
+    fn bring_up_from_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send;
+}
+
+/// Tenants created ahead of time, with their databases built, waiting for a customer to claim
+/// them, so a sign-up doesn't wait for a database.
+///
+/// Implement it for the way you record it, and turn it on with
+/// [`pending_tenants`](crate::TenancyServiceProvider::pending_tenants). The
+/// `tenants:pending-create` and `tenants:pending-clear` commands keep the pool, and
+/// [`pull_pending`](TenantOperations::pull_pending) hands one out. A pending tenant answers its
+/// requests with a `404`, as if it didn't exist.
+pub trait HasPending: Tenantable {
+    /// Whether the tenant is pending:
     ///
     /// ```ignore
     /// fn is_pending(&self) -> bool {
     ///     self.pending_since.is_some()
     /// }
     /// ```
-    fn is_pending(&self) -> bool {
-        false
-    }
-
-    /// Records that the tenant is down for maintenance, for `tenants:down`.
-    ///
-    /// Write what [`is_down_for_maintenance`](Self::is_down_for_maintenance) reads:
-    ///
-    /// ```ignore
-    /// async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
-    ///     update!(self { down_since: Some(Timestamp::now()) }).await
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// The default returns an error, since only your application knows how it records this.
-    fn put_down_for_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send {
-        async { Err(unimplemented("put_down_for_maintenance", "tenants:down")) }
-    }
-
-    /// Records that the tenant is back up, for `tenants:up`. The opposite of
-    /// [`put_down_for_maintenance`](Self::put_down_for_maintenance).
-    ///
-    /// # Errors
-    ///
-    /// The default returns an error, since only your application knows how it records this.
-    fn bring_up_from_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send {
-        async { Err(unimplemented("bring_up_from_maintenance", "tenants:up")) }
-    }
+    fn is_pending(&self) -> bool;
 
     /// Creates a pending tenant, for `tenants:pending-create`: a row that
     /// [`is_pending`](Self::is_pending) says is pending. The command builds its database.
@@ -151,13 +178,7 @@ pub trait Tenantable: Model {
     ///     .await
     /// }
     /// ```
-    ///
-    /// # Errors
-    ///
-    /// The default returns an error, since only your application knows your tenants' columns.
-    fn create_pending() -> impl Future<Output = Result<Self>> + Send {
-        async { Err(unimplemented("create_pending", "tenants:pending-create")) }
-    }
+    fn create_pending() -> impl Future<Output = Result<Self>> + Send;
 
     /// Claims the tenant if it's still pending, and returns whether this call claimed it.
     ///
@@ -180,57 +201,11 @@ pub trait Tenantable: Model {
     /// }
     /// ```
     ///
-    /// Use [`pull_pending`](Self::pull_pending) to claim one. `tenants:pending-clear` claims each
-    /// tenant before it deletes it, so it never deletes one a customer has just been given.
-    ///
-    /// # Errors
-    ///
-    /// The default returns an error, since only your application knows your tenants' columns.
-    fn claim_pending(&mut self) -> impl Future<Output = Result<bool>> + Send {
-        async { Err(unimplemented("claim_pending", "pull_pending")) }
-    }
+    /// `tenants:pending-clear` claims each tenant before it deletes it, so it never deletes one a
+    /// customer has just been given.
+    fn claim_pending(&mut self) -> impl Future<Output = Result<bool>> + Send;
 
-    /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
-    /// Only a tenant whose database is fully built is handed out.
-    ///
-    /// ```ignore
-    /// let tenant = match Tenant::pull_pending().await? {
-    ///     Some(tenant) => tenant,
-    ///     None => create!(Tenant { /* .. */ }).await?,   // and create its database
-    /// };
-    /// ```
-    ///
-    /// Then give it the customer's name. Keep its key: the key names the database that was built
-    /// for it.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the tenants can't be read, or [`claim_pending`](Self::claim_pending)
-    /// fails.
-    fn pull_pending() -> impl Future<Output = Result<Option<Self>>> + Send {
-        async {
-            let tenancy = Tenancy::resolve().await;
-
-            scope::central(async {
-                for mut tenant in Self::only_pending().await? {
-                    // A tenant whose database is still being built, or failed to be, isn't ready
-                    // for a customer, and another sign-up may claim one first. Either is passed
-                    // over.
-                    if tenant.is_pending()
-                        && matches!(tenancy.is_built(&Entry::of(&tenant)).await, Ok(true))
-                        && tenant.claim_pending().await?
-                    {
-                        return Ok(Some(tenant));
-                    }
-                }
-
-                Ok(None)
-            })
-            .await
-        }
-    }
-
-    /// Returns the pending tenants, for [`pull_pending`](Self::pull_pending) and the
+    /// Returns the pending tenants, for [`pull_pending`](TenantOperations::pull_pending) and the
     /// `tenants:pending-*` commands.
     ///
     /// By default it reads every tenant, and keeps those that [`is_pending`](Self::is_pending)
@@ -244,73 +219,19 @@ pub trait Tenantable: Model {
     ///
     /// The package calls it in the central context. Tenants it returns that aren't pending are
     /// skipped.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when the tenants can't be read.
     fn only_pending() -> impl Future<Output = Result<Vec<Self>>> + Send {
         async {
             let tenants = framework::all::<Self>().await?;
 
-            Ok(tenants.into_iter().filter(Tenantable::is_pending).collect())
+            Ok(tenants.into_iter().filter(HasPending::is_pending).collect())
         }
     }
+}
 
-    /// The tenant's own domain, such as `projects.acme.com`, for a tenant that has one.
-    ///
-    /// [`url`](Self::url) builds the tenant's URLs on it.
-    fn domain(&self) -> Option<String> {
-        None
-    }
-
-    /// Returns the URL of `path` on the tenant's domain: its [own](Self::domain), or its subdomain
-    /// of your first central domain.
-    ///
-    /// Inside a tenant's request, Laravel's URL helpers already build URLs on the tenant's domain.
-    /// A job or a command has no request, so its URLs start with `APP_URL`. Use this there, such as
-    /// for a link in an email:
-    ///
-    /// ```ignore
-    /// let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
-    /// ```
-    ///
-    /// If `APP_URL` includes a port, tenant URLs keep it unless [`domain`](Self::domain) names a
-    /// port of its own.
-    fn url(&self, path: &str) -> String {
-        let config = laravel::config();
-        let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
-        let host = match self.domain() {
-            Some(domain) => domain,
-            None => format!(
-                "{}.{}",
-                self.tenant_key(),
-                central.first().map(String::as_str).unwrap_or_default()
-            ),
-        };
-
-        url_on(&config.app.url, &host, path)
-    }
-
-    /// Finds the tenant that owns `domain`, for a tenant with a domain of its own.
-    ///
-    /// Requests to a host that isn't one of your central domains, or a subdomain of one, are
-    /// matched with this. By default no tenant has a domain of its own. Implement it for the way
-    /// you store domains, such as a column on the tenant:
-    ///
-    /// ```ignore
-    /// async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
-    ///     Tenant::query().filter(Tenant::domain.eq(domain)).first().await
-    /// }
-    /// ```
-    ///
-    /// The query runs on your central database. In production, add those domains to your
-    /// application's trusted hosts too, or Laravel rejects their requests before they get here.
-    fn find_by_domain(domain: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
-        let _ = domain;
-
-        async { Ok(None) }
-    }
-
+/// What you can do with a tenant: run work as it, build and drop its database, and build its
+/// URLs. Every [`Tenantable`] model has these. Bring them into scope with
+/// `use tenancy::prelude::*`.
+pub trait TenantOperations: Tenantable {
     /// Runs `future` as this tenant: its queries, and its models', go to the tenant's database, its
     /// log lines carry the tenant's key, and the jobs it dispatches run as the tenant.
     ///
@@ -318,9 +239,10 @@ pub trait Tenantable: Model {
     /// let projects = acme.run(async { Project::query().count().await }).await?;
     /// ```
     ///
-    /// Running as the tenant the caller already runs as changes nothing. Otherwise the future runs
-    /// in a context of its own. It keeps the caller's log context, and leaves behind the caller's
-    /// `once` results, its request, and any database transaction it has open.
+    /// Pass an `async` block, so everything inside it is worked out as the tenant. Running as the
+    /// tenant the caller already runs as changes nothing. Otherwise the future runs in a context
+    /// of its own. It keeps the caller's log context, and leaves behind the caller's `once`
+    /// results, its request, and any database transaction it has open.
     ///
     /// # Panics
     ///
@@ -425,6 +347,34 @@ pub trait Tenantable: Model {
         async move { Tenancy::resolve().await.drop_database(&tenant).await }
     }
 
+    /// Returns the URL of `path` on the tenant's domain: its [own](Tenantable::domain), or its
+    /// subdomain of your first central domain.
+    ///
+    /// Inside a tenant's request, Laravel's URL helpers already build URLs on the tenant's domain.
+    /// A job or a command has no request, so its URLs start with `APP_URL`. Use this there, such as
+    /// for a link in an email:
+    ///
+    /// ```ignore
+    /// let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
+    /// ```
+    ///
+    /// If `APP_URL` includes a port, tenant URLs keep it unless [`domain`](Tenantable::domain)
+    /// names a port of its own.
+    fn url(&self, path: &str) -> String {
+        let config = laravel::config();
+        let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
+        let host = match self.domain() {
+            Some(domain) => domain,
+            None => format!(
+                "{}.{}",
+                self.tenant_key(),
+                central.first().map(String::as_str).unwrap_or_default()
+            ),
+        };
+
+        url_on(&config.app.url, &host, path)
+    }
+
     /// Returns the tenant the current work runs as, or `None` in the central context.
     ///
     /// The tenant is read from the central database once for each request or job.
@@ -436,14 +386,63 @@ pub trait Tenantable: Model {
             }
         }
     }
+
+    /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
+    /// Only a tenant whose database is fully built is handed out.
+    ///
+    /// ```ignore
+    /// let tenant = match Tenant::pull_pending().await? {
+    ///     Some(tenant) => tenant,
+    ///     None => create!(Tenant { /* .. */ }).await?,   // and create its database
+    /// };
+    /// ```
+    ///
+    /// Then give it the customer's name. Keep its key: the key names the database that was built
+    /// for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn on
+    /// [`pending_tenants`](crate::TenancyServiceProvider::pending_tenants), the tenants can't be
+    /// read, or [`claim_pending`](HasPending::claim_pending) fails.
+    fn pull_pending() -> impl Future<Output = Result<Option<Self>>> + Send
+    where
+        Self: HasPending,
+    {
+        async {
+            let tenancy = Tenancy::resolve().await;
+            // Without it, requests don't treat pending tenants as pending, so none is handed out.
+            if tenancy.catalog.pending.is_none() {
+                return Err(not_turned_on("pending_tenants", "pull_pending"));
+            }
+
+            scope::central(async {
+                for mut tenant in Self::only_pending().await? {
+                    // A tenant whose database is still being built, or failed to be, isn't ready
+                    // for a customer, and another sign-up may claim one first. Either is passed
+                    // over.
+                    if tenant.is_pending()
+                        && matches!(tenancy.is_built(&Entry::of(&tenant)).await, Ok(true))
+                        && tenant.claim_pending().await?
+                    {
+                        return Ok(Some(tenant));
+                    }
+                }
+
+                Ok(None)
+            })
+            .await
+        }
+    }
 }
 
-/// The error a command gets when the application hasn't implemented the method it needs.
-fn unimplemented(method: &str, command: &str) -> laravel::Error {
-    laravel::abort_with(
-        500,
-        format!("implement `Tenantable::{method}` on your tenant model to use `{command}`"),
-    )
+impl<T: Tenantable> TenantOperations for T {}
+
+/// The error for a command or method that needs an ability the provider hasn't turned on.
+pub(crate) fn not_turned_on(method: &str, used_by: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "add `.{method}()` to `TenancyServiceProvider` to use `{used_by}`"
+    ))
 }
 
 /// Finds the tenant whose key is `key`, in the central database.
@@ -502,77 +501,106 @@ impl Entry {
     /// for maintenance answers `503`.
     pub(crate) fn open(self) -> Result<Self> {
         if self.pending {
-            return Err(laravel::abort(404));
+            return Err(laravel::Error::from(crate::http::TenantNotFound));
         }
         if self.down {
-            return Err(laravel::abort(503));
+            return Err(laravel::Error::from(crate::http::TenantDownForMaintenance));
         }
 
         Ok(self)
     }
 
+    /// The tenant, as neither down nor pending. The [`Catalog`] knows whether it's either.
     pub(crate) fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
             key: tenant.tenant_key(),
             id: primary_key(tenant),
             database: tenant.database(),
             server: tenant.database_server(),
-            down: tenant.is_down_for_maintenance(),
-            pending: tenant.is_pending(),
+            down: false,
+            pending: false,
         }
     }
 }
 
+type Find = Arc<dyn Fn(String) -> Boxed<Option<Entry>> + Send + Sync>;
+
 /// The application's tenants, behind functions that don't name its model.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) struct Catalog {
     pub model: &'static str,
-    pub find: fn(String) -> Boxed<Option<Entry>>,
+    pub find: Find,
     /// Finds the tenant whose primary key, as text, is the one given.
-    pub find_by_id: fn(String) -> Boxed<Option<Entry>>,
-    pub find_by_domain: fn(String) -> Boxed<Option<Entry>>,
-    pub all: fn() -> Boxed<Vec<Entry>>,
-    /// The tenants that are pending.
-    pub pending: fn() -> Boxed<Vec<Entry>>,
-    /// Puts the tenant with the key down for maintenance, or brings it back up.
-    pub maintain: fn(String, bool) -> Boxed<()>,
-    pub create_pending: fn() -> Boxed<Entry>,
-    /// Claims the pending tenant with the key, and says whether this call claimed it.
-    pub claim: fn(String) -> Boxed<bool>,
+    pub find_by_id: Find,
+    pub find_by_domain: Find,
+    pub all: Arc<dyn Fn() -> Boxed<Vec<Entry>> + Send + Sync>,
+    /// Puts the tenant with the key down for maintenance, or brings it back up, when the provider
+    /// turns maintenance mode on.
+    pub maintain: Option<fn(String, bool) -> Boxed<()>>,
+    /// The pool of pending tenants, when the provider turns it on.
+    pub pending: Option<Pending>,
     /// Deletes the row of the tenant with the key.
     pub delete: fn(String) -> Boxed<()>,
 }
 
-impl Catalog {
-    pub fn of<T: Tenantable>() -> Self {
+/// What the provider turns on for the application's tenant model, beyond [`Tenantable`].
+pub(crate) struct Abilities<T> {
+    pub down: Option<fn(&T) -> bool>,
+    pub pending: Option<fn(&T) -> bool>,
+    pub maintain: Option<fn(String, bool) -> Boxed<()>>,
+    pub pool: Option<Pending>,
+}
+
+impl<T> Default for Abilities<T> {
+    fn default() -> Self {
         Self {
-            model: T::META.name,
-            find: |key| Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(Entry::of)) }),
-            find_by_id: |id| {
-                Box::pin(async move {
-                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
-                        return Ok(None);
-                    };
-                    let tenant = scope::central(framework::find::<T>(key)).await?;
+            down: None,
+            pending: None,
+            maintain: None,
+            pool: None,
+        }
+    }
+}
 
-                    Ok(tenant.as_ref().map(Entry::of))
-                })
-            },
-            find_by_domain: |domain| {
-                Box::pin(async move {
-                    let tenant = scope::central(async { T::find_by_domain(&domain).await }).await?;
+impl<T> Clone for Abilities<T> {
+    fn clone(&self) -> Self {
+        Self {
+            down: self.down,
+            pending: self.pending,
+            maintain: self.maintain,
+            pool: self.pool,
+        }
+    }
+}
 
-                    Ok(tenant.as_ref().map(Entry::of))
-                })
-            },
+impl<T: MaintenanceMode> Abilities<T> {
+    pub(crate) fn maintenance_mode(&mut self) {
+        self.down = Some(T::is_down_for_maintenance);
+        self.maintain = Some(|key, down| Box::pin(maintain::<T>(key, down)));
+    }
+}
+
+impl<T: HasPending> Abilities<T> {
+    pub(crate) fn pending_tenants(&mut self) {
+        self.pending = Some(T::is_pending);
+        self.pool = Some(Pending::of::<T>());
+    }
+}
+
+/// The pool of pending tenants, behind functions that don't name the application's model.
+#[derive(Clone, Copy)]
+pub(crate) struct Pending {
+    /// The tenants that are pending.
+    pub all: fn() -> Boxed<Vec<Entry>>,
+    pub create: fn() -> Boxed<Entry>,
+    /// Claims the pending tenant with the key, and says whether this call claimed it.
+    pub claim: fn(String) -> Boxed<bool>,
+}
+
+impl Pending {
+    fn of<T: HasPending>() -> Self {
+        Self {
             all: || {
-                Box::pin(async {
-                    let tenants = scope::central(framework::all::<T>()).await?;
-
-                    Ok(tenants.iter().map(Entry::of).collect())
-                })
-            },
-            pending: || {
                 Box::pin(async {
                     let tenants = scope::central(T::only_pending()).await?;
 
@@ -581,53 +609,21 @@ impl Catalog {
                     Ok(tenants
                         .iter()
                         .filter(|tenant| tenant.is_pending())
-                        .map(Entry::of)
+                        .map(|tenant| Entry {
+                            pending: true,
+                            ..Entry::of(tenant)
+                        })
                         .collect())
                 })
             },
-            maintain: |key, down| {
-                Box::pin(async move {
-                    let mut tenant = find::<T>(key.clone()).await?.ok_or_else(|| {
-                        laravel::abort_with(404, format!("there's no tenant `{key}`"))
-                    })?;
-
-                    scope::central(async {
-                        if down {
-                            tenant.put_down_for_maintenance().await
-                        } else {
-                            tenant.bring_up_from_maintenance().await
-                        }
-                    })
-                    .await?;
-
-                    // The command says the tenant is down, so it must be: a method that wrote
-                    // something `is_down_for_maintenance` doesn't read leaves it taking requests.
-                    let now = find::<T>(key.clone())
-                        .await?
-                        .map(|tenant| tenant.is_down_for_maintenance());
-                    if now != Some(down) {
-                        let (method, state) = if down {
-                            ("put_down_for_maintenance", "up")
-                        } else {
-                            ("bring_up_from_maintenance", "down")
-                        };
-
-                        return Err(laravel::abort_with(
-                            500,
-                            format!(
-                                "`{method}` ran, but `is_down_for_maintenance` says `{key}` is still {state}"
-                            ),
-                        ));
-                    }
-
-                    Ok(())
-                })
-            },
-            create_pending: || {
+            create: || {
                 Box::pin(async {
                     let tenant = scope::central(T::create_pending()).await?;
 
-                    Ok(Entry::of(&tenant))
+                    Ok(Entry {
+                        pending: tenant.is_pending(),
+                        ..Entry::of(&tenant)
+                    })
                 })
             },
             claim: |key| {
@@ -642,6 +638,86 @@ impl Catalog {
                     .await
                 })
             },
+        }
+    }
+}
+
+/// Puts the tenant with the key down for maintenance, or brings it back up.
+async fn maintain<T: MaintenanceMode>(key: String, down: bool) -> Result<()> {
+    let mut tenant = find::<T>(key.clone())
+        .await?
+        .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
+
+    scope::central(async {
+        if down {
+            tenant.put_down_for_maintenance().await
+        } else {
+            tenant.bring_up_from_maintenance().await
+        }
+    })
+    .await?;
+
+    // The command says the tenant is down, so it must be: a method that wrote something
+    // `is_down_for_maintenance` doesn't read leaves it taking requests.
+    let now = find::<T>(key.clone())
+        .await?
+        .map(|tenant| tenant.is_down_for_maintenance());
+    if now != Some(down) {
+        let (method, state) = if down {
+            ("put_down_for_maintenance", "up")
+        } else {
+            ("bring_up_from_maintenance", "down")
+        };
+
+        return Err(laravel::Error::msg(format!(
+            "`{method}` ran, but `is_down_for_maintenance` says `{key}` is still {state}"
+        )));
+    }
+
+    Ok(())
+}
+
+impl Catalog {
+    pub fn of<T: Tenantable>(abilities: &Abilities<T>) -> Self {
+        let (down, pending) = (abilities.down, abilities.pending);
+        // The tenant, as down or pending when the provider turns those on and it is.
+        let entry = move |tenant: &T| Entry {
+            down: down.is_some_and(|down| down(tenant)),
+            pending: pending.is_some_and(|pending| pending(tenant)),
+            ..Entry::of(tenant)
+        };
+
+        Self {
+            model: T::META.name,
+            find: Arc::new(move |key| {
+                Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(entry)) })
+            }),
+            find_by_id: Arc::new(move |id| {
+                Box::pin(async move {
+                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+                        return Ok(None);
+                    };
+                    let tenant = scope::central(framework::find::<T>(key)).await?;
+
+                    Ok(tenant.as_ref().map(entry))
+                })
+            }),
+            find_by_domain: Arc::new(move |domain| {
+                Box::pin(async move {
+                    let tenant = scope::central(async { T::find_by_domain(&domain).await }).await?;
+
+                    Ok(tenant.as_ref().map(entry))
+                })
+            }),
+            all: Arc::new(move || {
+                Box::pin(async move {
+                    let tenants = scope::central(framework::all::<T>()).await?;
+
+                    Ok(tenants.iter().map(entry).collect())
+                })
+            }),
+            maintain: abilities.maintain,
+            pending: abilities.pool,
             delete: |key| {
                 Box::pin(async move {
                     let tenant = find::<T>(key.clone()).await?.ok_or_else(|| {

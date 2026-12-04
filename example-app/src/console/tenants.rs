@@ -1,6 +1,6 @@
 use laravel::console::{Console, command};
 use laravel::model::create;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 use crate::models::Tenant;
 

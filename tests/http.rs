@@ -527,12 +527,20 @@ async fn an_impersonation_token_signs_in_once_at_its_own_tenant(
         .await
         .assert_forbidden();
 
+    // It expires after a minute, by Laravel's clock.
+    let expired = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    app.travel(2.minutes());
+    app.get(format!("/impersonate/{expired}"))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+
     Ok(())
 }
 
 #[laravel::test]
 async fn a_requests_tenant_can_be_remembered_for_a_while() -> laravel::Result<()> {
-    let app = common::configure_with([("TENANCY_CACHE_SECONDS", "60")]);
+    let app = common::configure_with([("TENANCY_LOOKUP_CACHE", "60")]);
 
     app.scope(async || {
         app.command("migrate --force").await.assert_successful();

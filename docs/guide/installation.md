@@ -3,7 +3,7 @@
 This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-This package supports Laravel Rust `0.1.4` and every later `0.1` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.2` will need a new release of this package.
+This package supports every Laravel Rust `0.2` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.3` will need a new release of this package. Apps still on Laravel Rust `0.1` can use version `0.10` of this package.
 :::
 
 ## Add the package
@@ -13,7 +13,7 @@ The crate is published on crates.io as [`tenancy-laravel-rust`](https://crates.i
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.10" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.11" }
 ```
 
 ## Create your tenant model
@@ -70,11 +70,13 @@ use tenancy::TenancyServiceProvider;
 
 use crate::models::Tenant;
 
+laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+
 Application::configure()
     .with_providers(|providers| {
         providers.add(
             TenancyServiceProvider::<Tenant>::new()
-                .migrations(laravel::db::migrations!("database/migrations/tenant")),
+                .migrations(tenant_migrations()),
         );
     })
 ```
@@ -89,7 +91,7 @@ Run your central migrations, then create a tenant row and provision its database
 
 ```rust
 use laravel::model::create;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
 

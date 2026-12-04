@@ -159,7 +159,7 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
     let slot = framework::local::<Slot>(&context);
     let held = slot.0.get_or_init(|| Arc::new(bound.clone()));
     if **held != bound {
-        return Err(laravel::abort(404));
+        return Err(laravel::Error::from(crate::http::TenantNotFound));
     }
 
     laravel::context::add(VALUE, &bound.key);
@@ -184,7 +184,7 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
 /// The new context starts with the caller's context values, so its log lines stay correlated, and
 /// with none of its `once` results, request, or database transaction.
 pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
-    let context = context("Tenantable::run()");
+    let context = context("TenantOperations::run()");
     if held(&context).is_some_and(|held| *held == bound) {
         // The context is this tenant's already. Its work may still be on another connection.
         if db::manager().default_connection_name() == bound.connection {
@@ -217,7 +217,7 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
 /// let plans = tenancy::central(async { Plan::query().get().await }).await?;
 /// ```
 ///
-/// The future runs in a context of its own, as [`Tenantable::run`](crate::Tenantable::run)
+/// The future runs in a context of its own, as [`TenantOperations::run`](crate::TenantOperations::run)
 /// describes. In the central context already, it runs as it is.
 ///
 /// A global middleware that works after the rest of the request has returned is on the central

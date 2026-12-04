@@ -4,6 +4,9 @@
 //! `TENANCY_TEST_ROWS_SERVER` holds that server's URL with an ordinary role, such as
 //! `postgres://app:password@127.0.0.1:5432`, and do nothing otherwise.
 
+#[path = "common/sweep.rs"]
+mod sweep;
+
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -17,6 +20,13 @@ use tenancy::http::RequireTenant;
 use tenancy::queue::TenantAware;
 use tenancy::testing::prelude::*;
 use tenancy::{TenancyServiceProvider, Tenantable};
+
+laravel::db::migrations!(fn rows_migrations = "tests/database/rows");
+laravel::db::migrations!(fn spanning_unique = "tests/database/rows_spanning_unique");
+laravel::db::migrations!(fn crossing_key = "tests/database/rows_crossing_key");
+laravel::db::migrations!(fn self_key = "tests/database/rows_self_key");
+laravel::db::migrations!(fn child_first = "tests/database/rows_child_first");
+laravel::db::migrations!(fn natural_key = "tests/database/rows_natural_key");
 
 #[model(connection = "central", route_key = "slug")]
 pub struct Tenant {
@@ -60,11 +70,7 @@ fn application(server: &str, queue: &'static str) -> Application {
 }
 
 fn configure(server: &str, queue: &'static str) -> laravel::foundation::ApplicationBuilder {
-    configure_with(
-        server,
-        queue,
-        laravel::db::migrations!("tests/database/rows"),
-    )
+    configure_with(server, queue, rows_migrations())
 }
 
 fn configure_with(
@@ -89,6 +95,7 @@ fn configure_providing(
 ) -> laravel::foundation::ApplicationBuilder {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
+    sweep::central_databases(server, "tenancy_rows");
     let name = format!(
         "tenancy_rows_{}_{}",
         std::process::id(),
@@ -537,6 +544,17 @@ async fn a_row_cant_refer_to_another_tenants_row() -> laravel::Result<()> {
         assert!(crossed.is_err());
         assert_eq!(own?, 1);
 
+        // A key that's set to null when its row is deleted keeps the row's tenant.
+        let kept = acme
+            .run(async {
+                execute("insert into comments (assignment_id) select id from assignments").await?;
+                execute("delete from assignments").await?;
+                execute("update comments set assignment_id = null where assignment_id is null")
+                    .await
+            })
+            .await?;
+        assert_eq!(kept, 1);
+
         Ok(())
     })
     .await
@@ -549,29 +567,14 @@ async fn a_unique_index_or_foreign_key_that_spans_tenants_is_refused() -> larave
     };
 
     for (migrations, expected) in [
-        (
-            laravel::db::migrations!("tests/database/rows_spanning_unique"),
-            "tenancy::rows::unique",
-        ),
-        (
-            laravel::db::migrations!("tests/database/rows_crossing_key"),
-            "tenancy::rows::foreign_key",
-        ),
+        (spanning_unique(), "tenancy::rows::unique"),
+        (crossing_key(), "tenancy::rows::foreign("),
         // A table that refers to itself.
-        (
-            laravel::db::migrations!("tests/database/rows_self_key"),
-            "tenancy::rows::foreign_key",
-        ),
+        (self_key(), "tenancy::rows::foreign("),
         // The table that refers, given to tenants before the one it refers to.
-        (
-            laravel::db::migrations!("tests/database/rows_child_first"),
-            "tenancy::rows::foreign_key",
-        ),
+        (child_first(), "tenancy::rows::foreign("),
         // A primary key whose values the application chooses.
-        (
-            laravel::db::migrations!("tests/database/rows_natural_key"),
-            "tenancy::rows::unique",
-        ),
+        (natural_key(), "tenancy::rows::unique"),
     ] {
         let app = configure_with(&server, "sync", migrations).create();
 

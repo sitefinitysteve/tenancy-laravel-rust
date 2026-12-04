@@ -1,6 +1,6 @@
 use laravel::db::seeder;
 use laravel::model::create;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 use crate::models::{Project, Tenant, User};
 

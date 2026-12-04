@@ -1,1 +1,1 @@
-tenancy::impersonation::tables!();
+tenancy::impersonation::table!();

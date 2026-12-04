@@ -10,7 +10,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | --- | :---: | :---: | --- |
 | Tenant model | ✅ | ✅ | Your own model with [`impl Tenantable`](/guide/tenants) |
 | `data` column, virtual attributes | ✅ | ➖ | Your model uses ordinary typed columns |
-| Current tenant | ✅ | ✅ | `Tenant::current()`, or the [`Current<Tenant>`](/guide/tenants#the-current-tenant) handler parameter |
+| Current tenant | ✅ | ✅ | `Tenant::current()`, or the [`Current<Tenant>`](/guide/tenants#the-current-tenant) (`Option<Current<Tenant>>` on shared routes) handler parameter |
 | Tenant key generators (UUID, ULID, …) | ✅ | ➖ | The key comes from your model's `route_key`, so you generate it however you like |
 | Run code as a tenant | ✅ | ✅ | [`tenant.run(..)`](/guide/running-as-a-tenant) and `try_run(..)` |
 | Run code as central | ✅ | ✅ | `tenancy::central(..)` |
@@ -18,9 +18,9 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `initialize()`, `end()`, `reinitialize()` | ✅ | ➖ | Tenancy is a scope around a piece of work |
 | Event system and job pipelines | ✅ | ➖ | Call `create_database()` wherever you want provisioning to happen |
 | `Tenancy::$findWith` | ✅ | ➖ | Write your own lookup in `find_by_domain` |
-| Pending tenants | ✅ | ✅ | [`is_pending`](/guide/tenants#pending-tenants), `only_pending`, `pull_pending`, `tenants:pending-create`, `tenants:pending-clear` (no `--older-than-days`) |
-| Maintenance mode for one tenant | ✅ | ✅ | [`is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
-| `tenants:down`, `tenants:up` | ✅ | ✅ | Backed by [`put_down_for_maintenance`](/guide/tenants#maintenance-mode) |
+| Pending tenants | ✅ | ✅ | Opt-in [`HasPending`](/guide/tenants#pending-tenants) + `.pending_tenants()`, `pull_pending`, `tenants:pending-create`, `tenants:pending-clear` (no `--older-than-days`) |
+| Maintenance mode for one tenant | ✅ | ✅ | Opt-in [`MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()`, typed `TenantDownForMaintenance` (`503`) |
+| `tenants:down`, `tenants:up` | ✅ | ✅ | Backed by [`MaintenanceMode`](/guide/tenants#maintenance-mode) |
 
 ## Keeping tenants apart
 
@@ -52,7 +52,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | By request header | ✅ | ✅ | [`TENANCY_HEADER`](/guide/identification#a-header-that-names-the-tenant) (`api` routes only) |
 | By cookie or query string | ✅ | ➖ | Browsers send cookies automatically, which risks cross-tenant session hijacking; use a [header](/guide/identification#a-header-that-names-the-tenant) instead |
 | By `Origin` header | ✅ | ✅ | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) (`api` routes only) |
-| Cached tenant lookups | ✅ | ✅ | [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant) |
+| Cached tenant lookups | ✅ | ✅ | [`TENANCY_LOOKUP_CACHE`](/guide/identification#remembering-the-tenant) |
 | Reserved tenant keys | ❌ | ✅ | Built-in list, [`TENANCY_RESERVED_KEYS`](/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) |
 | Early identification | ✅ | ➖ | No controller constructors run before middleware |
 | Central, tenant, and universal routes | ✅ | ✅ | [`RequireCentral` and `RequireTenant`](/guide/identification#tenant-routes-and-central-routes) |
@@ -70,7 +70,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Filesystem | ✅ | 🟡 | Prefix paths with [`tenancy::storage::path`](/guide/files-and-urls#files) |
 | `Storage::url()`, symlinks, asset controller | ✅ | 🟡 | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) serves public tenant files; no symlinks or `Storage::url()` |
 | Queue | ✅ | 🟡 | Jobs opt in with [`TenantAware`](/guide/queues) |
-| Workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; steps opt in with [`TenantAware::run`](/guide/queues#workflows) |
+| Workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; scoped with [`tenancy::workflow`](/guide/queues#workflows) and `tenancy::queue::as_tenant` |
 | Root URL | ✅ | ✅ | [`tenant.url(..)`](/guide/files-and-urls#urls) |
 | URL generator (`{tenant}` defaults) | ✅ | ❌ | |
 | Log channel | ✅ | 🟡 | Log lines include the tenant key; no separate log files per tenant |
@@ -95,7 +95,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `tenants:seed` | ✅ | ✅ | |
 | `tenants:sync` | ❌ | ✅ | Reconciles [synced resources](/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
 | `tenants:rollback` | ✅ | ➖ | Laravel Rust migrations are forward-only |
-| `tenants:run` | ✅ | ❌ | [Write a command](/guide/commands#writing-a-command-of-your-own) using `tenant.run(..)` |
+| `tenants:run` | ✅ | ❌ | [Write a command](/guide/commands#writing-a-command-of-your-own) using `tenancy::console::Tenants` and `tenant.run(..)` |
 | `tenant:tinker` | ✅ | ➖ | Laravel Rust has no `tinker` |
 | Tenant schema dumps | ✅ | ✅ | [`tenants:dump`](/guide/migrations#schema-dumps) |
 
@@ -104,7 +104,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Feature | v4 (PHP) | Rust | Notes |
 | --- | :---: | :---: | --- |
 | User impersonation | ✅ | ✅ | [`tenancy::impersonation`](/guide/impersonation) |
-| Testing helpers | ✅ | ✅ | [`for_tenant`](/guide/testing) |
+| Testing helpers | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](/guide/testing) |
 | Resource syncing | ✅ | 🟡 | [One-way syncing](/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | Route [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |
 | Inertia | ✅ | ✅ | Used in the [example app](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/example-app) |

@@ -6,6 +6,7 @@ pub mod broadcast;
 pub mod cache;
 mod commands;
 mod config;
+pub mod console;
 mod database;
 mod framework;
 pub mod http;
@@ -21,12 +22,26 @@ mod tenancy;
 mod tenant;
 pub mod testing;
 pub mod validation;
+pub mod workflow;
 
-pub use self::config::TenancyConfig;
-pub use self::http::Current;
+pub use self::config::{Isolation, TenancyConfig};
 pub use self::provider::TenancyServiceProvider;
-pub use self::rows::belongs_to_tenant;
 pub use self::scope::{central, key};
-pub use self::sync::{Synced, resync};
-pub use self::tenancy::{Tenancy, is_reserved};
-pub use self::tenant::Tenantable;
+pub use self::sync::Synced;
+pub use self::tenancy::is_reserved;
+pub use self::tenant::{HasPending, MaintenanceMode, TenantOperations, Tenantable};
+
+/// The traits and types a handler or a route file uses most, in one import:
+///
+/// ```ignore
+/// use tenancy::prelude::*;
+///
+/// pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
+///     let count = tenant.run(async { Project::query().count().await }).await?;
+///     // ...
+/// }
+/// ```
+pub mod prelude {
+    pub use crate::TenantOperations as _;
+    pub use crate::http::Current;
+}

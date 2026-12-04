@@ -484,7 +484,7 @@ impl<M: Synced> IntoResync<M> for Builder<M> {
 /// ```ignore
 /// User::query().filter(User::team_id.eq(7)).update().plan("pro").await?;
 ///
-/// tenancy::resync(User::query().filter(User::team_id.eq(7))).await?;
+/// tenancy::sync::resync(User::query().filter(User::team_id.eq(7))).await?;
 /// ```
 ///
 /// A record that no longer exists has its copies removed.
@@ -601,7 +601,7 @@ fn check<M: Synced>(tenancy: &Tenancy) -> Result<()> {
     let (central, _) = &tenancy.central;
     let copy = M::TenantModel::META;
     let columns = M::columns();
-    let fail = |message: String| Err(laravel::abort_with(500, message));
+    let fail = |message: String| Err(laravel::Error::msg(message));
 
     if M::META.connection != Some(central.as_str()) {
         return fail(format!(
@@ -776,10 +776,7 @@ async fn dispatch_after_commit(deliveries: Vec<Delivery>, returned: bool) -> Res
             .await;
 
             dispatched.unwrap_or_else(|error| {
-                Err(laravel::abort_with(
-                    500,
-                    format!("syncing stopped: {error}"),
-                ))
+                Err(laravel::Error::msg(format!("syncing stopped: {error}")))
             })
         },
     )))
@@ -830,12 +827,7 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
     })
     .await;
 
-    changed.unwrap_or_else(|error| {
-        Err(laravel::abort_with(
-            500,
-            format!("syncing stopped: {error}"),
-        ))
-    })
+    changed.unwrap_or_else(|error| Err(laravel::Error::msg(format!("syncing stopped: {error}"))))
 }
 
 /// Whether the current work has a database transaction open. After-commit work runs at once when
@@ -1084,13 +1076,10 @@ async fn linked_uniquely(table: &'static str, link: &'static str) -> Result<()> 
         .has_unique(table, [link])
         .await?
     {
-        return Err(laravel::abort_with(
-            500,
-            format!(
-                "`{table}.{link}` links each copy to its central record, so it needs a unique index of \
+        return Err(laravel::Error::msg(format!(
+            "`{table}.{link}` links each copy to its central record, so it needs a unique index of \
                  its own: add `table.unique(\"{link}\")` to your tenant migration"
-            ),
-        ));
+        )));
     }
     tenancy
         .linked
@@ -1132,13 +1121,10 @@ async fn registered<M: Synced>() -> Result<Resource> {
         .find(|resource| (resource.type_id)() == TypeId::of::<M>())
         .copied()
         .ok_or_else(|| {
-            laravel::abort_with(
-                500,
-                format!(
-                    "`{model}` isn't synced: add `.sync::<{model}>()` to `TenancyServiceProvider`",
-                    model = M::META.name
-                ),
-            )
+            laravel::Error::msg(format!(
+                "`{model}` isn't synced: add `.sync::<{model}>()` to `TenancyServiceProvider`",
+                model = M::META.name
+            ))
         })
 }
 

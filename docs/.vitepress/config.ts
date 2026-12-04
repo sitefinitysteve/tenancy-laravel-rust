@@ -26,6 +26,7 @@ export default defineConfig({
         items: [
           { text: 'Introduction', link: '/' },
           { text: 'Installation', link: '/guide/installation' },
+          { text: 'Upgrading to 0.11', link: '/guide/upgrade' },
         ],
       },
       {

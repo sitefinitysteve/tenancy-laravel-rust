@@ -1,6 +1,6 @@
 use laravel::http::{Middleware, Next};
 use laravel::prelude::*;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 use crate::models::{Tenant, User};
 

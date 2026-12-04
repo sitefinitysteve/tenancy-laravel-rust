@@ -1,6 +1,10 @@
 //! Tenants that share the central database's tables, kept apart by PostgreSQL's row-level security.
 
+use std::future::{Future, IntoFuture};
+use std::pin::Pin;
+
 use laravel::Result;
+use laravel::db::schema::IntoColumns;
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, AnyConnection, AnyTransaction};
 
@@ -27,7 +31,7 @@ const POLICY: &str = "tenancy";
 ///         })
 ///         .await?;
 ///
-///     tenancy::belongs_to_tenant(tx, "projects").await
+///     tenancy::rows::belongs_to_tenant(tx, "projects").await
 /// }
 /// ```
 ///
@@ -37,7 +41,7 @@ const POLICY: &str = "tenancy";
 /// The central context, where there's no tenant, sees none of the table's rows and can't add any.
 ///
 /// The table also gets a unique constraint on `tenant_id` and `id` together, for
-/// [`foreign_key`] to refer to.
+/// [`foreign`] to refer to.
 ///
 /// # Errors
 ///
@@ -53,12 +57,9 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
     let literal = quote(&name, '\'');
 
     if table.contains('.') {
-        return Err(laravel::abort_with(
-            500,
-            format!(
-                "`{table}` names a schema: name the table alone, and it's found on the migration's search path"
-            ),
-        ));
+        return Err(laravel::Error::msg(format!(
+            "`{table}` names a schema: name the table alone, and it's found on the migration's search path"
+        )));
     }
 
     // A unique index, a primary key, or an exclusion constraint without the tenant in it allows
@@ -74,14 +75,11 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
     if let Some(row) = tx.query(AssertSqlSafe(spanning)).select().await?.first() {
         let index: String = row.try_get(0)?;
 
-        return Err(laravel::abort_with(
-            500,
-            format!(
-                "`{table}` has a unique index, primary key, or exclusion constraint, `{index}`, that would allow \
+        return Err(laravel::Error::msg(format!(
+            "`{table}` has a unique index, primary key, or exclusion constraint, `{index}`, that would allow \
                  each value once across every tenant: give the table an `id` primary key, leave the constraint \
-                 out of the table, and add it afterwards with `tenancy::rows::unique(tx, \"{table}\", &[..])`"
-            ),
-        ));
+                 out of the table, and add it afterwards with `tenancy::rows::unique(tx, \"{table}\", ..)`"
+        )));
     }
     // PostgreSQL doesn't apply row-level security when it checks a foreign key, so a plain one
     // would let a tenant's row point at another tenant's. That's a key from this table to itself
@@ -104,14 +102,11 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
         let (constraint, child, parent): (String, String, String) =
             (row.try_get(0)?, row.try_get(1)?, row.try_get(2)?);
 
-        return Err(laravel::abort_with(
-            500,
-            format!(
-                "`{child}` has a foreign key, `{constraint}`, to `{parent}`, whose rows belong to tenants, and \
+        return Err(laravel::Error::msg(format!(
+            "`{child}` has a foreign key, `{constraint}`, to `{parent}`, whose rows belong to tenants, and \
                  PostgreSQL would let it point at another tenant's row: leave it out of the table, and once both \
-                 tables belong to tenants, add it with `tenancy::rows::foreign_key(tx, \"{child}\", \"..\", \"{parent}\")`"
-            ),
-        ));
+                 tables belong to tenants, add it with `tenancy::rows::foreign(tx, \"{child}\", \"..\").on(\"{parent}\")`"
+        )));
     }
     let has_id = format!(
         "SELECT 1 FROM pg_attribute WHERE attrelid = {literal}::regclass AND attname = 'id' AND NOT attisdropped"
@@ -152,20 +147,27 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
 ///
 /// A plain unique index on `users.email` would allow each email once across all your tenants,
 /// and its error would tell one tenant that another has that email. This one is on `tenant_id`
-/// and the columns together:
+/// and the columns together. Name one column or several, as the schema builder's `unique` takes
+/// them:
 ///
 /// ```ignore
-/// tenancy::belongs_to_tenant(tx, "users").await?;
-/// tenancy::rows::unique(tx, "users", &["email"]).await
+/// tenancy::rows::belongs_to_tenant(tx, "users").await?;
+/// tenancy::rows::unique(tx, "users", "email").await?;
+/// tenancy::rows::unique(tx, "memberships", ["team_id", "user_id"]).await
 /// ```
 ///
 /// # Errors
 ///
 /// Returns an error when the index can't be created.
-pub async fn unique(tx: &mut AnyTransaction<'_>, table: &str, columns: &[&str]) -> Result<()> {
+pub async fn unique(
+    tx: &mut AnyTransaction<'_>,
+    table: &str,
+    columns: impl IntoColumns,
+) -> Result<()> {
+    let columns = columns.into_columns();
     let index = quote(&format!("{table}_{}_unique", columns.join("_")), '"');
     let listed: Vec<_> = std::iter::once(COLUMN)
-        .chain(columns.iter().copied())
+        .chain(columns.iter().map(String::as_str))
         .map(|column| quote(column, '"'))
         .collect();
     let sql = format!(
@@ -177,36 +179,150 @@ pub async fn unique(tx: &mut AnyTransaction<'_>, table: &str, columns: &[&str]) 
     tx.query(AssertSqlSafe(sql)).statement().await.map(drop)
 }
 
-/// Makes `column` of `table` refer to the `id` of a row of `parent` that belongs to the same
-/// tenant, where both tables [`belongs_to_tenant`].
+/// Starts a foreign key from `column` of `table` to the `id` of a row of another table, where
+/// both tables [`belongs_to_tenant`]. Name the other table with [`PendingForeign::on`].
 ///
 /// PostgreSQL doesn't apply row-level security when it checks a foreign key, so a plain one would
-/// accept the `id` of another tenant's row. This one is on `tenant_id` and the column together:
+/// accept the `id` of another tenant's row. This one is on `tenant_id` and the column together,
+/// so the row it refers to always belongs to the same tenant:
 ///
 /// ```ignore
-/// tenancy::belongs_to_tenant(tx, "tasks").await?;
-/// tenancy::rows::foreign_key(tx, "tasks", "project_id", "projects").await
+/// tenancy::rows::belongs_to_tenant(tx, "tasks").await?;
+/// tenancy::rows::foreign(tx, "tasks", "project_id")
+///     .on("projects")
+///     .cascade_on_delete()
+///     .await
 /// ```
-///
-/// # Errors
-///
-/// Returns an error when the constraint can't be added, such as when `parent` has no `id`.
-pub async fn foreign_key(
-    tx: &mut AnyTransaction<'_>,
+#[must_use = "name the table it refers to with `.on(..)`, and `.await` it"]
+pub fn foreign<'a, 't>(
+    tx: &'a mut AnyTransaction<'t>,
     table: &str,
     column: &str,
-    parent: &str,
-) -> Result<()> {
-    let sql = format!(
-        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({tenant}, {}) REFERENCES {} ({tenant}, \"id\")",
-        quote(table, '"'),
-        quote(&format!("{table}_{column}_foreign"), '"'),
-        quote(column, '"'),
-        quote(parent, '"'),
-        tenant = quote(COLUMN, '"'),
-    );
+) -> PendingForeign<'a, 't> {
+    PendingForeign {
+        tx,
+        table: table.to_owned(),
+        column: column.to_owned(),
+    }
+}
 
-    tx.query(AssertSqlSafe(sql)).statement().await.map(drop)
+/// A foreign key from a tenant's row, waiting for the table it refers to. See [`foreign`].
+pub struct PendingForeign<'a, 't> {
+    tx: &'a mut AnyTransaction<'t>,
+    table: String,
+    column: String,
+}
+
+impl<'a, 't> PendingForeign<'a, 't> {
+    /// Refers to the `id` of a row of `parent` that belongs to the same tenant.
+    #[must_use = "a foreign key does nothing until you `.await` it"]
+    pub fn on(self, parent: &str) -> ForeignKey<'a, 't> {
+        ForeignKey {
+            tx: self.tx,
+            table: self.table,
+            column: self.column,
+            parent: parent.to_owned(),
+            on_delete: None,
+        }
+    }
+}
+
+/// A foreign key from a tenant's row to another of the tenant's rows. `.await` it to add it.
+#[must_use = "a foreign key does nothing until you `.await` it"]
+pub struct ForeignKey<'a, 't> {
+    tx: &'a mut AnyTransaction<'t>,
+    table: String,
+    column: String,
+    parent: String,
+    on_delete: Option<OnDelete>,
+}
+
+#[derive(Clone, Copy)]
+enum OnDelete {
+    Cascade,
+    SetNull,
+    Restrict,
+    NoAction,
+}
+
+impl ForeignKey<'_, '_> {
+    /// Deletes this row when the row it refers to is deleted.
+    pub fn cascade_on_delete(mut self) -> Self {
+        self.on_delete = Some(OnDelete::Cascade);
+        self
+    }
+
+    /// Sets this row's column to null when the row it refers to is deleted, and keeps its
+    /// `tenant_id`. Needs PostgreSQL 15 or later.
+    pub fn null_on_delete(mut self) -> Self {
+        self.on_delete = Some(OnDelete::SetNull);
+        self
+    }
+
+    /// Refuses to delete a row that this row refers to.
+    pub fn restrict_on_delete(mut self) -> Self {
+        self.on_delete = Some(OnDelete::Restrict);
+        self
+    }
+
+    /// Refuses to delete a row that this row refers to, checking at the end of the statement.
+    pub fn no_action_on_delete(mut self) -> Self {
+        self.on_delete = Some(OnDelete::NoAction);
+        self
+    }
+
+    async fn add(self) -> Result<()> {
+        let (table, column) = (self.table, quote(&self.column, '"'));
+        let on_delete = match self.on_delete {
+            None => String::new(),
+            Some(OnDelete::Cascade) => " ON DELETE CASCADE".to_owned(),
+            Some(OnDelete::Restrict) => " ON DELETE RESTRICT".to_owned(),
+            Some(OnDelete::NoAction) => " ON DELETE NO ACTION".to_owned(),
+            Some(OnDelete::SetNull) => {
+                // A plain `SET NULL` would null `tenant_id` too. Naming the column needs 15.
+                let version = self
+                    .tx
+                    .query("SELECT current_setting('server_version_num')::int")
+                    .select()
+                    .await?;
+                let version: i32 = match version.first() {
+                    Some(row) => row.try_get(0)?,
+                    None => 0,
+                };
+                if version < 150_000 {
+                    return Err(laravel::Error::msg(format!(
+                        "`null_on_delete` on `{table}.{}` needs PostgreSQL 15 or later, which can set the \
+                         column to null and keep its `tenant_id`",
+                        self.column
+                    )));
+                }
+
+                format!(" ON DELETE SET NULL ({column})")
+            }
+        };
+        let sql = format!(
+            "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY ({tenant}, {column}) REFERENCES {} ({tenant}, \"id\"){on_delete}",
+            quote(&table, '"'),
+            quote(&format!("{table}_{}_foreign", self.column), '"'),
+            quote(&self.parent, '"'),
+            tenant = quote(COLUMN, '"'),
+        );
+
+        self.tx
+            .query(AssertSqlSafe(sql))
+            .statement()
+            .await
+            .map(drop)
+    }
+}
+
+impl<'a> IntoFuture for ForeignKey<'a, '_> {
+    type Output = Result<()>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(self.add())
+    }
 }
 
 /// Fails when `central` connects as a role that row-level security doesn't apply to.
@@ -218,8 +334,7 @@ pub(crate) async fn check_role(central: &AnyConnection) -> Result<()> {
         None => false,
     };
     if exempt {
-        return Err(laravel::abort_with(
-            500,
+        return Err(laravel::Error::msg(
             "`TENANCY_ISOLATION=rows` can't keep tenants apart here: the application connects to PostgreSQL \
              as a superuser, or as a role with `BYPASSRLS`, and row-level security doesn't apply to either. \
              Connect as an ordinary role",

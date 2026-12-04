@@ -3,7 +3,7 @@ mod common;
 use common::{Project, Tenant, tenant};
 use laravel::model::create;
 use laravel::testing::prelude::*;
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 async fn names() -> laravel::Result<Vec<String>> {
     Ok(Project::query()

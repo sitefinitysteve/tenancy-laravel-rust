@@ -8,54 +8,10 @@ use laravel::db::Seeders;
 use laravel::str::Str as _;
 use laravel::task;
 
+use crate::console::Tenants;
 use crate::sync;
-use crate::tenancy::{Tenancy, is_key};
-use crate::tenant::Entry;
-
-/// The tenants a command runs for: the ones named with `--tenant`, or all of them, less the ones
-/// named with `--skip-tenant`.
-async fn selected(
-    tenancy: &Tenancy,
-    keys: &[String],
-    skipped: &[String],
-) -> laravel::Result<Vec<Entry>> {
-    // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant it
-    // meant to protect in the run, which for `tenants:migrate-fresh` drops its database. The
-    // tenants are skipped by the keys they were found with, since a database that compares
-    // without case would find `acme` for `ACME`, which a comparison here wouldn't match.
-    let mut skipping = Vec::new();
-    for key in skipped {
-        let found = if is_key(key) {
-            (tenancy.catalog.find)(key.clone()).await?
-        } else {
-            None
-        };
-        let Some(tenant) = found else {
-            return Err(laravel::abort_with(
-                404,
-                format!("there's no tenant `{key}` to skip"),
-            ));
-        };
-        skipping.push(tenant.key);
-    }
-
-    let mut tenants: Vec<Entry> = Vec::new();
-    if keys.is_empty() {
-        tenants = (tenancy.catalog.all)().await?;
-    }
-    for key in keys {
-        if tenants.iter().any(|tenant| tenant.key == *key) {
-            continue;
-        }
-        let tenant = (tenancy.catalog.find)(key.clone())
-            .await?
-            .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
-        tenants.push(tenant);
-    }
-    tenants.retain(|tenant| !skipping.contains(&tenant.key));
-
-    Ok(tenants)
-}
+use crate::tenancy::Tenancy;
+use crate::tenant::{Entry, not_turned_on};
 
 /// List your tenants and their databases.
 #[command("tenants:list")]
@@ -142,12 +98,7 @@ fn migrated(ran: usize) -> String {
 /// A tenant whose database doesn't exist yet gets one first.
 #[command("tenants:migrate")]
 pub async fn migrate(
-    /// Migrate only this tenant. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// How many tenants to migrate at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -170,7 +121,7 @@ pub async fn migrate(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let tenants = selected(&tenancy, &tenants, &skipped).await?;
+    let tenants = tenants.entries(&tenancy).await?;
 
     // One tenant's failure doesn't stop the others, so each tenant's outcome is collected.
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
@@ -195,12 +146,7 @@ pub async fn migrate(
 /// Drop each tenant's database and build it again from your tenant migrations.
 #[command("tenants:migrate-fresh")]
 pub async fn fresh(
-    /// Rebuild only this tenant. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// How many tenants to rebuild at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -223,7 +169,7 @@ pub async fn fresh(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let tenants = selected(&tenancy, &tenants, &skipped).await?;
+    let tenants = tenants.entries(&tenancy).await?;
 
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
         let outcome = async {
@@ -256,12 +202,7 @@ pub async fn fresh(
 pub async fn sync_copies(
     /// Sync only the copies of this model, named as its struct is, such as `User`.
     model: Option<String>,
-    /// Sync only this tenant. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// How many tenants to sync at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
@@ -291,7 +232,7 @@ pub async fn sync_copies(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let tenants = selected(&tenancy, &tenants, &skipped).await?;
+    let tenants = tenants.entries(&tenancy).await?;
 
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
         let outcome = sync::sync_tenant(&tenancy, &tenant, &resources)
@@ -314,12 +255,7 @@ pub async fn sync_copies(
 /// central database and would leave every tenant's database behind.
 #[command("tenants:drop")]
 pub async fn drop_databases(
-    /// Drop only this tenant's database. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -331,7 +267,7 @@ pub async fn drop_databases(
     }
 
     let mut outcomes = Vec::new();
-    for tenant in selected(&tenancy, &tenants, &skipped).await? {
+    for tenant in tenants.entries(&tenancy).await? {
         let outcome = tenancy.drop_database(&tenant).await;
         outcomes.push((tenant.key, outcome.map(|()| "dropped.".to_owned())));
     }
@@ -344,12 +280,7 @@ pub async fn drop_databases(
 pub async fn seed(
     /// The seeder to run, instead of the default.
     seeder: Option<String>,
-    /// Seed only this tenant. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -363,7 +294,7 @@ pub async fn seed(
     }
 
     let mut outcomes = Vec::new();
-    for tenant in selected(&tenancy, &tenants, &skipped).await? {
+    for tenant in tenants.entries(&tenancy).await? {
         let outcome = tenancy.seed(&tenant, seeder).await;
         outcomes.push((tenant.key, outcome.map(|()| "seeded.".to_owned())));
     }
@@ -374,12 +305,7 @@ pub async fn seed(
 /// Put tenants down for maintenance, so their requests get a `503`.
 #[command("tenants:down")]
 pub async fn down(
-    /// Put only this tenant down. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
@@ -390,34 +316,33 @@ pub async fn down(
         return Ok(1);
     }
 
-    maintain(&tenancy, &tenants, &skipped, true, console).await
+    maintain(&tenancy, &tenants, true, console).await
 }
 
 /// Bring tenants back up after maintenance.
 #[command("tenants:up")]
 pub async fn up(
-    /// Bring only this tenant up. Repeat the option to name several.
-    #[arg(long = "tenant", value_name = "KEY")]
-    tenants: Vec<String>,
-    /// Leave out this tenant. Repeat the option to name several.
-    #[arg(long = "skip-tenant", value_name = "KEY", conflicts_with = "tenants")]
-    skipped: Vec<String>,
+    #[command(flatten)] tenants: Tenants,
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    maintain(&tenancy, &tenants, &skipped, false, console).await
+    maintain(&tenancy, &tenants, false, console).await
 }
 
 async fn maintain(
     tenancy: &Tenancy,
-    tenants: &[String],
-    skipped: &[String],
+    tenants: &Tenants,
     down: bool,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let command = if down { "tenants:down" } else { "tenants:up" };
+    let maintain = tenancy
+        .catalog
+        .maintain
+        .ok_or_else(|| not_turned_on("maintenance_mode", command))?;
     let mut outcomes = Vec::new();
-    for tenant in selected(tenancy, tenants, skipped).await? {
-        let outcome = (tenancy.catalog.maintain)(tenant.key.clone(), down).await;
+    for tenant in tenants.entries(tenancy).await? {
+        let outcome = maintain(tenant.key.clone(), down).await;
         let done = if down { "down." } else { "up." };
         outcomes.push((tenant.key, outcome.map(|()| done.to_owned())));
     }
@@ -434,7 +359,11 @@ pub async fn pending_create(
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let pending = (tenancy.catalog.pending)().await?.len();
+    let pool = tenancy
+        .catalog
+        .pending
+        .ok_or_else(|| not_turned_on("pending_tenants", "tenants:pending-create"))?;
+    let pending = (pool.all)().await?.len();
     if pending >= count {
         console.info(format!("There are {pending} pending tenants already."));
 
@@ -443,17 +372,14 @@ pub async fn pending_create(
 
     let mut outcomes = Vec::new();
     for _ in pending..count {
-        let tenant = (tenancy.catalog.create_pending)().await?;
+        let tenant = (pool.create)().await?;
         // A tenant that isn't pending takes requests as soon as it exists, which a tenant made to
         // wait for a customer mustn't.
         if !tenant.pending {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`Tenantable::create_pending` made the tenant `{}`, which `is_pending` says isn't pending",
-                    tenant.key
-                ),
-            ));
+            return Err(laravel::Error::msg(format!(
+                "`HasPending::create_pending` made the tenant `{}`, which `is_pending` says isn't pending",
+                tenant.key
+            )));
         }
         let outcome = async {
             tenancy.refuse_reserved(&tenant.key)?;
@@ -491,7 +417,11 @@ pub async fn pending_clear(
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    let pending: Vec<Entry> = (tenancy.catalog.pending)().await?;
+    let pool = tenancy
+        .catalog
+        .pending
+        .ok_or_else(|| not_turned_on("pending_tenants", "tenants:pending-clear"))?;
+    let pending: Vec<Entry> = (pool.all)().await?;
     if pending.is_empty() {
         console.info("There are no pending tenants.");
 
@@ -503,7 +433,7 @@ pub async fn pending_clear(
         let outcome = async {
             // The tenant is claimed first, as a sign-up would claim it, so one a customer has
             // been given since the list was read is never deleted under them.
-            if !(tenancy.catalog.claim)(tenant.key.clone()).await? {
+            if !(pool.claim)(tenant.key.clone()).await? {
                 return Ok("claimed since, so kept.".to_owned());
             }
             // The row goes first. Claimed, the tenant is no longer pending, and would take
@@ -539,7 +469,7 @@ pub async fn dump(
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<()> {
-    let [tenant] = <[Entry; 1]>::try_from(selected(&tenancy, &[tenant], &[]).await?)
+    let [tenant] = <[Entry; 1]>::try_from(Tenants::only(tenant).entries(&tenancy).await?)
         .map_err(|_| laravel::abort(404))?;
     let shown = path.unwrap_or_else(|| {
         format!(

@@ -11,6 +11,6 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
     .statement()
     .await?;
 
-    tenancy::belongs_to_tenant(tx, "tasks").await?;
-    tenancy::belongs_to_tenant(tx, "projects").await
+    tenancy::rows::belongs_to_tenant(tx, "tasks").await?;
+    tenancy::rows::belongs_to_tenant(tx, "projects").await
 }

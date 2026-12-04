@@ -18,7 +18,7 @@ use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::scope;
 use crate::sync::{self, Resource, Synced};
 use crate::tenancy::{Isolation, Tenancy, central_schema_statements, is_key};
-use crate::tenant::{Catalog, Entry, Tenantable};
+use crate::tenant::{Abilities, Catalog, Entry, HasPending, MaintenanceMode, Tenantable};
 use crate::testing::databases;
 
 /// Installs tenancy into an application, for the tenants kept in the model `T`.
@@ -26,17 +26,20 @@ use crate::testing::databases;
 /// ```ignore
 /// use tenancy::TenancyServiceProvider;
 ///
+/// laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+///
 /// Application::configure()
 ///     .with_providers(|providers| {
 ///         providers.add(
 ///             TenancyServiceProvider::<Tenant>::new()
-///                 .migrations(laravel::db::migrations!("database/migrations/tenant")),
+///                 .migrations(tenant_migrations()),
 ///         );
 ///     })
 /// ```
 pub struct TenancyServiceProvider<T> {
     migrations: Migrations,
     synced: Vec<Resource>,
+    abilities: Abilities<T>,
     tenants: PhantomData<fn() -> T>,
 }
 
@@ -46,6 +49,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         Self {
             migrations: Migrations::default(),
             synced: Vec::new(),
+            abilities: Abilities::default(),
             tenants: PhantomData,
         }
     }
@@ -64,7 +68,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     ///
     /// ```ignore
     /// TenancyServiceProvider::<Tenant>::new()
-    ///     .migrations(laravel::db::migrations!("database/migrations/tenant"))
+    ///     .migrations(tenant_migrations())
     ///     .sync::<User>();
     /// ```
     ///
@@ -72,6 +76,36 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     #[must_use]
     pub fn sync<M: Synced>(mut self) -> Self {
         self.synced.push(Resource::of::<M>());
+        self
+    }
+
+    /// Lets tenants be put down for maintenance, as [`MaintenanceMode`] records it, with
+    /// `tenants:down` and `tenants:up`. A tenant that's down answers its requests with a `503`.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .maintenance_mode();
+    /// ```
+    #[must_use]
+    pub fn maintenance_mode(mut self) -> Self
+    where
+        T: MaintenanceMode,
+    {
+        self.abilities.maintenance_mode();
+        self
+    }
+
+    /// Keeps a pool of tenants built ahead of time, as [`HasPending`] records it, with
+    /// `tenants:pending-create` and `tenants:pending-clear`. A pending tenant answers its
+    /// requests with a `404`, and [`pull_pending`](crate::TenantOperations::pull_pending) hands
+    /// one out.
+    #[must_use]
+    pub fn pending_tenants(mut self) -> Self
+    where
+        T: HasPending,
+    {
+        self.abilities.pending_tenants();
         self
     }
 }
@@ -128,6 +162,9 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
 
         app.discover(env!("CARGO_CRATE_NAME"));
+        // A tenant is put down for maintenance on purpose, so its `503`s aren't failures to log.
+        app.errors()
+            .dont_report::<crate::http::TenantDownForMaintenance>();
 
         // On every request, whichever group its route is in, so that no route on a tenant's
         // domain runs as the central application. It goes after Laravel's own global middleware,
@@ -163,7 +200,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         if let Some(central) = central {
             let mut tenancy = Tenancy::new(
                 settings,
-                Catalog::of::<T>(),
+                Catalog::of::<T>(&self.abilities),
                 self.migrations.clone(),
                 (name, central),
                 testing.then_some(configured),
@@ -175,27 +212,22 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
     async fn boot(&self, app: &Container) -> laravel::Result<()> {
         let tenancy = app.resolve::<Tenancy>().await.map_err(|_| {
-            laravel::abort_with(
-                500,
-                "tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
+            laravel::Error::msg("tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
             )
         })?;
         let (central, _) = &tenancy.central;
 
         if T::META.connection != Some(central.as_str()) {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{model}` holds your tenants, so it belongs to the central database: \
+            return Err(laravel::Error::msg(format!(
+                "`{model}` holds your tenants, so it belongs to the central database: \
                      declare it with `#[model(connection = \"{central}\")]`",
-                    model = T::META.name,
-                ),
-            ));
+                model = T::META.name,
+            )));
         }
         tenancy
             .migrations
             .validate()
-            .map_err(|error| laravel::abort_with(500, format!("tenant {error}")))?;
+            .map_err(|error| laravel::Error::msg(format!("tenant {error}")))?;
         tenancy.isolation()?;
         tenancy.search_path()?;
         tenancy.central_url()?;
@@ -207,17 +239,13 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .iter()
             .find(|entry| !is_key(&entry.trim().to_ascii_lowercase()))
         {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`{entry}` in `TENANCY_RESERVED_KEYS` can't be a tenant key, so it reserves nothing: list keys \
+            return Err(laravel::Error::msg(format!(
+                "`{entry}` in `TENANCY_RESERVED_KEYS` can't be a tenant key, so it reserves nothing: list keys \
                      such as `www`, made of letters, digits, `-`, and `_`, not hosts"
-                ),
-            ));
+            )));
         }
         if !tenancy.synced.is_empty() && tenancy.isolation()? == Isolation::Rows {
-            return Err(laravel::abort_with(
-                500,
+            return Err(laravel::Error::msg(
                 "synced models aren't supported with `TENANCY_ISOLATION=rows` yet: a copy's link column \
                  would need to be unique within each tenant. Use `database` or `schema` isolation",
             ));
@@ -225,13 +253,10 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let mut names = std::collections::HashSet::new();
         for resource in &tenancy.synced {
             if !names.insert(resource.name) {
-                return Err(laravel::abort_with(
-                    500,
-                    format!(
-                        "`{}` is registered with `.sync::<..>()` twice, or shares its table with another synced model",
-                        resource.model
-                    ),
-                ));
+                return Err(laravel::Error::msg(format!(
+                    "`{}` is registered with `.sync::<..>()` twice, or shares its table with another synced model",
+                    resource.model
+                )));
             }
             (resource.check)(&tenancy)?;
         }
@@ -242,8 +267,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
         if tenancy.config.database_users {
             if tenancy.isolation()? != Isolation::Database {
-                return Err(laravel::abort_with(
-                    500,
+                return Err(laravel::Error::msg(
                     "`TENANCY_DATABASE_USERS` gives each tenant's database a user of its own, so it \
                      needs `TENANCY_ISOLATION=database`",
                 ));
@@ -265,14 +289,11 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 .any(|sql| sql.as_str() == statement)
         });
         if !kept {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "`TENANCY_CENTRAL_SCHEMA` puts the `{central}` connection in its schema, and your \
+            return Err(laravel::Error::msg(format!(
+                "`TENANCY_CENTRAL_SCHEMA` puts the `{central}` connection in its schema, and your \
                      configuration replaced that connection afterwards: change the connection you're given \
                      instead of adding a new one under its name"
-                ),
-            ));
+            )));
         }
 
         // Workers look for jobs, and for workflow runs to advance, in the central database. A
@@ -318,13 +339,10 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                     })
             });
         if let Some(unpinned) = unpinned {
-            return Err(laravel::abort_with(
-                500,
-                format!(
-                    "{unpinned} has no database connection of its own, so what a tenant queues would be kept in \
+            return Err(laravel::Error::msg(format!(
+                "{unpinned} has no database connection of its own, so what a tenant queues would be kept in \
                      the tenant's database, where no worker looks: give it `.connection(\"{central}\")`"
-                ),
-            ));
+            )));
         }
 
         if tenancy.config.strict {

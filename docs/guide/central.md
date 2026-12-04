@@ -34,7 +34,7 @@ With strict mode enabled, every piece of code runs in one of three explicit stat
 | --- | --- | --- |
 | Tenant | Tenant requests, `tenant.run(..)`, and `TenantAware` jobs dispatched by a tenant | Queries hit the tenant's database; helpers prefix with the tenant key |
 | Central | Requests to a central domain, `tenancy::central(..)`, and `TenantAware` jobs dispatched centrally | Queries hit the central database; helpers return unprefixed names |
-| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`, workflow steps without `TenantAware::run`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
+| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`, workflow steps without `tenancy::queue::as_tenant`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
 
 You do not need an extra database connection. Your central connection stays your default `DB_CONNECTION` with a single pool, and your central models stay pinned to it by name.
 
@@ -43,7 +43,7 @@ What changes when you turn on strict mode:
 - Run central migrations and seeders with an explicit connection name: `laravel migrate --database central` (using your central connection's name).
 - Wrap central queries in console commands and scheduled tasks inside `tenancy::central(..)`, since commands start unscoped. The built-in `tenants:*` commands already do this.
 - Add `TenantAware` to every job, including central ones. A `TenantAware` job dispatched with no tenant runs in the central context, while a job without `TenantAware` fails. That guarantees a tenant job that forgets `TenantAware` fails loudly instead of touching central tables.
-- Wrap workflow steps in `TenantAware::run`. A workflow's `handle` and its unwrapped steps start unscoped and fail. See [Queues](/guide/queues#workflows).
+- Wrap workflow steps in `tenancy::queue::as_tenant`. A workflow's `handle` and its unwrapped steps start unscoped and fail. See [Queues](/guide/queues#workflows).
 
 Strict mode works with Laravel's `refresh_database` in tests, so your tests enforce the exact same rules as production.
 
@@ -68,12 +68,14 @@ When using `TENANCY_CENTRAL_SCHEMA`, do not replace the central connection in yo
 
 Laravel's built-in `Throttle` middleware tracks request counts by user ID or client IP in your default cache store. With the database cache driver in `database` or `schema` isolation, each tenant gets its own cache table automatically. On a shared cache store like Redis, user `1` at one tenant and user `1` at another tenant would share the same counter.
 
-Use the package's `Throttle` middleware instead. It accepts the same limits and isolates counters per tenant on every cache store:
+Use the package's `Throttle` middleware instead. It accepts the same limits (including `per_second`, `per_minute`, `per_hour`, `per_day`, and `per(max, span)` with Laravel's spans) and isolates counters per tenant on every cache store:
 
 ```rust
+use laravel::time::ToSpan;
 use tenancy::http::Throttle;
 
 route.post("/messages", messages::store).middleware(Throttle::per_minute(60));
+route.post("/exports", exports::store).middleware(Throttle::per(5, 10.minutes()));
 ```
 
 If you call `laravel::rate_limit` directly, prefix the key with `tenancy::cache::key`:

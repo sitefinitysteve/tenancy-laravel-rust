@@ -556,6 +556,37 @@ async fn a_session_doesnt_outlive_its_tenant() -> laravel::Result<()> {
     .await
 }
 
+#[laravel::test(app = common::create)]
+async fn an_impersonation_token_doesnt_outlive_its_tenant(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let first = tenant("acme").await?;
+    let token = tenancy::impersonation::token(&first, 1, "/dashboard").await?;
+
+    // The tenant is deleted, and its key is given to a new customer, who has a user 1 too.
+    first.drop_database().await?;
+    Tenant::query().delete().await?;
+    let second = tenant("acme").await?;
+    assert_ne!(first.id, second.id);
+    second
+        .run(async {
+            create!(User {
+                name: "User",
+                email: "carol@acme.test",
+                password: "secret"
+            })
+            .await
+        })
+        .await?;
+
+    // The token made for the old tenant doesn't sign anyone in at the new one.
+    app.get(format!("/impersonate/{token}"))
+        .for_tenant(&second)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn no_tenant_can_take_over_a_central_domain() -> laravel::Result<()> {
     let app =
@@ -1704,4 +1735,96 @@ async fn a_search_finds_only_the_tenants_rows(app: Application) -> laravel::Resu
     assert_eq!(globex.run(search()).await?, ["Rocket (globex)"]);
 
     Ok(())
+}
+
+#[laravel::test]
+async fn an_internal_error_doesnt_tell_a_client_how_tenants_are_kept() -> laravel::Result<()> {
+    let app = common::configure_with([("APP_DEBUG", "false")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // A database name no tenant may have: the package refuses it, with a message for
+        // developers that names it.
+        let acme = create!(Tenant {
+            slug: "acme",
+            name: "db:not a name"
+        })
+        .await?;
+
+        let response = app
+            .get("/projects")
+            .header("Accept", "application/json")
+            .for_tenant(&acme)
+            .await;
+        response.assert_server_error();
+        // With debug off, the client is told no more than that the server failed.
+        response.assert_dont_see("not a name");
+        response.assert_see("Server Error");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Waits for a decision, on a token that belongs to the tenant that started it.
+#[derive(laravel::queue::Queueable)]
+pub struct AwaitDecision;
+
+#[laravel::workflow::workflow(name = "tests.await-decision")]
+impl AwaitDecision {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+        let _approved: bool = run.wait_for(tenancy::workflow::token("decision")).await?;
+
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_tenant_finds_only_its_own_workflow_runs() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        let start = || async { tenancy::workflow::start(AwaitDecision).await };
+        let ours = acme.run(start()).await?;
+        let theirs = globex.run(start()).await?;
+        let central = start().await?;
+        // The runs reach their waits.
+        app.command("queue:work --stop-when-empty").await;
+
+        let find = |id| async move {
+            tenancy::workflow::find(id)
+                .await
+                .map(|run| run.map(|run| run.id()))
+        };
+        assert_eq!(acme.run(find(ours)).await?, Some(ours));
+        assert_eq!(acme.run(find(theirs)).await?, None);
+        assert_eq!(acme.run(find(central)).await?, None);
+        assert_eq!(find(ours).await?, None);
+        assert_eq!(find(central).await?, Some(central));
+
+        // Each run waits on its own tenant's token, and one tenant's token finds only its run.
+        let waiting = || async {
+            tenancy::workflow::waiting_for(tenancy::workflow::token("decision"))
+                .await
+                .map(|run| run.map(|run| run.id()))
+        };
+        assert_eq!(acme.run(waiting()).await?, Some(ours));
+        assert_eq!(globex.run(waiting()).await?, Some(theirs));
+        assert_eq!(waiting().await?, Some(central));
+        assert_ne!(
+            acme.run(async { tenancy::workflow::token("decision") })
+                .await,
+            "decision"
+        );
+
+        Ok(())
+    })
+    .await
 }

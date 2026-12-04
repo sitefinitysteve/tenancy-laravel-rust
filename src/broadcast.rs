@@ -7,7 +7,7 @@ use laravel::axum::http::request::Parts;
 use laravel::routing::CurrentRoute;
 
 use crate::scope;
-use crate::tenant::Tenantable;
+use crate::tenant::{TenantOperations as _, Tenantable};
 
 /// Returns the channel `name` with the current tenant's key in front of it, and unchanged in the
 /// central context.
@@ -79,8 +79,7 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for TenantChannel<T> {
             .and_then(|route| route.param("tenant"))
             .map(str::to_owned)
             .ok_or_else(|| {
-                laravel::abort_with(
-                    500,
+                laravel::Error::msg(
                     "a channel handler that takes `TenantChannel` needs `{tenant}` in its pattern",
                 )
             })?;

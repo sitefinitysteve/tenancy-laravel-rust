@@ -69,7 +69,7 @@ laravel tenants:sync --skip-tenant globex --concurrency 4
 
 ## `tenants:down` and `tenants:up`
 
-Put tenants into [maintenance mode](/guide/tenants#maintenance-mode) or bring them back online. Both accept `--tenant` and `--skip-tenant`, and `tenants:down` prompts for confirmation in production:
+Put tenants into [maintenance mode](/guide/tenants#maintenance-mode) or bring them back online. Requires [`MaintenanceMode`](/guide/tenants#maintenance-mode) and `.maintenance_mode()` on `TenancyServiceProvider`. Both accept `--tenant` and `--skip-tenant`, and `tenants:down` prompts for confirmation in production:
 
 ```shell
 laravel tenants:down --tenant acme
@@ -78,7 +78,7 @@ laravel tenants:up --tenant acme
 
 ## `tenants:pending-create` and `tenants:pending-clear`
 
-Pre-provision a pool of [pending tenants](/guide/tenants#pending-tenants) or clean up unused ones:
+Pre-provision a pool of [pending tenants](/guide/tenants#pending-tenants) or clean up unused ones. Requires [`HasPending`](/guide/tenants#pending-tenants) and `.pending_tenants()` on `TenancyServiceProvider`:
 
 ```shell
 laravel tenants:pending-create --count 10
@@ -104,23 +104,30 @@ laravel make:tenant-migration add_status_to_projects_table
 
 ## Writing a command of your own
 
-Console commands start in the central context (or unscoped in [strict mode](/guide/central#strict-mode)). Load a tenant and call `run` to execute work against its database:
+Console commands start in the central context (or unscoped in [strict mode](/guide/central#strict-mode)). Flatten `tenancy::console::Tenants` into your command arguments to get the same `--tenant KEY` (repeatable) and `--skip-tenant KEY` (repeatable, conflicts with `--tenant`) options the built-in `tenants:*` commands use:
 
 ```rust
-use laravel::console::{Console, command};
-use tenancy::Tenantable;
+use laravel::console::command;
+use tenancy::console::Tenants;
+use tenancy::prelude::*;
 
-use crate::models::{Project, Tenant};
+use crate::models::Tenant;
 
-/// Count a tenant's projects.
-#[command("projects:count")]
-pub async fn count_projects(tenant: String, console: &mut Console) -> laravel::Result<()> {
-    let tenant = Tenant::query().filter(Tenant::slug.eq(tenant)).first_or_fail().await?;
-
-    let count = tenant.run(async { Project::query().count().await }).await?;
-
-    console.line(format!("{count} projects"));
+/// Send each tenant's weekly report.
+#[command("reports:send")]
+pub async fn send(#[command(flatten)] tenants: Tenants) -> laravel::Result<()> {
+    for tenant in tenants.get::<Tenant>().await? {
+        tenant.run(async { /* ... */ Ok(()) }).await?;
+    }
 
     Ok(())
 }
 ```
+
+```shell
+laravel reports:send
+laravel reports:send --tenant acme --tenant globex
+laravel reports:send --skip-tenant acme
+```
+
+`tenants.get::<Tenant>().await?` returns every tenant when no `--tenant` is given, minus any skipped. Passing a `--tenant` or `--skip-tenant` key that matches no tenant returns an error, so a typo in `--skip-tenant` never runs against the tenant you meant to leave out.

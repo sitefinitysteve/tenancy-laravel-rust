@@ -32,6 +32,7 @@ pub fn path(path: &str) -> String {
 
 /// The route parameter that names the file: `{*path}`. It's read by name, so the route may have
 /// other parameters, such as the `{tenant}` of path identification.
+#[doc(hidden)]
 #[derive(Debug, serde::Deserialize)]
 pub struct Asset {
     pub path: String,

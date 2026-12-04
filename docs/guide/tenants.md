@@ -14,7 +14,7 @@ By default, the key comes from the model's `route_key` column (so with `#[model(
 
 Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too. A new tenant also cannot take a [reserved key](/guide/identification#reserved-keys), such as `www` or `admin`.
 
-Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, queued jobs, and `TenantAware::run` workflow steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
+Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, impersonation tokens, queued jobs, workflow runs, and `tenancy::queue::as_tenant` steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
 
 ### Validating keys at sign-up
 
@@ -92,7 +92,11 @@ The database name on that server still comes from the tenant's key or `database(
 
 ### Creating and dropping
 
+Bring the tenant operations (`create_database`, `migrate`, `drop_database`, `run`, `url`, `current`, `pull_pending`) into scope with `use tenancy::prelude::*;`:
+
 ```rust
+use tenancy::prelude::*;
+
 acme.create_database().await?;   // creates the database and runs tenant migrations
 acme.migrate().await?;           // runs any pending tenant migrations
 acme.drop_database().await?;     // drops the database and all of its data
@@ -115,7 +119,7 @@ Up to `TENANCY_MAX_OPEN_TENANTS` tenants (default: `20`) keep an open pool at on
 Inside a tenant request, job, or `run` block, `Tenant::current()` returns the active tenant:
 
 ```rust
-use tenancy::Tenantable;
+use tenancy::prelude::*;
 
 let tenant = Tenant::current().await?;   // Option<Tenant>
 ```
@@ -124,10 +128,10 @@ The tenant row is loaded from your central database at most once per request or 
 
 If you only need the tenant key, call `tenancy::key()`, which returns it immediately without querying the database.
 
-In HTTP handlers, you can extract the tenant directly with `Current<Tenant>`. Requests with no tenant automatically return `404`, so you do not need `RequireTenant` on routes that use it:
+In HTTP handlers, you can extract the tenant directly with `Current<Tenant>` (available from `tenancy::prelude::*` or `tenancy::http::Current`). Requests with no tenant automatically return `404` ([`TenantNotFound`](/guide/identification#custom-error-pages)), so you do not need `RequireTenant` on routes that use it:
 
 ```rust
-use tenancy::Current;
+use tenancy::prelude::*;
 
 pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
     tracing::info!(tenant = %tenant.slug, "Showing settings");
@@ -136,26 +140,22 @@ pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 }
 ```
 
+On a route shared by both central and tenant domains, take `Option<Current<Tenant>>`: it is `None` in the central context and `Some(tenant)` on a tenant's domain. `Current<T>` dereferences to `T`, implements `AsRef<T>`, provides `into_inner()` to unwrap the model, and serializes transparently as `T` so you can pass it straight into view or Inertia props.
+
 ## Maintenance mode
 
-To put a single tenant into maintenance mode, store that state on your tenant model and implement `is_down_for_maintenance`:
-
-```rust
-impl Tenantable for Tenant {
-    fn is_down_for_maintenance(&self) -> bool {
-        self.down_since.is_some()
-    }
-}
-```
-
-While a tenant is in maintenance mode, all HTTP requests to it return `503`. Its queued jobs and console commands still run, so you can migrate or repair it while it is offline. Clear the column to bring it back up.
-
-To control maintenance mode from the CLI with `tenants:down` and `tenants:up`, implement the write methods as well:
+Maintenance mode is an opt-in capability. Store that state on your tenant model, implement `MaintenanceMode`, and enable it on `TenancyServiceProvider`:
 
 ```rust
 use laravel::model::update;
+use laravel::time::Timestamp;
+use tenancy::MaintenanceMode;
 
-impl Tenantable for Tenant {
+impl MaintenanceMode for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.down_since.is_some()
+    }
+
     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
         update!(self { down_since: Some(Timestamp::now()) }).await
     }
@@ -166,33 +166,47 @@ impl Tenantable for Tenant {
 }
 ```
 
+```rust
+// src/app.rs
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .maintenance_mode()
+```
+
+While a tenant is in maintenance mode, all HTTP requests to it return `503` ([`TenantDownForMaintenance`](/guide/identification#custom-error-pages), which is not reported to your error log). Its queued jobs and console commands still run, so you can migrate or repair it while it is offline. Clear the column to bring it back up, or toggle it from the CLI:
+
 ```shell
 laravel tenants:down --tenant acme
 laravel tenants:up --tenant acme
 ```
 
-Omitting `--tenant` applies the command to every tenant. If you use [`TENANCY_CACHE_SECONDS`](/guide/identification#remembering-the-tenant), cached servers will pick up the maintenance change once the cache entry expires.
+Omitting `--tenant` applies the command to every tenant. Without `.maintenance_mode()` on `TenancyServiceProvider`, `tenants:down` and `tenants:up` return an error telling you to add it. If you use [`TENANCY_LOOKUP_CACHE`](/guide/identification#remembering-the-tenant), cached servers will pick up the maintenance change once the cache entry expires.
 
 ## Pending tenants
 
 Creating and migrating a new tenant database can take a moment, which slows down sign-up forms. Instead, you can pre-provision a pool of ready-to-use tenants ahead of time and hand one out whenever a customer signs up.
 
-Track which tenants are still waiting in the pool and implement `is_pending`:
+Pending tenants are opt-in. Implement `HasPending` on your tenant model and enable it on `TenancyServiceProvider`:
 
 ```rust
-impl Tenantable for Tenant {
+use laravel::model::create;
+use laravel::time::Timestamp;
+use tenancy::HasPending;
+
+impl HasPending for Tenant {
     fn is_pending(&self) -> bool {
         self.pending_since.is_some()
     }
-}
-```
 
-Pending tenants return `404` to HTTP requests, just as if they did not exist. `tenants:migrate` still runs on them so their databases stay up to date while waiting.
+    async fn create_pending() -> laravel::Result<Self> {
+        create!(Tenant {
+            slug: laravel::str::random(12).to_lowercase(),
+            name: "",
+            pending_since: Some(Timestamp::now()),
+        })
+        .await
+    }
 
-Next, implement `claim_pending` using a conditional update that only clears the pending column if the row is still pending, and returns whether it updated a row:
-
-```rust
-impl Tenantable for Tenant {
     async fn claim_pending(&mut self) -> laravel::Result<bool> {
         let claimed = Tenant::query()
             .filter(Tenant::id.eq(self.id))
@@ -204,12 +218,30 @@ impl Tenantable for Tenant {
 
         Ok(claimed == 1)
     }
+
+    // Optional: with many tenants, query only pending rows instead of loading every tenant.
+    async fn only_pending() -> laravel::Result<Vec<Self>> {
+        Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
+    }
 }
 ```
 
-During sign-up, claim a ready tenant with `Tenant::pull_pending()`, falling back to creating one on the spot if the pool is empty:
+```rust
+// src/app.rs
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .pending_tenants()
+```
+
+Pending tenants return `404` to HTTP requests, just as if they did not exist. `tenants:migrate` still runs on them so their databases stay up to date while waiting.
+
+Implement `claim_pending` with a single conditional update that only clears the pending column if the row is still pending, and returns whether it updated a row. That ensures two concurrent sign-ups never claim the same tenant.
+
+During sign-up, claim a ready tenant with `Tenant::pull_pending()` (brought into scope by `use tenancy::prelude::*;`), falling back to creating one on the spot if the pool is empty:
 
 ```rust
+use tenancy::prelude::*;
+
 let tenant = match Tenant::pull_pending().await? {
     Some(tenant) => tenant,
     None => {
@@ -220,36 +252,11 @@ let tenant = match Tenant::pull_pending().await? {
 };
 ```
 
-`pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed. That prevents sign-ups from receiving half-built databases and ensures two concurrent sign-ups never claim the same tenant. Keep the claimed tenant's key unchanged, since its database is already named after it.
+`pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed, preventing sign-ups from receiving half-built databases. Keep the claimed tenant's key unchanged, since its database is already named after it.
 
-`pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant and filters them with `is_pending()`. With many tenants, override it to query only pending rows:
+`pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant and filters them with `is_pending()`. Any non-pending tenant returned by a custom `only_pending()` is skipped, so it is never handed out or deleted. Without `.pending_tenants()` on `TenancyServiceProvider`, `Tenant::pull_pending()`, `tenants:pending-create`, and `tenants:pending-clear` return an error telling you to add it.
 
-```rust
-impl Tenantable for Tenant {
-    async fn only_pending() -> laravel::Result<Vec<Self>> {
-        Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
-    }
-}
-```
-
-Any non-pending tenant returned by `only_pending()` is skipped, so it is never handed out or deleted.
-
-To keep the pool stocked with `tenants:pending-create`, implement `create_pending`:
-
-```rust
-use laravel::model::create;
-
-impl Tenantable for Tenant {
-    async fn create_pending() -> laravel::Result<Self> {
-        create!(Tenant {
-            slug: laravel::str::random(12).to_lowercase(),
-            name: "",
-            pending_since: Some(Timestamp::now()),
-        })
-        .await
-    }
-}
-```
+Keep the pool stocked with the CLI commands:
 
 ```shell
 laravel tenants:pending-create --count 10
@@ -258,4 +265,4 @@ laravel tenants:pending-clear
 
 `tenants:pending-create` creates pending tenants and builds their databases until at least `--count` exist (default: `5`). Run it on a schedule to keep the pool topped up. If database creation fails for a tenant, the command deletes that tenant row automatically. Make sure `create_pending()` always returns a row where `is_pending()` is `true`; otherwise the command stops immediately so an unclaimed tenant cannot start serving requests.
 
-`tenants:pending-clear` claims each pending tenant, deletes its row, and drops its database (so it also requires `claim_pending`). Any tenant claimed by a sign-up in the meantime is left untouched.
+`tenants:pending-clear` claims each pending tenant, deletes its row, and drops its database. Any tenant claimed by a sign-up in the meantime is left untouched.

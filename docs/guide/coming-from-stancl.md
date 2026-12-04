@@ -25,12 +25,12 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | Same directory |
 | Multi-database tenancy | `TENANCY_ISOLATION=database` (default) |
-| Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::belongs_to_tenant` |
+| Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::rows::belongs_to_tenant` |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` |
 | `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
-| Maintenance mode | [`Tenantable::is_down_for_maintenance`](/guide/tenants#maintenance-mode) |
-| Pending tenants | [`Tenantable::is_pending`](/guide/tenants#pending-tenants) |
+| Maintenance mode | [`impl MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()` on `TenancyServiceProvider` |
+| Pending tenants | [`impl HasPending`](/guide/tenants#pending-tenants) + `.pending_tenants()` on `TenancyServiceProvider` |
 | `central_connection`, `CentralConnection` | Your default connection with `#[model(connection = "..")]`; [`TENANCY_STRICT`](/guide/central#strict-mode) rejects unscoped work |
 | `PreventAccessFromUnwantedDomains` | Built in: every request runs through [global identification](/guide/central#where-central-code-runs), and unknown hosts return `404` |
 | `central_domains` | `TENANCY_CENTRAL_DOMAINS` |
@@ -80,11 +80,11 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()` | Direct method call instead of an event/job pipeline |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` | Uses "drop", matching SQL and `tenants:migrate-fresh` |
 | `QueueTenancyBootstrapper` | `TenantAware` | Job middleware named alongside `Queueable` |
-| `BelongsToTenant` | `tenancy::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
+| `BelongsToTenant` | `tenancy::rows::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` | Environment variable instead of a manager class |
 | `PermissionControlledMySQLDatabaseManager` | `TENANCY_DATABASE_USERS` | Same pattern for MySQL |
-| `putDownForMaintenance()`, `createPending()` | `put_down_for_maintenance()`, `create_pending()`, `claim_pending()` | Methods on your model, since only your model knows its columns |
-| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns the user ID and redirect path so you perform the login yourself |
+| `putDownForMaintenance()`, `createPending()` | `MaintenanceMode`, `HasPending` | Opt-in traits on your model, enabled on `TenancyServiceProvider`, matching Laravel Rust's opt-in model traits |
+| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns an `Impersonation` with `user_id::<K>()?` and `redirect()` so you perform the login yourself |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
 | `--tenants=` | `--tenant` (repeatable) | One tenant per flag, matching Laravel Rust CLI conventions |
 | `$centralUser->tenants()` | `user.attached_tenants()` | An app-declared `#[belongs_to_many] tenants` would shadow a trait method named `tenants` |
@@ -101,7 +101,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Early identification is not a setting.** PHP needed it because controller constructors can run before route middleware. Laravel Rust handlers are plain functions, and the provider already installs identification ahead of session startup.
 
-**Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; their steps opt in with [`TenantAware::run`](/guide/queues#workflows).
+**Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; start them with [`tenancy::workflow::start`](/guide/queues#workflows) and wrap tenant steps with `tenancy::queue::as_tenant`.
 
 **Common platform keys are reserved by default.** Tenancy for Laravel has no built-in reserved subdomain list. Here, keys such as `www`, `api`, and `admin` (plus the first label of any nested central domain) are [reserved out of the box](/guide/identification#reserved-keys): requests naming them return `404`, `create_database()` refuses them, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) checks them at sign-up. Add your own with `TENANCY_RESERVED_KEYS` or free built-in keys in `with_config`.
 
@@ -113,7 +113,7 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 
 - Single-database tenancy on MySQL and SQLite: requires global model scopes, which Laravel Rust does not have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) handle this at the database layer.
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
-- `tenants:run`: Laravel Rust starts every console command in its own central context, so one command cannot re-dispatch another command inside a tenant scope. [Write a custom command](/guide/commands#writing-a-command-of-your-own) that calls `tenant.run(..)` instead.
+- `tenants:run`: Laravel Rust starts every console command in its own central context, so one command cannot re-dispatch another command inside a tenant scope. [Write a custom command](/guide/commands#writing-a-command-of-your-own) that flattens `tenancy::console::Tenants` for `--tenant` / `--skip-tenant` and calls `tenant.run(..)` instead.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
 - Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust does not yet allow a package to conditionally wrap `migrate:fresh`, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

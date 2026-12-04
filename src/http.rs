@@ -2,7 +2,7 @@
 
 use std::ops::Deref;
 
-use laravel::axum::extract::FromRequestParts;
+use laravel::axum::extract::{FromRequestParts, OptionalFromRequestParts};
 use laravel::axum::http::HeaderMap;
 use laravel::axum::http::header::{HeaderValue, VARY};
 use laravel::axum::http::request::Parts;
@@ -12,12 +12,36 @@ use laravel::session::Session;
 
 use crate::scope::{self, Bound};
 use crate::tenancy::Tenancy;
-use crate::tenant::Tenantable;
+use crate::tenant::{TenantOperations as _, Tenantable};
+
+/// The error for a request that names no tenant there is, or one that isn't taking requests yet.
+/// It responds with a `404 Not Found`.
+///
+/// An unknown key, a [reserved](crate::is_reserved) one, a pending tenant, and a header that names
+/// two tenants all get this same error, so a response never says which it was. Render your own
+/// page for it in `with_errors`:
+///
+/// ```ignore
+/// errors.render(|_: &tenancy::http::TenantNotFound, _request, status| {
+///     Some((status, view("errors/no-workspace", data! {})).into_response())
+/// });
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, laravel::errors::Status)]
+#[error("Not Found")]
+#[status(404)]
+pub struct TenantNotFound;
+
+/// The error for a request to a tenant that's down for maintenance. It responds with a
+/// `503 Service Unavailable`, and isn't reported, since a tenant is put down on purpose.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, laravel::errors::Status)]
+#[error("Service Unavailable")]
+#[status(503)]
+pub struct TenantDownForMaintenance;
 
 /// The request's tenant, as a handler argument.
 ///
 /// ```ignore
-/// use tenancy::Current;
+/// use tenancy::http::Current;
 ///
 /// pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 ///     tracing::info!(tenant = %tenant.slug, "Showing settings");
@@ -26,14 +50,32 @@ use crate::tenant::Tenantable;
 /// ```
 ///
 /// A request that belongs to no tenant gets a `404`, so a handler that takes this needs no
-/// [`RequireTenant`] in front of it.
-#[derive(Debug, Clone)]
+/// [`RequireTenant`] in front of it. On a route that serves both your central domains and your
+/// tenants, take `Option<Current<Tenant>>`: it's `None` in the central context.
+///
+/// It serializes as the tenant itself, so it can go straight into a view's or a page's props.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(transparent)]
 pub struct Current<T>(pub T);
+
+impl<T> Current<T> {
+    /// Returns the tenant.
+    #[must_use]
+    pub fn into_inner(self) -> T {
+        self.0
+    }
+}
 
 impl<T> Deref for Current<T> {
     type Target = T;
 
     fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> AsRef<T> for Current<T> {
+    fn as_ref(&self) -> &T {
         &self.0
     }
 }
@@ -45,7 +87,17 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for Current<T> {
         T::current()
             .await?
             .map(Self)
-            .ok_or_else(|| laravel::abort(404))
+            .ok_or_else(|| laravel::Error::from(TenantNotFound))
+    }
+}
+
+impl<T: Tenantable, S: Send + Sync> OptionalFromRequestParts<S> for Current<T> {
+    type Rejection = laravel::Error;
+
+    // `None` only in the central context. A tenant that can't be read is still an error, never
+    // taken for no tenant at all.
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> laravel::Result<Option<Self>> {
+        Ok(T::current().await?.map(Self))
     }
 }
 
@@ -134,7 +186,7 @@ impl Middleware for IdentifyTenant {
                         (Some(key), Some(origin)) => {
                             let tenant = tenancy.find_or_404(key).await?;
                             if tenancy.find_by_host(&origin).await?.key != tenant.key {
-                                return Err(laravel::abort(404));
+                                return Err(laravel::Error::from(TenantNotFound));
                             }
 
                             Some(tenant)
@@ -191,10 +243,13 @@ fn single<'r>(headers: &'r HeaderMap, name: &str) -> laravel::Result<Option<&'r 
         return Ok(None);
     };
     if values.next().is_some() {
-        return Err(laravel::abort(404));
+        return Err(laravel::Error::from(TenantNotFound));
     }
 
-    value.to_str().map(Some).map_err(|_| laravel::abort(404))
+    value
+        .to_str()
+        .map(Some)
+        .map_err(|_| laravel::Error::from(TenantNotFound))
 }
 
 /// The host of an `Origin` header such as `https://acme.com:8443`, or `None` for the `null` a
@@ -208,7 +263,7 @@ fn origin_host(origin: &str) -> laravel::Result<Option<String>> {
     if origin == "null" {
         return Ok(None);
     }
-    let malformed = || laravel::abort(404);
+    let malformed = || laravel::Error::from(TenantNotFound);
     let (scheme, authority) = origin.split_once("://").ok_or_else(malformed)?;
     let scheme_ok = scheme
         .bytes()
@@ -254,7 +309,7 @@ impl Middleware for IdentifyTenantByPath {
         let key = request
             .current_route()
             .and_then(|route| route.param("tenant").map(str::to_owned))
-            .ok_or_else(|| laravel::abort(404))?;
+            .ok_or_else(|| laravel::Error::from(TenantNotFound))?;
         let tenant = tenancy.find_or_404(&key).await?;
 
         scope::bind(tenancy.bound(&tenant).await?, next, request).await
@@ -275,7 +330,9 @@ pub struct RequireTenant;
 
 impl Middleware for RequireTenant {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
-        laravel::abort_unless(scope::current().is_some(), 404)?;
+        if scope::current().is_none() {
+            return Err(TenantNotFound.into());
+        }
 
         Ok(next.run(request).await)
     }
@@ -320,6 +377,11 @@ const HOST_OWNER: Owner = Owner {
     key: "_tenant",
     id: "_tenant_id",
 };
+
+/// The session values that say a session began on `key`'s domain, for tests that seed one.
+pub(crate) fn began_at(key: &str, id: &str) -> serde_json::Value {
+    serde_json::json!({ HOST_OWNER.key: key, HOST_OWNER.id: id })
+}
 
 /// The session values that name the tenant whose path the session began under.
 const PATH_OWNER: Owner = Owner {
@@ -496,26 +558,41 @@ impl Throttle {
 
     /// Allows `max` requests a second from each client.
     #[must_use]
+    #[track_caller]
     pub fn per_second(max: u32) -> Self {
         Self::new(Limit::per_second(max))
     }
 
     /// Allows `max` requests a minute from each client.
     #[must_use]
+    #[track_caller]
     pub fn per_minute(max: u32) -> Self {
         Self::new(Limit::per_minute(max))
     }
 
     /// Allows `max` requests an hour from each client.
     #[must_use]
+    #[track_caller]
     pub fn per_hour(max: u32) -> Self {
         Self::new(Limit::per_hour(max))
     }
 
     /// Allows `max` requests a day from each client.
     #[must_use]
+    #[track_caller]
     pub fn per_day(max: u32) -> Self {
         Self::new(Limit::per_day(max))
+    }
+
+    /// Allows `max` requests within `span`, such as `5.minutes()`, from each client.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `max` is zero, or `span` is shorter than a millisecond.
+    #[must_use]
+    #[track_caller]
+    pub fn per(max: u32, span: impl Into<laravel::time::ZonedDateTimeArithmetic>) -> Self {
+        Self::new(Limit::per(max, span))
     }
 
     /// Adds a second limit, such as a daily one beside one for each minute.
@@ -557,8 +634,12 @@ impl Throttle {
         // none. A tenant's counts take the tenant's name as well, so the bucket is always given.
         if let Some(tenant) = scope::key() {
             let bucket = self.bucket.clone().unwrap_or_else(|| {
-                let limits: Vec<_> = std::iter::once(&self.limit)
-                    .chain(&self.more)
+                // In the order Laravel keeps them, so the same limits given in another order
+                // count together.
+                let mut limits: Vec<_> = std::iter::once(&self.limit).chain(&self.more).collect();
+                limits.sort_by_key(|limit| (limit.millis(), limit.max()));
+                let limits: Vec<_> = limits
+                    .iter()
                     .map(|limit| format!("{}/{}", limit.max(), limit.millis()))
                     .collect();
 

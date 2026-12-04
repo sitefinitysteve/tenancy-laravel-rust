@@ -1,6 +1,6 @@
 # Testing
 
-The package's testing helpers build directly on Laravel's own. A single prelude import brings in both:
+The package's testing helpers build directly on Laravel's own. A single prelude import brings in Laravel's testing prelude, `ForTenant`, and `TenantOperations` (so `create_database`, `run`, `migrate`, and `drop_database` are in scope):
 
 ```rust
 use tenancy::testing::prelude::*;
@@ -34,12 +34,17 @@ Requests without `for_tenant` hit your central domain as usual.
 
 ## Code as a tenant
 
-Tests start in the central context. Use `run` to seed tenant data or test tenant-scoped code directly:
+Tests start in the central context. Use `run` to seed tenant data, run database assertions against a tenant's database, or test tenant-scoped code directly:
 
 ```rust
 acme.run(async { create!(Project { name: "Rocket" }).await }).await?;
 
 let count = acme.run(async { Project::query().count().await }).await?;
+
+acme.run(async {
+    app.assert_database_has("projects", json!({ "name": "Rocket" })).await;
+})
+.await;
 ```
 
 ## Jobs and commands
@@ -65,15 +70,17 @@ On MySQL, `CREATE TABLE` implicitly commits any open transaction, which would no
 
 ## Seeding a tenant's session
 
-Because sessions are bound to the tenant where they started, any session seeded with `with_session` for a tenant request must include `_tenant`. Otherwise, the session middleware replaces it with a fresh empty session:
+Because sessions are bound to the tenant where they started, a session seeded with Laravel's plain `with_session` began nowhere, so a tenant request replaces it with a fresh empty session. Use `with_tenant_session` instead to seed a session that began at that tenant:
 
 ```rust
 app.get("/projects")
-    .with_session(json!({ "_tenant": "acme", "locale": "fr" }))
     .for_tenant(&acme)
+    .with_tenant_session(&acme, json!({ "locale": "fr" }))
     .await
     .assert_ok();
 ```
+
+If you test [user impersonation](/guide/impersonation), tokens expire by Laravel's clock (`laravel::now()`), so `app.travel(2.minutes())` expires them without sleeping.
 
 ## Keeping a large suite fast
 

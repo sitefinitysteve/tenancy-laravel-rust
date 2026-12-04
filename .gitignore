@@ -8,6 +8,7 @@ target/
 .env.*
 !.env.example
 .cargo/config.local.toml
+CLAUDE.local.md
 
 # Node
 node_modules/

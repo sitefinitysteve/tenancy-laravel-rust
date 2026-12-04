@@ -1,4 +1,8 @@
+use std::fmt;
+use std::str::FromStr;
+
 use laravel::config::{Env, Section};
+use laravel::time::ExactDuration;
 
 /// The package's settings, each read from the environment.
 ///
@@ -9,10 +13,10 @@ use laravel::config::{Env, Section};
 /// ```
 #[derive(Debug, Clone, Section)]
 pub struct TenancyConfig {
-    /// How tenants' data is kept apart: `database` for a database each, or `schema` for a schema
-    /// each inside your central PostgreSQL database.
-    #[env("TENANCY_ISOLATION", default = "database")]
-    pub isolation: String,
+    /// How tenants' data is kept apart: a database each, a schema each inside your central
+    /// PostgreSQL database, or shared tables with PostgreSQL's row-level security.
+    #[env("TENANCY_ISOLATION", default = Isolation::Database)]
+    pub isolation: Isolation,
 
     /// Whether work has to say where it runs. With this on, a query that's neither a tenant's nor
     /// inside [`tenancy::central`](crate::central) fails, where it would otherwise read your
@@ -45,10 +49,16 @@ pub struct TenancyConfig {
     #[env("TENANCY_DATABASE_USERS", default = false)]
     pub database_users: bool,
 
-    /// How long, in seconds, the tenant a request names is remembered before it's looked up
-    /// again. `0`, the default, looks it up on every request.
-    #[env("TENANCY_CACHE_SECONDS", default = 0)]
-    pub cache_seconds: u64,
+    /// How long the tenant a request names is remembered before it's looked up again, read from
+    /// `TENANCY_LOOKUP_CACHE` in seconds. Zero, the default, looks it up on every request.
+    /// `TENANCY_CACHE_SECONDS`, its name before 0.11, is still read.
+    #[env("TENANCY_LOOKUP_CACHE", "TENANCY_CACHE_SECONDS", seconds, default = 0)]
+    pub lookup_cache: ExactDuration,
+
+    /// How long an impersonation token can be redeemed for, read from
+    /// `TENANCY_IMPERSONATION_LIFETIME` in seconds. A minute by default.
+    #[env("TENANCY_IMPERSONATION_LIFETIME", seconds, default = 60)]
+    pub impersonation_lifetime: ExactDuration,
 
     /// The hosts that serve the central application. Without any, the host of `APP_URL` is the
     /// only central host.
@@ -156,4 +166,48 @@ fn reserved_keys_from_env(env: &Env) -> Option<Vec<String>> {
     );
 
     Some(keys)
+}
+
+/// How tenants' data is kept apart, from `TENANCY_ISOLATION`.
+///
+/// ```
+/// use tenancy::Isolation;
+///
+/// assert_eq!("schema".parse::<Isolation>(), Ok(Isolation::Schema));
+/// ```
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Isolation {
+    /// Each tenant has a database of its own: `database`.
+    #[default]
+    Database,
+    /// Each tenant has a schema in the central PostgreSQL database: `schema`.
+    Schema,
+    /// Every tenant's rows share the central PostgreSQL database's tables, and row-level security
+    /// shows each tenant its own: `rows`.
+    Rows,
+}
+
+impl FromStr for Isolation {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "database" => Ok(Self::Database),
+            "schema" => Ok(Self::Schema),
+            "rows" => Ok(Self::Rows),
+            _ => Err(format!(
+                "`{value}` isn't a kind of isolation: it can be `database`, `schema`, or `rows`"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for Isolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Database => "database",
+            Self::Schema => "schema",
+            Self::Rows => "rows",
+        })
+    }
 }

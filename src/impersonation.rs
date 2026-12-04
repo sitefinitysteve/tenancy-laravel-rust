@@ -15,39 +15,39 @@
 //! // Tenant: redeem it, and sign in.
 //! route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Auth<User>| {
 //!     let impersonation = tenancy::impersonation::redeem(&token).await?;
-//!     let id: i64 = impersonation.user_id.parse().map_err(|_| laravel::abort(403))?;
-//!     let user = User::find_or_fail(id).await?;
+//!     let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
 //!     auth.login(&user).await?;
 //!
-//!     Ok(Redirect::to(impersonation.redirect_url))
+//!     Ok(impersonation.redirect())
 //! });
 //! ```
 //!
-//! A token works once, for the tenant it was made for, and for a minute. Keep them in a table in
-//! your central database, with a migration that holds only [`tables!`]:
+//! A token works once, for the tenant it was made for, and for a minute (set
+//! `TENANCY_IMPERSONATION_LIFETIME` to change that). Keep them in a table in your central
+//! database, with a migration that holds only [`table!`]:
 //!
 //! ```ignore
 //! // database/migrations/2026_12_01_000002_create_tenant_impersonation_tokens_table.rs
-//! tenancy::impersonation::tables!();
+//! tenancy::impersonation::table!();
 //! ```
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::str::FromStr;
+use std::time::Duration;
 
 use laravel::Result;
 use laravel::db::{self, AnyTransaction, col, values};
+use laravel::http::Redirect;
 
 use crate::scope;
-use crate::tenant::Tenantable;
+use crate::tenancy::Tenancy;
+use crate::tenant::{Entry, Tenantable};
 
 const TABLE: &str = "tenant_impersonation_tokens";
-
-/// How long a token can be redeemed for, in seconds.
-const LIFETIME: i64 = 60;
 
 /// Defines the migration that creates the table of impersonation tokens.
 #[doc(hidden)]
 #[macro_export]
-macro_rules! __impersonation_tables {
+macro_rules! __impersonation_table {
     () => {
         pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
             $crate::impersonation::__create_tables(tx).await
@@ -56,7 +56,7 @@ macro_rules! __impersonation_tables {
 }
 
 #[doc(inline)]
-pub use crate::__impersonation_tables as tables;
+pub use crate::__impersonation_table as table;
 
 #[doc(hidden)]
 pub async fn __create_tables(tx: &mut AnyTransaction<'_>) -> Result<()> {
@@ -64,6 +64,7 @@ pub async fn __create_tables(tx: &mut AnyTransaction<'_>) -> Result<()> {
         "CREATE TABLE tenant_impersonation_tokens (\
          token varchar(64) NOT NULL PRIMARY KEY, \
          tenant varchar(48) NOT NULL, \
+         tenant_id varchar(191) NOT NULL, \
          user_id varchar(191) NOT NULL, \
          redirect_url varchar(2048) NOT NULL, \
          expires_at bigint NOT NULL)",
@@ -73,33 +74,55 @@ pub async fn __create_tables(tx: &mut AnyTransaction<'_>) -> Result<()> {
     .map(drop)
 }
 
+/// Laravel's clock, in seconds, so a test that travels in time expires tokens too.
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX)
-        })
+    laravel::now().timestamp().as_second()
 }
 
 /// A redeemed token: who to sign in as, and where to send them afterwards.
-#[derive(Debug, Clone, db::FromRow)]
+#[derive(Debug, Clone)]
 pub struct Impersonation {
-    /// The key of the tenant's user to sign in as, as text.
-    pub user_id: String,
-    /// The path or URL to redirect to once signed in.
-    pub redirect_url: String,
+    user_id: String,
+    redirect_url: String,
+}
+
+impl Impersonation {
+    /// The key of the tenant's user to sign in as, parsed as `K`:
+    ///
+    /// ```ignore
+    /// let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns a `403` when the key isn't a `K`.
+    pub fn user_id<K: FromStr>(&self) -> Result<K> {
+        self.user_id.parse().map_err(|_| laravel::abort(403))
+    }
+
+    /// The path or URL to send them to once they're signed in.
+    #[must_use]
+    pub fn redirect_url(&self) -> &str {
+        &self.redirect_url
+    }
+
+    /// Redirects to the path or URL the token was made with.
+    pub fn redirect(self) -> Redirect {
+        Redirect::to(self.redirect_url)
+    }
 }
 
 #[derive(db::FromRow)]
 struct Token {
     tenant: String,
+    tenant_id: String,
     user_id: String,
     redirect_url: String,
     expires_at: i64,
 }
 
-/// Makes a token that signs its bearer in to `tenant` as the user `user_id`, once, within a
-/// minute, and returns it.
+/// Makes a token that signs its bearer in to `tenant` as the user `user_id`, once, and returns
+/// it. It expires after `TENANCY_IMPERSONATION_LIFETIME` (a minute unless you change it).
 ///
 /// Only make one for someone you've already authorized to act as that user.
 ///
@@ -112,7 +135,9 @@ pub async fn token(
     redirect_url: &str,
 ) -> Result<String> {
     let token = laravel::str::random(64);
-    let (key, user_id) = (tenant.tenant_key(), user_id.to_string());
+    let (tenant, user_id) = (Entry::of(tenant), user_id.to_string());
+    let lifetime = Duration::from(Tenancy::resolve().await.config.impersonation_lifetime);
+    let lifetime = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
 
     scope::central(async {
         // Tokens nobody redeemed don't pile up.
@@ -123,10 +148,11 @@ pub async fn token(
         db::table(TABLE)
             .insert(values! {
                 token: token.as_str(),
-                tenant: key,
+                tenant: tenant.key,
+                tenant_id: tenant.id,
                 user_id: user_id,
                 redirect_url: redirect_url,
-                expires_at: now() + LIFETIME,
+                expires_at: now().saturating_add(lifetime),
             })
             .await
     })
@@ -140,10 +166,10 @@ pub async fn token(
 /// # Errors
 ///
 /// Returns a `403` when the token doesn't exist, has been redeemed already, has expired, or was
-/// made for another tenant.
+/// made for another tenant, including an earlier tenant that had the current one's key.
 pub async fn redeem(token: &str) -> Result<Impersonation> {
     let refused = || laravel::abort(403);
-    let tenant = scope::key().ok_or_else(refused)?;
+    let tenant = scope::current().ok_or_else(refused)?;
 
     let found = scope::central(async {
         let found: Vec<Token> = db::table(TABLE)
@@ -161,7 +187,11 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
     .await?
     .ok_or_else(refused)?;
 
-    if found.tenant != tenant || found.expires_at < now() {
+    // A token made for a deleted tenant names its primary key, which the tenant that took its
+    // key doesn't have.
+    let theirs = found.tenant == tenant.key && found.tenant_id == tenant.id;
+
+    if !theirs || found.tenant_id.is_empty() || found.expires_at < now() {
         return Err(refused());
     }
 
