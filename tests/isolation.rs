@@ -975,6 +975,17 @@ async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> l
         .await
         .expect_err("the tenant is refused the copy");
     assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
+    // Nor can the row get the copy dropped: it may as well be the central database itself.
+    let error = twin
+        .drop_database()
+        .await
+        .expect_err("the copy isn't dropped");
+    assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
+    let error = twin
+        .try_run(async {})
+        .await
+        .expect_err("the copy is still there");
+    assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
 
     // A database with no tenants table is the tenant's to use.
     update!(lodger {
@@ -1150,19 +1161,24 @@ async fn no_two_tenants_can_run_under_one_key(app: Application) -> laravel::Resu
         Err(_) => "DROP INDEX tenants_slug_unique",
     };
     execute(drop).await?;
+    // It names a database of its own, so it doesn't even share the first row's pool.
     let twin = create!(Tenant {
         slug: "acme",
-        name: "Twin"
+        name: "Twin",
+        database: Some("elsewhere".to_owned())
     })
     .await?;
 
+    // Found by creating its database: the first row isn't run again, though its pool was checked
+    // a moment ago, because this process knows now that its key isn't its own.
+    assert!(twin.create_database().await.is_err());
+    assert!(acme.try_run(async {}).await.is_err());
     // The second row would get the first one's connection, and its database with it.
     let error = twin
         .try_run(async {})
         .await
         .expect_err("a second tenant can't run under the key");
     assert!(format!("{error:#}").contains("more than one"), "{error:#}");
-    assert!(twin.create_database().await.is_err());
     assert!(twin.drop_database().await.is_err());
     // Tenants whose keys are their own carry on.
     assert!(globex.try_run(names_of()).await?.is_ok());
@@ -1513,6 +1529,45 @@ async fn a_tenants_own_role_cant_reach_another_schema() -> laravel::Result<()> {
         assert_eq!(roles, "0");
 
         Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_twin_that_names_a_role_it_didnt_make_stops_the_first_tenant_too() -> laravel::Result<()>
+{
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let prefix = ours.strip_suffix("acme").expect("the prefix").to_owned();
+        let theirs = format!("{prefix}reporting");
+        execute(format!("create role \"{theirs}\" login")).await?;
+        execute("ALTER TABLE tenants DROP CONSTRAINT tenants_slug_unique").await?;
+        // A second row with `acme`'s key, naming a role that can sign in.
+        let twin = create!(Tenant {
+            slug: "acme",
+            name: "Twin",
+            database: Some(theirs.clone())
+        })
+        .await?;
+
+        let twin_ran = twin.try_run(async {}).await;
+        // The first row's pool was checked a moment ago, but the key isn't its own any more.
+        let acme_ran = acme.try_run(async {}).await;
+        execute(format!("drop role \"{theirs}\"")).await?;
+        let error = twin_ran.expect_err("the twin is refused");
+        assert!(format!("{error:#}").contains("more than one"), "{error:#}");
+        assert!(acme_ran.is_err());
+
+        Ok::<_, laravel::Error>(())
     })
     .await
 }
@@ -1932,6 +1987,33 @@ async fn a_tenant_cant_take_over_an_account_it_didnt_make() -> laravel::Result<(
         assert_eq!(value("SELECT 'still here'".to_owned()).await?, "still here");
         let fresh = db::manager().default_connection()?;
         assert!(fresh.query("SELECT 1").select().await.is_ok());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on MySQL or MariaDB, with a database for each tenant.
+#[laravel::test]
+async fn a_database_whose_user_is_gone_can_still_be_dropped() -> laravel::Result<()> {
+    if !on_mysql_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let database = acme.run(database_name()).await?;
+        // As after a `CREATE USER` that failed, or before `tenants:migrate` made the user.
+        execute(format!("DROP USER '{database}'@'%'")).await?;
+
+        // Looked at as the user that drops it, so the missing user doesn't keep it.
+        acme.drop_database().await?;
+        let left = value(format!(
+            "SELECT CAST(count(*) AS CHAR) FROM information_schema.schemata WHERE schema_name = '{database}'"
+        ))
+        .await?;
+        assert_eq!(left, "0");
 
         Ok::<_, laravel::Error>(())
     })

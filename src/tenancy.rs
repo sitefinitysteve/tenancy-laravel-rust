@@ -27,8 +27,19 @@ struct Open {
     /// When it was last used, as a count of uses.
     used: u64,
     /// The primary key of the tenant it was last checked for, and when: that its database isn't
-    /// the central one, a copy of it, or another tenant's.
-    checked: (String, Instant),
+    /// the central one, a copy of it, or another tenant's. `None` after a check fails, until one
+    /// passes.
+    checked: Option<(String, Instant)>,
+}
+
+/// When each tenant key was last distrusted, as a count of uses, so a check that started before
+/// then doesn't count. Kept apart from the pools, which come and go, and only ever read or written
+/// with the pools' lock held.
+#[derive(Default)]
+struct Distrusted {
+    keys: HashMap<String, u64>,
+    /// Every key counts as distrusted up to here, once `keys` has been emptied to stay small.
+    floor: u64,
 }
 
 /// The package's service: the application's tenants, and the database connection of each.
@@ -40,6 +51,8 @@ pub struct Tenancy {
     pub(crate) central: (String, ConnectionConfig),
     /// Each registered tenant connection.
     connected: Mutex<HashMap<String, Open>>,
+    /// When each tenant key was last distrusted. Locked only with `connected` held.
+    distrusted: Mutex<Distrusted>,
     /// Counts the uses of tenants' connections, to tell which has gone unused longest.
     uses: AtomicU64,
     /// The tenants that requests named lately, for `TENANCY_LOOKUP_CACHE`.
@@ -87,6 +100,7 @@ impl Tenancy {
             migrations,
             central,
             connected: Mutex::default(),
+            distrusted: Mutex::default(),
             uses: AtomicU64::new(0),
             found: Mutex::default(),
             budget_checked: OnceLock::new(),
@@ -690,50 +704,84 @@ impl Tenancy {
             self.warn_when_over_budget().await;
         }
         let place = (database, tenant.server.clone());
-        let last = self
-            .connected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(&connection)
-            .filter(|open| open.place == place)
-            .map(|open| open.checked.clone());
-        // Checked before a pool's first use, and again once `TENANCY_CHECK_INTERVAL` has passed,
-        // so a busy tenant pays for it once in a while and not on every request. A tenant whose
-        // database or server changes gets a new pool, checked before it's used. A tenant that
-        // isn't the one the pool was last checked for, as with two rows that have one key, is
-        // checked whatever the time.
         let interval = Duration::from(self.config.check_interval);
-        let due = last
-            .as_ref()
-            .is_none_or(|(id, at)| *id != tenant.id || at.elapsed() >= interval);
-        if due {
-            // An open pool is checked on itself. One that isn't open yet is checked on a
-            // connection of its own, so a tenant that's refused never has a pool at all.
-            let pool = last.and_then(|_| db::connection(&connection).ok());
-            self.verify(tenant, &place.0, pool).await?;
-        }
-        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
-            let registered = self
+        let mut attempts = 0;
+        let mut connected = loop {
+            attempts += 1;
+            // The pool registered for this place, read together with the pool itself under one
+            // lock. `since` marks the moment, so a distrust that lands while the check runs is
+            // seen afterwards.
+            let (pool, since) = {
+                let mut connected = self
+                    .connected
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                let since = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
+                let open = connected
+                    .get_mut(&connection)
+                    .filter(|open| open.place == place);
+                // Checked before a pool's first use, and again once `TENANCY_CHECK_INTERVAL` has
+                // passed, so a busy tenant pays for it once in a while and not on every request.
+                // A tenant whose database or server changes gets a new pool, checked before it's
+                // used. A tenant that isn't the one the pool was last checked for, as with two
+                // rows that have one key, is checked whatever the time, and so is a pool whose
+                // last check failed.
+                match open {
+                    Some(open)
+                        if open.checked.as_ref().is_some_and(|(id, at)| {
+                            *id == tenant.id && at.elapsed() < interval
+                        }) =>
+                    {
+                        // Not due: leased under the same lock it was looked at under, so it can't
+                        // be closed, replaced or distrusted in between.
+                        open.used = since;
+                        return Ok(Bound {
+                            key: key.to_owned(),
+                            id: tenant.id.clone(),
+                            _lease: Lease::of(&open.leased),
+                            connection,
+                        });
+                    }
+                    Some(_) => (db::connection(&connection).ok(), since),
+                    None => (None, since),
+                }
+            };
+            if let Err(error) = self.verify(tenant, &place.0, pool).await {
+                self.distrust(key);
+                return Err(error);
+            }
+            let connected = self
                 .connected
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .get(&connection)
-                .is_some_and(|open| open.place == place);
-            if !registered {
-                // The tenant's connection becomes its role. A role that's anyone else's is
-                // refused here too, not only when the tenant's schema is created or dropped, so a
-                // tenant row that names one can't run as it.
-                let central = self.schemas()?;
-                let checked = crate::database::tenant_role(&central, &place.0).await;
-                central.close().await;
-                checked?;
+                .unwrap_or_else(PoisonError::into_inner);
+            // A pool distrusted while the check ran, because another check of the key failed,
+            // isn't trusted on the strength of this one: it's checked again.
+            let distrusted = {
+                let distrusted = self
+                    .distrusted
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                distrusted
+                    .keys
+                    .get(key.as_str())
+                    .copied()
+                    .unwrap_or_default()
+                    .max(distrusted.floor)
+                    > since
+            };
+            if !distrusted {
+                break connected;
             }
-        }
-        let mut connected = self
-            .connected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        // A tenant whose database has moved since it was last seen connects to the new one.
+            drop(connected);
+            if attempts >= 3 {
+                return Err(laravel::Error::msg(format!(
+                    "the database of the tenant `{key}` kept failing checks while it was being \
+                         checked, so the tenant can't run"
+                )));
+            }
+        };
+        // The place has just been checked, so whichever pool is registered for it now may be
+        // used. A tenant whose database has moved since it was last seen connects to the new one.
         if connected.get(&connection).map(|open| &open.place) != Some(&place) {
             if !connected.contains_key(&connection) {
                 self.make_room(&mut connected);
@@ -749,17 +797,15 @@ impl Tenancy {
                     place,
                     leased,
                     used: 0,
-                    checked: (tenant.id.clone(), Instant::now()),
+                    checked: None,
                 },
             );
         }
         let open = connected
             .get_mut(&connection)
             .expect("the connection was just registered");
+        open.checked = Some((tenant.id.clone(), Instant::now()));
         open.used = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
-        if due {
-            open.checked = (tenant.id.clone(), Instant::now());
-        }
         // Leased while the lock is held, so the connection can't be closed in between.
         let lease = Lease::of(&open.leased);
 
@@ -769,6 +815,33 @@ impl Tenancy {
             connection,
             _lease: lease,
         })
+    }
+
+    /// Has the tenant's pool checked again before it's next used, as when a check has just
+    /// failed for a tenant with its key.
+    fn distrust(&self, key: &str) {
+        let connection = format!("tenant_{key}");
+        let mut connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(open) = connected.get_mut(&connection) {
+            open.checked = None;
+        }
+        // Recorded by key, whether or not the key has a pool, so a check of it that's already
+        // under way, on a pool or before one exists, doesn't count. Under the pools' lock, so that
+        // check took its mark either before this or after it.
+        let at = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut distrusted = self
+            .distrusted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if distrusted.keys.len() >= 1024 && !distrusted.keys.contains_key(key) {
+            // Kept small: every check under way is done again, which is safe, if slower.
+            distrusted.keys.clear();
+            distrusted.floor = at;
+        }
+        distrusted.keys.insert(key.to_owned(), at);
     }
 
     /// Refuses a tenant whose database is another tenant's too: one that has the same key, or,
@@ -788,6 +861,8 @@ impl Tenancy {
         // unless a column names it. Two tenants with one key would be one tenant.
         let twins = (self.catalog.keyed)(tenant.key.clone()).await?;
         if twins.iter().any(|other| other.id != tenant.id) {
+            // Whichever of them has a pool open doesn't use it again unchecked.
+            self.distrust(&tenant.key);
             return Err(laravel::Error::msg(format!(
                 "more than one tenant has the key `{}`, so none of them can run: a tenant's key \
                      has to be its own. Give the key's column a unique index",
@@ -806,7 +881,12 @@ impl Tenancy {
         if let Some(key) = database.strip_prefix(self.config.database_prefix.as_str())
             && is_key(key)
         {
-            let keyed = (self.catalog.keyed)(key.to_owned()).await?;
+            // The tenant's own key was read above already.
+            let keyed = if key == tenant.key {
+                twins
+            } else {
+                (self.catalog.keyed)(key.to_owned()).await?
+            };
             others.extend(keyed.into_iter().filter(|other| other.database.is_none()));
         }
         if let Some(other) = others.iter().find(|other| other.id != tenant.id) {
@@ -839,16 +919,47 @@ impl Tenancy {
         pool: Option<db::AnyConnection>,
     ) -> Result<()> {
         let isolation = self.isolation()?;
+        // First, since it only reads the central database.
         self.refuse_shared(tenant, database).await?;
+        if isolation == Isolation::Schema && self.config.schema_roles {
+            // The tenant's connection becomes its role, so the role is looked at before any
+            // connection becomes it, the check's own included, and again with every check. A role
+            // that's anyone else's is refused here too, not only when the tenant's schema is
+            // created or dropped, so a tenant row that names one can't run as it.
+            let central = self.schemas()?;
+            let checked = crate::database::tenant_role(&central, database).await;
+            central.close().await;
+            checked?;
+        }
         if isolation == Isolation::Rows {
             // Tenants share the central database by design, and row-level security keeps them
             // apart there.
             return Ok(());
         }
+        self.refuse_central(tenant, database, pool.as_ref()).await
+    }
+
+    /// Refuses a tenant whose database has a table, or a view, with your tenants table's name:
+    /// your central database, or a copy of it.
+    ///
+    /// The database is looked at through `pool`, the tenant's open pool, or else through a
+    /// connection made for the check and closed after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database has the table, or it can't be found out whether it
+    /// does.
+    pub(crate) async fn refuse_central(
+        &self,
+        tenant: &Entry,
+        database: &str,
+        pool: Option<&db::AnyConnection>,
+    ) -> Result<()> {
+        let isolation = self.isolation()?;
         let found = if let Some(pool) = pool {
             // In a context of its own, so the check never joins a transaction the caller has
             // open on the tenant's connection.
-            let check = self.has_tenants_table(&pool, isolation, database);
+            let check = self.has_tenants_table(pool, isolation, database);
             match Context::current() {
                 Some(context) => Box::pin(framework::fresh(&context).scope(check)).await,
                 None => check.await,
@@ -870,22 +981,29 @@ impl Tenancy {
             ))
         })?;
         if found {
-            let table = self.catalog.table;
-            return Err(laravel::Error::msg(format!(
-                "the database of the tenant `{}` has a `{table}` table, which is where your \
-                     central database keeps its tenants: it's the central database, or a copy of \
-                     it, so no tenant may use it. If a tenant migration made that table, give it, \
-                     or your central `{table}` table, another name",
-                tenant.key
-            )));
+            return Err(self.central_copy(tenant));
         }
 
         Ok(())
     }
 
+    /// The error for a tenant whose database has a table with your tenants table's name.
+    pub(crate) fn central_copy(&self, tenant: &Entry) -> laravel::Error {
+        let table = self.catalog.table;
+        laravel::Error::msg(format!(
+            "the database of the tenant `{}` has a `{table}` table, which is where your central \
+                 database keeps its tenants: it's the central database, or a copy of it, so no \
+                 tenant may use it. If a tenant migration made that table, give it, or your \
+                 central `{table}` table, another name",
+            tenant.key
+        ))
+    }
+
     /// Whether the database `connection` is on has a table, or a view, with your tenants
-    /// table's name. The catalog is asked, so it's found whatever it holds, and whether or not
-    /// the tenant's connection may read it.
+    /// table's name. The catalog is asked, so it's found whatever it holds. On PostgreSQL and
+    /// SQLite it's found whether or not the connection may read it. MySQL and MariaDB only list
+    /// the tables a connection has some privilege on, which, for the users the package makes and
+    /// for one that may use the whole database, is every table in it.
     ///
     /// In a schema, only the tenant's own schema counts, since the central tables share its
     /// database. Otherwise every schema counts, so a central schema other than `public` is seen

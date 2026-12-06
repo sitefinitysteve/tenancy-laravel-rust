@@ -233,8 +233,10 @@ impl Tenancy {
 
             return deleted;
         }
-        // An edited row mustn't get another tenant's database dropped.
+        // An edited row mustn't get another tenant's database dropped, or your central one, or
+        // a copy of it.
         self.refuse_shared(tenant, &database).await?;
+        self.refuse_dropping_central(tenant, &database).await?;
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
@@ -282,10 +284,7 @@ impl Tenancy {
 
         let sql = match driver {
             Driver::Sqlite => {
-                let url = tenant_url(server, &database)?;
-                let path = url.split('?').next().unwrap_or_default();
-                let path = path.strip_prefix("sqlite://").unwrap_or(path);
-                let file = laravel::config().app.base_path.join(path);
+                let file = sqlite_file(server, &database)?;
                 for suffix in ["", "-journal", "-wal", "-shm"] {
                     let mut file = file.clone().into_os_string();
                     file.push(suffix);
@@ -323,6 +322,48 @@ impl Tenancy {
         server.close().await;
 
         dropped
+    }
+
+    /// Refuses to drop a tenant's database that has a table with your tenants table's name: your
+    /// central database, or a copy of it. One that doesn't exist has nothing to drop, and one that
+    /// exists but can't be looked at isn't dropped.
+    async fn refuse_dropping_central(&self, tenant: &Entry, database: &str) -> Result<()> {
+        if self.isolation()? == Isolation::Schema {
+            // Only the tenant's own schema is looked at, so the central tables beside it don't
+            // count.
+            let central = self.schemas()?;
+            let refused = self.refuse_central(tenant, database, Some(&central)).await;
+            central.close().await;
+
+            return refused;
+        }
+        let server = self.server_url(tenant)?;
+        let exists = match driver_of(server)? {
+            Driver::Sqlite => sqlite_file(server, database)?.exists(),
+            Driver::Postgres => {
+                let connection = self.server(server, Driver::Postgres)?;
+                let found = exists(&connection, database).await;
+                connection.close().await;
+                found?
+            }
+            driver @ (Driver::MySql | Driver::MariaDb) => {
+                // Asked as the user that drops the database, not the tenant's own, which may not
+                // exist yet or may see less. A database that doesn't exist has no tables.
+                let connection = self.server(server, driver)?;
+                let found = has_tenants_table(&connection, database, self.catalog.table).await;
+                connection.close().await;
+                if found? {
+                    return Err(self.central_copy(tenant));
+                }
+
+                return Ok(());
+            }
+        };
+        if !exists {
+            return Ok(());
+        }
+
+        self.refuse_central(tenant, database, None).await
     }
 
     /// Runs the tenant migrations that haven't run on the tenant's database yet, as the tenant, and
@@ -493,6 +534,32 @@ async fn granted(server: &AnyConnection, database: &str) -> String {
     } else {
         database.replace('_', "\\_")
     }
+}
+
+/// The file of the SQLite database `database` on `server`.
+fn sqlite_file(server: &str, database: &str) -> Result<std::path::PathBuf> {
+    let url = tenant_url(server, database)?;
+    let path = url.split('?').next().unwrap_or_default();
+    let path = path.strip_prefix("sqlite://").unwrap_or(path);
+
+    Ok(laravel::config().app.base_path.join(path))
+}
+
+/// Whether the MySQL database `database`, on the server `server` is connected to, has a table
+/// named `table`, as far as `server`'s user can see.
+async fn has_tenants_table(server: &AnyConnection, database: &str, table: &str) -> Result<bool> {
+    let literal = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
+    let sql = format!(
+        "SELECT count(*) FROM information_schema.tables WHERE table_schema = {} AND table_name = {}",
+        literal(database),
+        literal(table)
+    );
+    let rows = server.query(AssertSqlSafe(sql)).select().await?;
+    let row = rows.first().ok_or_else(|| {
+        laravel::Error::msg("the database's catalog gave no answer about its tables")
+    })?;
+
+    Ok(row.try_get::<i64>(0)? > 0)
 }
 
 async fn exists(server: &AnyConnection, database: &str) -> Result<bool> {
