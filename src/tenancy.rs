@@ -7,12 +7,14 @@ use hmac::{Hmac, KeyInit, Mac};
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::container::Inject;
+use laravel::context::Context;
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::db::{self, Migrations};
 use sha2::Sha256;
 
 pub(crate) use crate::config::Isolation;
 use crate::config::TenancyConfig;
+use crate::framework;
 use crate::scope::{Bound, Lease};
 use crate::tenant::{Catalog, Entry};
 
@@ -24,6 +26,9 @@ struct Open {
     leased: Arc<AtomicUsize>,
     /// When it was last used, as a count of uses.
     used: u64,
+    /// The primary key of the tenant it was last checked for, and when: that its database isn't
+    /// the central one, a copy of it, or another tenant's.
+    checked: (String, Instant),
 }
 
 /// The package's service: the application's tenants, and the database connection of each.
@@ -685,6 +690,28 @@ impl Tenancy {
             self.warn_when_over_budget().await;
         }
         let place = (database, tenant.server.clone());
+        let last = self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&connection)
+            .filter(|open| open.place == place)
+            .map(|open| open.checked.clone());
+        // Checked before a pool's first use, and again once `TENANCY_CHECK_INTERVAL` has passed,
+        // so a busy tenant pays for it once in a while and not on every request. A tenant whose
+        // database or server changes gets a new pool, checked before it's used. A tenant that
+        // isn't the one the pool was last checked for, as with two rows that have one key, is
+        // checked whatever the time.
+        let interval = Duration::from(self.config.check_interval);
+        let due = last
+            .as_ref()
+            .is_none_or(|(id, at)| *id != tenant.id || at.elapsed() >= interval);
+        if due {
+            // An open pool is checked on itself. One that isn't open yet is checked on a
+            // connection of its own, so a tenant that's refused never has a pool at all.
+            let pool = last.and_then(|_| db::connection(&connection).ok());
+            self.verify(tenant, &place.0, pool).await?;
+        }
         if self.isolation()? == Isolation::Schema && self.config.schema_roles {
             let registered = self
                 .connected
@@ -722,6 +749,7 @@ impl Tenancy {
                     place,
                     leased,
                     used: 0,
+                    checked: (tenant.id.clone(), Instant::now()),
                 },
             );
         }
@@ -729,6 +757,9 @@ impl Tenancy {
             .get_mut(&connection)
             .expect("the connection was just registered");
         open.used = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
+        if due {
+            open.checked = (tenant.id.clone(), Instant::now());
+        }
         // Leased while the lock is held, so the connection can't be closed in between.
         let lease = Lease::of(&open.leased);
 
@@ -738,6 +769,160 @@ impl Tenancy {
             connection,
             _lease: lease,
         })
+    }
+
+    /// Refuses a tenant whose database is another tenant's too: one that has the same key, or,
+    /// when tenants keep their database names in a column, one whose database has the same name.
+    ///
+    /// The tenants are read from the central database's writer, in two or three queries. The
+    /// same name is refused even for a tenant on another server, since one server can be written
+    /// many ways. Run before a tenant's pool is first used, every `TENANCY_CHECK_INTERVAL` after
+    /// that, and before its database is created or dropped.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another tenant has the key or the database, or the tenants can't be
+    /// read.
+    pub(crate) async fn refuse_shared(&self, tenant: &Entry, database: &str) -> Result<()> {
+        // Everything a tenant has is named after its key: its connection, and its database
+        // unless a column names it. Two tenants with one key would be one tenant.
+        let twins = (self.catalog.keyed)(tenant.key.clone()).await?;
+        if twins.iter().any(|other| other.id != tenant.id) {
+            return Err(laravel::Error::msg(format!(
+                "more than one tenant has the key `{}`, so none of them can run: a tenant's key \
+                     has to be its own. Give the key's column a unique index",
+                tenant.key
+            )));
+        }
+        let Some(named) = self.catalog.named.as_ref() else {
+            return Ok(());
+        };
+        if self.isolation()? == Isolation::Rows {
+            // Tenants share the central database by design, and have no database to name.
+            return Ok(());
+        }
+        let mut others = named(database.to_owned()).await?;
+        // A tenant whose column is empty uses the name its key gives it.
+        if let Some(key) = database.strip_prefix(self.config.database_prefix.as_str())
+            && is_key(key)
+        {
+            let keyed = (self.catalog.keyed)(key.to_owned()).await?;
+            others.extend(keyed.into_iter().filter(|other| other.database.is_none()));
+        }
+        if let Some(other) = others.iter().find(|other| other.id != tenant.id) {
+            return Err(laravel::Error::msg(format!(
+                "`{database}` is already the database of the tenant `{}`, so the tenant `{}` \
+                     can't use it too",
+                other.key, tenant.key
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Checks that a tenant's database is its own: that no other tenant uses it, and that it
+    /// isn't your central database or a copy of it, reached by a second name for its server, a
+    /// symlinked SQLite file, or a restored backup.
+    ///
+    /// The database is looked at through `pool`, the tenant's open pool, or else through a
+    /// connection made for the check and closed after it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when another tenant uses the database, when it has a table with your
+    /// tenants table's name, or when either can't be found out: a tenant whose database can't
+    /// be checked doesn't run.
+    async fn verify(
+        &self,
+        tenant: &Entry,
+        database: &str,
+        pool: Option<db::AnyConnection>,
+    ) -> Result<()> {
+        let isolation = self.isolation()?;
+        self.refuse_shared(tenant, database).await?;
+        if isolation == Isolation::Rows {
+            // Tenants share the central database by design, and row-level security keeps them
+            // apart there.
+            return Ok(());
+        }
+        let found = if let Some(pool) = pool {
+            // In a context of its own, so the check never joins a transaction the caller has
+            // open on the tenant's connection.
+            let check = self.has_tenants_table(&pool, isolation, database);
+            match Context::current() {
+                Some(context) => Box::pin(framework::fresh(&context).scope(check)).await,
+                None => check.await,
+            }
+        } else {
+            let mut config = self.connection_config(tenant)?;
+            config.max_connections = 1;
+            let connection = db::manager().connect(config)?;
+            let found = self
+                .has_tenants_table(&connection, isolation, database)
+                .await;
+            connection.close().await;
+            found
+        };
+        let found = found.map_err(|error| {
+            error.context(format!(
+                "the database of the tenant `{}` couldn't be checked, so the tenant can't run",
+                tenant.key
+            ))
+        })?;
+        if found {
+            let table = self.catalog.table;
+            return Err(laravel::Error::msg(format!(
+                "the database of the tenant `{}` has a `{table}` table, which is where your \
+                     central database keeps its tenants: it's the central database, or a copy of \
+                     it, so no tenant may use it. If a tenant migration made that table, give it, \
+                     or your central `{table}` table, another name",
+                tenant.key
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Whether the database `connection` is on has a table, or a view, with your tenants
+    /// table's name. The catalog is asked, so it's found whatever it holds, and whether or not
+    /// the tenant's connection may read it.
+    ///
+    /// In a schema, only the tenant's own schema counts, since the central tables share its
+    /// database. Otherwise every schema counts, so a central schema other than `public` is seen
+    /// too.
+    async fn has_tenants_table(
+        &self,
+        connection: &db::AnyConnection,
+        isolation: Isolation,
+        database: &str,
+    ) -> Result<bool> {
+        let table = quote(self.catalog.table, '\'');
+        let sql = match connection.driver() {
+            db::Driver::Postgres => {
+                let schemas = if isolation == Isolation::Schema {
+                    format!("= {}", quote(database, '\''))
+                } else {
+                    "NOT IN ('pg_catalog', 'information_schema')".to_owned()
+                };
+                format!(
+                    "SELECT count(*) FROM pg_catalog.pg_class AS c \
+                     JOIN pg_catalog.pg_namespace AS n ON n.oid = c.relnamespace \
+                     WHERE c.relname = {table} AND c.relkind IN ('r', 'p', 'v', 'm', 'f') \
+                     AND n.nspname {schemas}"
+                )
+            }
+            db::Driver::MySql | db::Driver::MariaDb => format!(
+                "SELECT count(*) FROM information_schema.tables \
+                 WHERE table_schema = DATABASE() AND table_name = {table}"
+            ),
+            db::Driver::Sqlite => format!("SELECT count(*) FROM pragma_table_info({table})"),
+        };
+        let rows = connection.query(AssertSqlSafe(sql)).select().await?;
+        let row = rows.first().ok_or_else(|| {
+            laravel::Error::msg("the database's catalog gave no answer about its tables")
+        })?;
+
+        Ok(row.try_get::<i64>(0)? > 0)
     }
 
     /// Warns, once, when tenants may open more connections than the central PostgreSQL server

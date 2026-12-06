@@ -10,7 +10,7 @@ use laravel::db::Migrations;
 use laravel::db::sqlx::AssertSqlSafe;
 use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
-use laravel::model::Deleted;
+use laravel::model::{Deleted, IntoEager};
 use laravel::session::StartSession;
 
 use crate::config::TenancyConfig;
@@ -18,7 +18,7 @@ use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
 use crate::scope;
 use crate::sync::{self, Resource, Synced};
 use crate::tenancy::{Isolation, Tenancy, central_schema_statements, is_key};
-use crate::tenant::{Abilities, Catalog, Entry, HasPending, MaintenanceMode, Tenantable};
+use crate::tenant::{self, Abilities, Catalog, Entry, HasPending, MaintenanceMode, Tenantable};
 use crate::testing::databases;
 
 /// Installs tenancy into an application, for the tenants kept in the model `T`.
@@ -106,6 +106,29 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         T: HasPending,
     {
         self.abilities.pending_tenants();
+        self
+    }
+
+    /// Loads these relations of the tenant whenever the current tenant is read, so
+    /// `Tenant::current()` and [`Current<Tenant>`](crate::http::Current) hand them over already
+    /// loaded.
+    ///
+    /// Pass a relation method, such as `Tenant::domains`, or a tuple of them:
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .find_with((Tenant::plan, Tenant::domains));
+    /// ```
+    ///
+    /// The relations are read from the central database, next to the tenant, once for each
+    /// request or job.
+    #[must_use]
+    pub fn find_with<R>(mut self, relations: R) -> Self
+    where
+        R: IntoEager<T> + Clone + Send + Sync + 'static,
+    {
+        self.abilities.find_with = Some(tenant::load(relations));
         self
     }
 }

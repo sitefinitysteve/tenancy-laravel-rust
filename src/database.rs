@@ -93,6 +93,7 @@ impl Tenancy {
             // to the role the application connects as.
             return self.bound(tenant).await.map(drop);
         }
+        self.refuse_shared(tenant, &database).await?;
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
             let swept = self
@@ -232,6 +233,8 @@ impl Tenancy {
 
             return deleted;
         }
+        // An edited row mustn't get another tenant's database dropped.
+        self.refuse_shared(tenant, &database).await?;
         self.disconnect(&tenant.key);
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
@@ -395,7 +398,10 @@ impl Tenancy {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(true);
         }
-        let bound = self.bound(tenant).await?;
+        // A tenant whose database can't be reached, or checked, has nothing built to hand out.
+        let Ok(bound) = self.bound(tenant).await else {
+            return Ok(false);
+        };
         let connection = db::connection(&bound.connection)?;
 
         Ok(framework::is_migrated(connection, &self.migrations)

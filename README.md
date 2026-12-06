@@ -11,6 +11,8 @@
   &nbsp;·&nbsp;
   <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl">Coming from stancl/tenancy</a>
   &nbsp;·&nbsp;
+  <a href="#versus-stancltenancy">Feature parity</a>
+  &nbsp;·&nbsp;
   <a href="https://crates.io/crates/tenancy-laravel-rust">crates.io</a>
 </p>
 
@@ -32,20 +34,13 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 
 ## Installation
 
-The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it.
-
-| `tenancy-laravel-rust` | `laravel-rust` |
-| --- | --- |
-| `0.11` | `0.2` |
-| `0.10` | `0.1` |
+The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.2` release.
 
 ```toml
 # Cargo.toml
 [dependencies]
 tenancy = { package = "tenancy-laravel-rust", version = "0.11" }
 ```
-
-Upgrading from `0.10`? See the [upgrade guide](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade).
 
 1. **Make a model for your tenants**, with a migration for its table, and implement `Tenantable` for it. Pin it to your default connection, and name the column that holds each tenant's key:
 
@@ -126,32 +121,13 @@ acme.create_database().await?;
 let projects = acme.run(async { Project::query().count().await }).await?;
 ```
 
-What works today:
-
-- Three ways to keep tenants apart, chosen with one setting: shared tables guarded by PostgreSQL row-level security, a PostgreSQL schema per tenant, or a database per tenant (PostgreSQL, MySQL, SQLite)
-- Tenant databases and schemas created, migrated, and seeded from `database/migrations/tenant`
-- Requests identified by subdomain, by a tenant's own domain, by a header, by the `Origin` of an API call, or by path, ahead of the session, with `RequireTenant` and `RequireCentral` route middleware, typed `TenantNotFound` / `TenantDownForMaintenance` errors, and a `Current<Tenant>` (or `Option<Current<Tenant>>`) handler argument
-- Reserved tenant keys (`www`, `api`, `admin`, and other platform names, plus nested central domains) blocked from identification and provisioning by default, with `TENANCY_RESERVED_KEYS`, `tenancy::is_reserved`, and the `TenantKey` validation rule
-- `tenant.run(..)` and `tenancy::central(..)` to run any code as a tenant or as central, safely alongside other tenants
-- A tenant identified on every request, so no route on a tenant's domain runs as the central application, and a strict mode where work that's lost its tenant reaches no data
-- Sessions that stay in the tenant they began in, with every session driver
-- Central records, such as users, copied into the tenants they're attached to and kept up to date one way, central to tenants, with `impl Synced` and `tenants:sync`
-- A tenant on a database server of its own, opt-in maintenance mode (`MaintenanceMode`) and pending tenants (`HasPending`), and signing in to a tenant as one of its users
-- Queued jobs that run as their tenant with the `TenantAware` middleware, and durable workflows scoped to their tenant with `tenancy::workflow` and `tenancy::queue::as_tenant`
-- `tenants:list`, `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:down`, `tenants:up`, `tenants:pending-create`, `tenants:pending-clear`, `tenants:dump`, `tenants:drop`, `tenants:sync`, and `make:tenant-migration` console commands, plus `tenancy::console::Tenants` to add `--tenant` and `--skip-tenant` to your own commands
-- New tenants' databases built from a schema dump, and a MySQL user for each tenant's database with `TENANCY_DATABASE_USERS`
-- A cache of its own for each tenant with the database store, `tenancy::cache::key` for shared stores, `tenancy::redis::key` for Redis, and `tenancy::broadcast::channel` for broadcast channels
-- Search that finds only the tenant's rows, with Laravel's default `database` engine
-- `tenant.url(..)` for links from jobs and commands, `tenancy::storage::path` to keep tenants' files apart, and `tenancy::storage::asset` to serve them
-- Tests that get tenant databases of their own, cleaned up automatically, and `for_tenant` and `with_tenant_session` helpers for test requests
-
-Tenants must never see each other's data, so [how tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) says what is guaranteed, what is left to you, and how each guarantee is tested.
+Everything it does, next to `stancl/tenancy`, is in the [comparison below](#versus-stancltenancy). Tenants must never see each other's data, so [how tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) says what is guaranteed, what is left to you, and how each guarantee is tested.
 
 ## Documentation
 
 The [full documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/) goes through everything above, page by page:
 
-- **Introduction:** [Introduction](https://sitefinitysteve.github.io/tenancy-laravel-rust/), [Installation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation), [Upgrading to 0.11](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade)
+- **Introduction:** [Introduction](https://sitefinitysteve.github.io/tenancy-laravel-rust/), [Installation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation), [Upgrading to 0.12](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade)
 - **Concepts:** [Tenants](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants), [Shared tables, schemas, or databases](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes), [Running code as a tenant](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant), [How tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation), [User impersonation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation)
 - **Identifying tenants:** [Tenant identification](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification)
 - **Tenant data:** [Migrations](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations), [Queues](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues), [Cache](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache), [Broadcasting](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting), [Search](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search), [Syncing resources](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing), [Files and URLs](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls)
@@ -164,6 +140,101 @@ This package is inspired by [Tenancy for Laravel](https://tenancyforlaravel.com)
 
 It is not a port. A PHP process handles one request at a time, so Tenancy for Laravel can switch the application over to a tenant and switch it back afterwards. A Laravel Rust server handles many requests at once on the same threads, so there is nothing safe to switch. Here, tenancy is a scope around a piece of work: the work runs as a tenant, and when it finishes, however it finishes, the scope is gone.
 
+## Versus `stancl/tenancy`
+
+A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com) (`stancl/tenancy`) and this package. For API equivalents and design differences, see [Coming from stancl/tenancy](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl).
+
+✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here
+
+| Feature | v4 (PHP) | Rust | Notes |
+| --- | :---: | :---: | --- |
+| **Only here** | | | |
+| Strict unscoped-query mode | ❌ | ✅ | [`TENANCY_STRICT`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/central#strict-mode) rejects queries outside a tenant scope or `tenancy::central(..)` instead of falling back to central |
+| Cap on open tenant pools | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#connections) closes the least recently used idle pool once the cap is reached |
+| Reserved tenant keys | ❌ | ✅ | Built-in list (`www`, `api`, `admin`, …), nested central domains, [`TENANCY_RESERVED_KEYS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#validating-keys-at-sign-up) |
+| Durable workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; scoped with [`tenancy::workflow`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues#workflows) and `tenancy::queue::as_tenant` |
+| `make:tenant-migration` | ❌ | ✅ | Scaffolds a migration under `database/migrations/tenant` |
+| `tenants:sync` | ❌ | ✅ | Reconciles [synced resources](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
+| `tenants:drop` | ❌ | ✅ | Drops tenant databases or schemas from the CLI |
+| Reusable CLI tenant filter | ❌ | ✅ | [`tenancy::console::Tenants`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#writing-a-command-of-your-own) adds `--tenant` and `--skip-tenant` to your own commands |
+| **Tenants** | | | |
+| Tenant model | ✅ | ✅ | Your own model with [`impl Tenantable`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants) |
+| `data` column, virtual attributes | ✅ | ➖ | Your model uses ordinary typed columns |
+| Current tenant | ✅ | ✅ | `Tenant::current()`, or [`Current<Tenant>`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#the-current-tenant) (`Option<Current<Tenant>>` on shared routes) |
+| Tenant key generators | ✅ | ➖ | The key comes from your model's `route_key`, so you generate UUIDs/ULIDs however you like |
+| Run code as a tenant | ✅ | ✅ | [`tenant.run(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant) and `try_run(..)` |
+| Run code as central | ✅ | ✅ | `tenancy::central(..)` |
+| Separate central connection | ✅ | ✅ | Uses your default connection; [`TENANCY_STRICT`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/central#strict-mode) rejects unscoped work |
+| `initialize()`, `end()`, `reinitialize()` | ✅ | ✅ | [`tenant.run(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant) does the same job as one scope. A global switch can't work here: requests run at the same time, so one tenant's switch would leak into another's request ([why](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/design)) |
+| Event system and job pipelines | ✅ | ➖ | Call `create_database()` wherever you want provisioning to happen |
+| `Tenancy::$findWith` | ✅ | ✅ | [`.find_with((Tenant::plan, Tenant::domains))`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#loading-relations-with-the-tenant) on `TenancyServiceProvider` |
+| Pending tenants | ✅ | ✅ | Opt-in [`HasPending`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#pending-tenants) + `.pending_tenants()`, `pull_pending`, `tenants:pending-create`, `tenants:pending-clear` (no `--older-than-days`) |
+| Maintenance mode for one tenant | ✅ | ✅ | Opt-in [`MaintenanceMode`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#maintenance-mode) + `.maintenance_mode()`, typed `TenantDownForMaintenance` (`503`) |
+| `tenants:down`, `tenants:up` | ✅ | ✅ | Backed by [`MaintenanceMode`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#maintenance-mode) |
+| **Keeping tenants apart** | | | |
+| Database per tenant | ✅ | ✅ | Default mode; supports PostgreSQL, MySQL, and SQLite |
+| PostgreSQL schema per tenant | ✅ | ✅ | [`TENANCY_ISOLATION=schema`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#a-schema-for-each-tenant) |
+| PostgreSQL role per tenant schema | ✅ | ✅ | `TENANCY_SCHEMA_ROLES=true` |
+| PostgreSQL row-level security | ✅ | ✅ | [`TENANCY_ISOLATION=rows`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#shared-tables) |
+| Single-DB tenancy (MySQL, SQLite) | ✅ | ❌ | Laravel Rust does not have global model scopes |
+| MySQL user per tenant database | ✅ | ✅ | [`TENANCY_DATABASE_USERS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql), with passwords derived from `APP_KEY` |
+| Microsoft SQL Server | ✅ | ➖ | Laravel Rust has no SQL Server driver |
+| Dedicated database server | ✅ | ✅ | [`database_server`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#a-database-server-of-the-tenants-own) |
+| Custom database names | ✅ | ✅ | [`Database::column(Tenant::database)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#the-tenants-database) |
+| Create and drop tenant databases | ✅ | ✅ | `create_database()`, `drop_database()` |
+| Hardened tenant connections | ✅ | ✅ | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), or that another tenant already uses, is refused before its first use. [Checked again](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0` |
+| Block SQLite `ATTACH` | ✅ | ❌ | |
+| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | Not supported in Laravel Rust yet (needs `migrate:fresh` events — see [laravel/rust-framework#795](https://github.com/laravel/rust-framework/issues/795) / [PR #816](https://github.com/laravel/rust-framework/pull/816)); run [`tenants:drop`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-drop) first |
+| **Identification and routes** | | | |
+| By subdomain | ✅ | ✅ | Enabled automatically |
+| By custom domain | ✅ | ✅ | [`find_by_domain`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-domain-of-the-tenants-own) |
+| Single-domain tenants | ✅ | ✅ | |
+| By URL path | ✅ | ✅ | [`IdentifyTenantByPath`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-path-that-names-the-tenant) |
+| By request header | ✅ | ✅ | [`TENANCY_HEADER`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-header-that-names-the-tenant) (`api` routes only) |
+| By cookie or query string | ✅ | ➖ | Browsers send cookies automatically, which risks cross-tenant session hijacking; use a [header](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-header-that-names-the-tenant) instead |
+| By `Origin` header | ✅ | ✅ | [`TENANCY_ORIGIN`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#the-page-that-made-the-request) (`api` routes only) |
+| Cached tenant lookups | ✅ | ✅ | [`TENANCY_LOOKUP_CACHE`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#remembering-the-tenant) |
+| Early identification | ✅ | ➖ | No controller constructors run before middleware |
+| Central, tenant, universal routes | ✅ | ✅ | [`RequireCentral` and `RequireTenant`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#tenant-routes-and-central-routes) |
+| Session scoping | ✅ | ✅ | Automatic for domains; [`ScopeSessions`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#sessions-with-path-identification) for path identification |
+| Route cloning | ✅ | ➖ | Handlers are plain functions, so register them in each group or leave them [universal](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#tenant-routes-and-central-routes) |
+| Cross-domain redirect | ✅ | ✅ | Redirect to [`tenant.url(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#urls) |
+| **Bootstrappers** | | | |
+| Database | ✅ | ✅ | Connections follow the async scope automatically |
+| Sessions in tenant database | ✅ | ✅ | Works automatically with `SESSION_DRIVER=database` |
+| Cache | ✅ | 🟡 | Automatic with the [database store](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#the-database-store); shared stores require [`tenancy::cache::key`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#stores-every-tenant-shares) |
+| Filesystem | ✅ | 🟡 | Prefix paths with [`tenancy::storage::path`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#files) |
+| Asset controller & `Storage::url()` | ✅ | 🟡 | [`tenancy::storage::asset`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#serving-a-tenants-files) serves public tenant files; no symlinks or `Storage::url()` |
+| Queue | ✅ | 🟡 | Jobs opt in with [`TenantAware`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues) |
+| Root URL | ✅ | ✅ | [`tenant.url(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#urls) |
+| URL generator (`{tenant}` defaults) | ✅ | ❌ | |
+| Log channel | ✅ | 🟡 | Log lines include the tenant key; no separate log files per tenant |
+| Tenant config | ✅ | ➖ | App config is process-wide; read per-tenant settings from [`Current<Tenant>`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#the-current-tenant) |
+| Mail | ✅ | ❌ | |
+| Broadcasting | ✅ | 🟡 | [`tenancy::broadcast::channel`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting) prefixes channel names and [`TenantChannel`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting#authorizing-a-tenants-channel) authorizes them; no per-tenant Reverb credentials |
+| Redis | ✅ | 🟡 | Prefix keys with [`tenancy::redis::key`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#redis); no automatic command prefix |
+| Scout | ✅ | 🟡 | Default `database` engine [searches only tenant rows](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search); external engines share one index |
+| **Migrations and commands** | | | |
+| Tenant migrations | ✅ | ✅ | `database/migrations/tenant` |
+| `tenants:list` | ✅ | ✅ | |
+| `tenants:migrate` | ✅ | ✅ | |
+| Parallel migrations | ✅ | ✅ | `--concurrency N` |
+| `--skip-failing` | ✅ | ➖ | One tenant's failure never stops the remaining tenants |
+| `--skip-tenants` | ✅ | ✅ | `--skip-tenant` (repeatable) |
+| `tenants:migrate-fresh` | ✅ | ✅ | |
+| `tenants:seed` | ✅ | ✅ | |
+| `tenants:rollback` | ✅ | ➖ | Laravel Rust migrations are forward-only |
+| `tenants:run` | ✅ | ❌ | [Write a command](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#writing-a-command-of-your-own) using `tenancy::console::Tenants` and `tenant.run(..)` |
+| `tenant:tinker` | ✅ | ➖ | Laravel Rust has no `tinker` |
+| Tenant schema dumps | ✅ | ✅ | [`tenants:dump`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations#schema-dumps) |
+| **Features and integrations** | | | |
+| User impersonation | ✅ | ✅ | [`tenancy::impersonation`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation) |
+| Testing helpers | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing) |
+| Resource syncing | ✅ | 🟡 | [One-way syncing](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
+| Vite, `tenant_asset()` | ✅ | 🟡 | Route [`tenancy::storage::asset`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |
+| Inertia | ✅ | ✅ | Used in the [example app](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/example-app) |
+| Telescope tags | ✅ | ➖ | No Telescope in Laravel Rust |
+
 ## What is in this repository
 
 | Path | What it is |
@@ -175,86 +246,7 @@ It is not a port. A PHP process handles one request at a time, so Tenancy for La
 
 ## Contributing
 
-### What you need
-
-- **Rust 1.99 or newer.** Both the package and the example app set it as `rust-version`.
-- **Node.js** 22.18+, 24.11+, or 26+, for the example app's frontend and the docs site.
-- **PostgreSQL**, for the example app. Its database user must be allowed to create databases, because every tenant gets its own database and the tests make copies of the central one. The default `postgres` superuser is fine.
-- **The [Laravel CLI](https://laravel.com/rust/docs/installation)**, optional. Without it, use `cargo run -- <command>` from `example-app/` wherever this section says `laravel <command>`.
-
-### Testing the package
-
-From the repository root:
-
-```shell
-cargo test
-```
-
-These tests use SQLite files in temporary directories, so you don't need a database server. To run them against PostgreSQL or MySQL, set `TENANCY_TEST_SERVER` to a server URL with no database name. Each test creates and cleans up its own databases there:
-
-```shell
-TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 cargo test
-
-# The same tests with a schema for each tenant instead of a database (PostgreSQL only)
-TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_ISOLATION=schema cargo test
-```
-
-The shared-table tests in `tests/rows.rs` only run when `TENANCY_TEST_ROWS_SERVER` is set to a PostgreSQL URL. Use an ordinary role, not a superuser, because superusers skip row-level security:
-
-```shell
-TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --test rows
-```
-
-Run `cargo clippy --all-targets` and `cargo fmt` before you open a pull request.
-
-### Running the example app
-
-The example app uses the package straight from this checkout (`path = ".."` in its `Cargo.toml`), so your changes to `src/` show up the next time it builds.
-
-1. Install the frontend dependencies and create your `.env`:
-
-   ```shell
-   cd example-app
-   npm install
-   cp .env.example .env
-   laravel key:generate
-   ```
-
-2. Check `DATABASE_URL` in `.env`. It defaults to `postgres://postgres@127.0.0.1/laravel`.
-
-3. Create the central tables and seed the demo data:
-
-   ```shell
-   laravel migrate --seed
-   ```
-
-   If the `laravel` database doesn't exist yet, `migrate` offers to create it. The seeder creates three tenants (`acme`, `globex` and `initech`), creates each one's database with its projects, and adds two users.
-
-4. Start the app, a queue worker and Vite together:
-
-   ```shell
-   laravel dev
-   ```
-
-   Without the Laravel CLI, `npm run dev` starts the same three processes. The app rebuilds and restarts when you change its Rust code or `.env`.
-
-5. Open `http://127.0.0.1:8000` and log in:
-
-   | Email | Password | Tenants |
-   | --- | --- | --- |
-   | `test@example.com` | `password` | Acme and Globex. Switch between them with the picker in the sidebar. |
-   | `peter@example.com` | `password` | Initech only. |
-
-To start over, run `laravel migrate:fresh --seed`. That rebuilds the central database. Tenant databases from earlier seeds stay and keep their projects. To empty those as well, run `laravel tenants:migrate-fresh` first, while the tenants are still listed in the central database; the seed then puts their projects back. `laravel tenants:list` shows each tenant and its database.
-
-### Testing the example app
-
-```shell
-cd example-app
-cargo test
-```
-
-The tests read `DATABASE_URL` from `.env`, so do step 2 above first. Each test gets a numbered copy of that database, such as `laravel_1`, and its own tenant databases. Nothing needs cleaning up afterwards. `npm run types:check` and `npm run check` check the frontend.
+How to set up, test, and work on the package is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
 

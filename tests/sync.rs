@@ -630,7 +630,8 @@ async fn a_tenant_keeps_its_copies_when_its_key_changes(app: Application) -> lar
     // A database named apart from the key, so it stays the tenant's when the key changes.
     let mut acme = create!(Tenant {
         slug: "acme",
-        name: "db:acme_data"
+        name: "acme_data",
+        database: Some("acme_data".to_owned())
     })
     .await?;
     acme.create_database().await?;

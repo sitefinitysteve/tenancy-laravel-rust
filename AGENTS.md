@@ -68,7 +68,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 ## Writing tests
 
 - Use `#[laravel::test(app = common::create)]` and the helpers in `tests/common/mod.rs` (`create`, `configure_with`, `configure_refreshed`). Look at a sibling test before you write a new one.
-- The test `Tenant` model gets special behavior from its fields. A `name` of `db:<name>` sets the database name, `Down` puts the tenant in maintenance, `Pending` makes it pending, a `slug` of `remote` gives it its own server, and `<slug>.test` is its domain. Reuse these. Don't invent parallel fixtures.
+- The test `Tenant` model gets special behavior from its fields. A `database` sets its database name (the model uses `Database::column`), `Down` puts the tenant in maintenance, `Pending` makes it pending, a `slug` of `remote` gives it its own server, and `<slug>.test` is its domain. Reuse these. Don't invent parallel fixtures.
 - A test that only makes sense in one mode returns early when the mode doesn't match. Check `TENANCY_TEST_ISOLATION` like the existing ones in `tests/isolation.rs` do. `tests/rows.rs` is self-contained, with its own app and migrations under `tests/database/rows*`.
 - Name tests as plain sentences about behavior: `a_spawned_task_keeps_its_tenant`, `no_tenant_can_be_given_the_central_database`.
 - Test behavior through the public API and real HTTP requests or jobs. Don't test Laravel Rust itself.
@@ -88,7 +88,7 @@ A change that a user would notice isn't finished until the docs say so. Each mod
 
 - `docs/guide/feature-parity.md` and `docs/guide/coming-from-stancl.md` track every stancl/tenancy v4 feature. Update them whenever a feature lands, changes or is dropped.
 - New pages go in the sidebar in `docs/.vitepress/config.ts`.
-- The README's feature list and Contributing section should stay true.
+- The README's comparison table must match `docs/guide/feature-parity.md` row for row, and `CONTRIBUTING.md` should stay true.
 
 Write docs the way the existing pages are written: short, plain sentences, second person, concrete examples, no marketing.
 

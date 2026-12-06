@@ -6,6 +6,7 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.id();
             table.string("slug").unique();
             table.string("name");
+            table.string("database").nullable();
             table.timestamps();
         })
         .await?;

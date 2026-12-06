@@ -11,7 +11,7 @@ use laravel::auth::{Auth, Authenticatable, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
-use laravel::model::{self, Changes, Draft, Hooks, create, model, update};
+use laravel::model::{self, Changes, Draft, HasMany, Hooks, create, model, update};
 use laravel::queue::{Queueable, job};
 use laravel::routing::Params;
 use laravel::routing::Router;
@@ -24,7 +24,7 @@ use tenancy::http::{IdentifyTenantByPath, RequireCentral, RequireTenant, ScopeSe
 use tenancy::prelude::*;
 use tenancy::queue::TenantAware;
 use tenancy::sync::Columns;
-use tenancy::{HasPending, MaintenanceMode, Synced, TenancyServiceProvider, Tenantable};
+use tenancy::{Database, HasPending, MaintenanceMode, Synced, TenancyServiceProvider, Tenantable};
 
 laravel::db::migrations!(fn tenant_migrations = "tests/database/migrations/tenant");
 laravel::db::migrations!(fn central_migrations = "tests/database/migrations");
@@ -34,6 +34,19 @@ pub struct Tenant {
     pub id: i64,
     pub slug: String,
     pub name: String,
+    pub database: Option<String>,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+    #[has_many]
+    pub domains: HasMany<Domain>,
+}
+
+/// A domain of a tenant's own, kept in the central database beside it.
+#[model(connection = "central")]
+pub struct Domain {
+    pub id: i64,
+    pub tenant_id: i64,
+    pub domain: String,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
@@ -54,9 +67,9 @@ pub fn remote_server() -> String {
 }
 
 impl Tenantable for Tenant {
-    /// A tenant named `db:<name>` keeps its data in the database `<name>`.
-    fn database(&self) -> Option<String> {
-        self.name.strip_prefix("db:").map(str::to_owned)
+    /// A tenant with a `database` keeps its data there, and one without is named after its key.
+    fn database() -> Database<Self> {
+        Database::column(Tenant::database)
     }
 
     /// The tenant named `remote` has a database server of its own.

@@ -21,6 +21,22 @@ This holds across all async control flow:
 
 **No tenant can be pointed at central or system data.** A tenant database cannot share the central database's name (regardless of capitalization) or use a system database name like `postgres`. A tenant schema cannot be `public` or any schema in `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant database all enforce these checks.
 
+**No tenant can use the central database, or a copy of it, under another name.** The name check can't see a second hostname for the same server, a symlinked SQLite file, or a restored backup. So before a tenant's connection pool is first used, the package asks the tenant's database whether it has a table or view with the name of your tenants table (`tenants`, for a `Tenant` model). A database that has one is the central database or a copy of it, and the tenant is refused. The package asks the database's catalog and reads no rows, so an old or empty copy is refused too. On PostgreSQL every schema of the tenant's database counts, so a copy that keeps its tables in a schema other than `public` is found. With `schema` isolation only the tenant's own schema counts, because the central tables share its database. A tenant whose database can't be reached or checked doesn't run. This doesn't apply in `rows` isolation, where tenants share the central database by design.
+
+**No two tenants share a database.** Two tenants with the same key would get the same connection and the same database, so a tenant whose key another tenant also has is refused. When your tenants keep their database names in a [column](/guide/tenants#the-tenants-database), a tenant whose database is already another tenant's, named by that tenant's column or by its key, is refused too. That holds even when the two tenants name different servers, because one server can be written many ways. The other tenants are read from your central database's writer, never a read replica that may be behind. Both checks run before a tenant's pool is first used, and before its database is created or dropped, so an edited row can't get another tenant's database dropped.
+
+**Both checks are repeated while a tenant is in use, once a minute.** `TENANCY_CHECK_INTERVAL` is how many seconds a tenant's open pool goes between checks (default: `60`). With `TENANCY_CHECK_INTERVAL=0`, the checks run every time work starts as the tenant: each request, job, and `run`. That costs one query on the tenant's database and one to three on your central database each time. A tenant whose database name or server changes gets a new pool, which is checked before it is used, whatever the interval.
+
+Here is what these checks don't catch:
+
+- A tenant database that is replaced by a copy of your central database while its pool is open stays in use until the tenant's next check, up to `TENANCY_CHECK_INTERVAL` later.
+- When a second tenant is pointed at a database, the second tenant is refused at once. The tenant that already had the database keeps running until its next check, and is refused from then on. Neither runs again until the rows are put right.
+- A request or job that has already started is never interrupted. The checks run when work starts.
+- A copy of your central database whose tenants table has been renamed or removed doesn't look like one.
+- The checks rely on the tenant's key matching its model's `route_key`, which is the default.
+
+Because a tenants table marks a database as the central one, your tenant migrations can't create a table with the same name as your central tenants table. Rename one of them.
+
 **With `TENANCY_DATABASE_USERS=true`, MySQL tenant connections can only access their own database.** Each connection authenticates as a dedicated MySQL user with privileges limited to that database, so MySQL rejects SQL referencing another tenant's database or your central database.
 
 **`tenancy::storage::asset` only serves public files on the tenant's own domain.** It returns `404` on central domains, refuses files outside the tenant's `public/` folder, and blocks path traversal attempts.
@@ -51,6 +67,7 @@ This holds across all async control flow:
 
 Laravel Rust does not yet provide hooks for a package to enforce these automatically. Each item links to the guide that covers it:
 
+- Give your tenant key's column a unique index, and the column that names a tenant's database too, if you have one. The package refuses tenants that share a key or a database when it checks them, but an index refuses the row when it is saved. See [Tenants](/guide/tenants#the-tenant-key).
 - Add `TenantAware` to every job that touches tenant data. Without it, the job runs against the central database (a worker logs a warning when this happens). See [Queues](/guide/queues).
 - Pass IDs, not model instances, to tenant jobs. Model payloads are reloaded from the central database before the job enters the tenant's context. See [Queues](/guide/queues#give-jobs-ids-not-models).
 - Wrap tenant queries inside a job's `failed` hook in `tenancy::queue::as_tenant`. See [Queues](/guide/queues#the-failed-hook).

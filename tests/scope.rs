@@ -1,6 +1,7 @@
 mod common;
 
-use common::{Project, Tenant, tenant};
+use common::{Domain, Project, Tenant, tenant};
+use laravel::Application;
 use laravel::model::create;
 use laravel::testing::prelude::*;
 use tenancy::prelude::*;
@@ -28,6 +29,46 @@ async fn each_tenant_has_a_database_of_its_own(app: Application) -> laravel::Res
 
     assert_eq!(acme.run(names()).await?, ["Rocket"]);
     assert_eq!(globex.run(names()).await?, ["Reactor"]);
+
+    Ok(())
+}
+
+fn finding_tenants_with_their_domains() -> Application {
+    common::create_from(common::configure_providing(
+        common::provider().find_with(Tenant::domains),
+    ))
+}
+
+#[laravel::test(app = finding_tenants_with_their_domains)]
+async fn the_current_tenant_comes_with_the_relations_the_provider_names(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    create!(Domain {
+        tenant_id: acme.id,
+        domain: "acme.com"
+    })
+    .await?;
+    create!(Domain {
+        tenant_id: globex.id,
+        domain: "globex.com"
+    })
+    .await?;
+
+    async fn domains() -> laravel::Result<Vec<String>> {
+        let tenant = Tenant::current().await?.expect("a current tenant");
+
+        Ok(tenant
+            .domains
+            .iter()
+            .map(|domain| domain.domain.clone())
+            .collect())
+    }
+
+    assert_eq!(acme.run(domains()).await?, ["acme.com"]);
+    assert_eq!(globex.run(domains()).await?, ["globex.com"]);
 
     Ok(())
 }

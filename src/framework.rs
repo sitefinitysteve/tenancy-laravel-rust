@@ -113,6 +113,33 @@ pub(crate) async fn find<M: laravel::model::Model>(key: M::Key) -> Result<Option
         .await
 }
 
+/// Returns every `M` whose text `column` holds `value`, read from the writer: a replica that's
+/// behind could leave out a row that was only just saved.
+pub(crate) async fn where_text<M: laravel::model::Model>(
+    column: &'static str,
+    value: String,
+) -> Result<Vec<M>> {
+    let column = laravel::db::col(format!("{}.{column}", M::META.table));
+
+    laravel::model::__query::<M>()
+        .filter(column.eq(value))
+        .use_write_connection()
+        .get()
+        .await
+}
+
+/// Returns every `M` whose route key is `key`, read from the writer. There's more than one when
+/// the route key's column has no unique index.
+pub(crate) async fn where_route_key<M: laravel::model::Model>(key: String) -> Result<Vec<M>> {
+    let column = laravel::db::col(format!("{}.{}", M::META.table, M::META.route_key));
+
+    laravel::model::__query::<M>()
+        .filter(column.eq(key))
+        .use_write_connection()
+        .get()
+        .await
+}
+
 /// Returns every `M`.
 pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
     laravel::model::__query::<M>().get().await

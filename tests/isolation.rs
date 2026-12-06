@@ -16,7 +16,7 @@ use futures_util::{FutureExt, StreamExt};
 use laravel::config::database::ConnectionConfig;
 use laravel::context::Context;
 use laravel::db;
-use laravel::model::create;
+use laravel::model::{create, update};
 use tenancy::testing::prelude::*;
 
 fn at(slug: &str) -> (Option<String>, String) {
@@ -909,7 +909,8 @@ async fn no_tenant_can_be_given_the_central_database(app: Application) -> larave
     for (number, database) in names.into_iter().enumerate() {
         let imposter = create!(Tenant {
             slug: format!("imposter{number}"),
-            name: format!("db:{database}")
+            name: database.to_string(),
+            database: Some(database.to_string())
         })
         .await?;
 
@@ -922,6 +923,318 @@ async fn no_tenant_can_be_given_the_central_database(app: Application) -> larave
     assert_eq!(common::names().await?, ["Central"]);
 
     Ok(())
+}
+
+/// Whether the tests run on PostgreSQL or MySQL with a database for each tenant: not a schema
+/// each, and not SQLite's files.
+fn a_database_each_on_a_server() -> bool {
+    std::env::var("TENANCY_TEST_SERVER").is_ok()
+        && std::env::var("TENANCY_TEST_ISOLATION")
+            .ok()
+            .is_none_or(|mode| mode == "database")
+}
+
+/// Makes a database, or schema, called `database`, runs `sql` in it, and leaves it behind with no
+/// tenant, as a restored backup or a deleted tenant's database would be.
+async fn leave_behind(slug: &str, database: &str, sql: &[&str]) -> laravel::Result<()> {
+    let builder = create!(Tenant {
+        slug: slug,
+        name: slug,
+        database: Some(database.to_owned())
+    })
+    .await?;
+    builder.create_database().await?;
+    for sql in sql {
+        builder.run(execute(*sql)).await?;
+    }
+
+    builder.delete().await
+}
+
+#[laravel::test(app = common::create)]
+async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let mut twin = tenant("twin").await?;
+    let mut lodger = tenant("lodger").await?;
+    // Named after this run's databases, so they're cleaned up with them.
+    let ours = twin.run(database_name()).await?;
+    let (mirror, spare) = (format!("{ours}_mirror"), format!("{ours}_spare"));
+    // What marks a database as the central one, or a copy of it, is a tenants table. This one
+    // has no rows and few of the columns, as a backup from long ago would: nothing in it says
+    // which tenants exist now.
+    leave_behind("copier", &mirror, &["CREATE TABLE tenants (id integer)"]).await?;
+    leave_behind("builder", &spare, &["CREATE TABLE renters (id integer)"]).await?;
+
+    // The tenant's row is edited to point at the copy.
+    update!(twin {
+        database: Some(mirror.clone())
+    })
+    .await?;
+    let error = twin
+        .try_run(async {})
+        .await
+        .expect_err("the tenant is refused the copy");
+    assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
+
+    // A database with no tenants table is the tenant's to use.
+    update!(lodger {
+        database: Some(spare.clone())
+    })
+    .await?;
+    lodger.try_run(execute("SELECT id FROM renters")).await??;
+
+    if a_database_each_on_a_server()
+        && std::env::var("TENANCY_TEST_SERVER").is_ok_and(|server| server.starts_with("postgres"))
+    {
+        // A copy whose tables are in a schema of their own, as with `TENANCY_CENTRAL_SCHEMA`:
+        // a query with no schema in front of it wouldn't find them.
+        let tucked = format!("{ours}_tucked");
+        leave_behind(
+            "tucker",
+            &tucked,
+            &[
+                "CREATE SCHEMA core",
+                "CREATE TABLE core.tenants (id integer)",
+            ],
+        )
+        .await?;
+        update!(twin {
+            database: Some(tucked.clone())
+        })
+        .await?;
+        assert!(twin.try_run(async {}).await.is_err());
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_database_that_becomes_a_copy_of_the_central_one_is_refused_when_its_next_checked()
+-> laravel::Result<()> {
+    // Checked every time work starts as the tenant, instead of once a minute.
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "0")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // The central database is restored over the tenant's, while the tenant's pool is open.
+        acme.run(execute("CREATE TABLE tenants (id integer)"))
+            .await?;
+
+        let error = acme
+            .try_run(async {})
+            .await
+            .expect_err("the tenant is refused what its database has become");
+        assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
+        // The tenants around it carry on.
+        assert!(globex.try_run(names_of()).await?.is_ok());
+
+        // It runs again once its database is its own.
+        tenancy::central(async {
+            let pool = db::connection("tenant_acme")?;
+            pool.query("DROP TABLE tenants").statement().await
+        })
+        .await?;
+        assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_whose_database_cant_be_checked_doesnt_run(
+    app: Application,
+) -> laravel::Result<()> {
+    // SQLite makes a file that's missing, and a schema that's missing holds nothing, so only a
+    // database on a server can be out of reach.
+    if !a_database_each_on_a_server() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    // Its database was never made.
+    let ghost = create!(Tenant {
+        slug: "ghost",
+        name: "Ghost"
+    })
+    .await?;
+
+    // Work that runs no query of its own is still refused: nothing has shown that the tenant's
+    // connection doesn't reach the central database.
+    let error = ghost
+        .try_run(async {})
+        .await
+        .expect_err("a database that can't be checked can't be used");
+    assert!(
+        format!("{error:#}").contains("couldn't be checked"),
+        "{error:#}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn no_two_tenants_can_share_a_database(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let initech = tenant("initech").await?;
+    let theirs = initech.run(database_name()).await?;
+    // Named after this run's databases, so it's cleaned up with them.
+    let shared = format!("{theirs}_shared");
+    let acme = create!(Tenant {
+        slug: "acme",
+        name: "Acme",
+        database: Some(shared.clone())
+    })
+    .await?;
+    acme.create_database().await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+
+    // Given the same database by its column, as a mistake or an edited row would.
+    let globex = create!(Tenant {
+        slug: "globex",
+        name: "Globex",
+        database: Some(shared.clone())
+    })
+    .await?;
+    assert!(globex.create_database().await.is_err());
+    assert!(globex.try_run(async {}).await.is_err());
+    assert!(globex.drop_database().await.is_err());
+
+    // Given the database another tenant has by its key.
+    let hooli = create!(Tenant {
+        slug: "hooli",
+        name: "Hooli",
+        database: Some(theirs)
+    })
+    .await?;
+    assert!(hooli.create_database().await.is_err());
+    assert!(hooli.try_run(async {}).await.is_err());
+    assert!(hooli.drop_database().await.is_err());
+
+    // A server of the tenant's own doesn't make the name its own: one server can be written
+    // many ways, so two spellings can't be told from two servers.
+    let remote = create!(Tenant {
+        slug: "remote",
+        name: "Remote",
+        database: Some(shared.clone())
+    })
+    .await?;
+    assert!(remote.create_database().await.is_err());
+    assert!(remote.try_run(async {}).await.is_err());
+    assert!(remote.drop_database().await.is_err());
+
+    // Neither tenant's data was touched.
+    assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
+    assert!(initech.run(names_of()).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn no_two_tenants_can_run_under_one_key(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    let globex = tenant("globex").await?;
+
+    // An application whose key column has no unique index, and a second row with `acme`'s key.
+    let drop = match std::env::var("TENANCY_TEST_SERVER") {
+        Ok(server) if server.starts_with("mysql") => "DROP INDEX tenants_slug_unique ON tenants",
+        Ok(_) => "ALTER TABLE tenants DROP CONSTRAINT tenants_slug_unique",
+        Err(_) => "DROP INDEX tenants_slug_unique",
+    };
+    execute(drop).await?;
+    let twin = create!(Tenant {
+        slug: "acme",
+        name: "Twin"
+    })
+    .await?;
+
+    // The second row would get the first one's connection, and its database with it.
+    let error = twin
+        .try_run(async {})
+        .await
+        .expect_err("a second tenant can't run under the key");
+    assert!(format!("{error:#}").contains("more than one"), "{error:#}");
+    assert!(twin.create_database().await.is_err());
+    assert!(twin.drop_database().await.is_err());
+    // Tenants whose keys are their own carry on.
+    assert!(globex.try_run(names_of()).await?.is_ok());
+
+    twin.delete().await?;
+    assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_replica_thats_behind_cant_hide_the_tenant_a_database_belongs_to() -> laravel::Result<()>
+{
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with two SQLite files. The queries are the same on every server.
+        return Ok(());
+    }
+    // The central database's reads go to a replica that has the tables and none of the rows, as
+    // one that's fallen behind has for the tenants saved since.
+    let directory = tempfile::tempdir().expect("a temporary directory").keep();
+    let replica = format!("sqlite://{}/replica.sqlite?mode=rwc", directory.display());
+    let reads = replica.clone();
+    let app = common::create_from(common::configure().with_config(move |config, _| {
+        let central = config
+            .database
+            .connections
+            .get_mut("central")
+            .expect("the central connection");
+        central.read = Some(laravel::config::database::Endpoint::new(reads.clone()));
+        central.sticky = false;
+    }));
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let behind = db::manager().connect(ConnectionConfig::new(replica))?;
+        behind
+            .query(
+                "CREATE TABLE tenants (id integer primary key, slug text, name text, \
+                 database text, created_at text, updated_at text)",
+            )
+            .statement()
+            .await?;
+        behind.close().await;
+
+        let acme = create!(Tenant {
+            slug: "acme",
+            name: "Acme",
+            database: Some("tenant_shared".to_owned())
+        })
+        .await?;
+        acme.create_database().await?;
+        let globex = create!(Tenant {
+            slug: "globex",
+            name: "Globex",
+            database: Some("tenant_shared".to_owned())
+        })
+        .await?;
+        let twin = create!(Tenant {
+            slug: "globex",
+            name: "Twin"
+        })
+        .await;
+
+        // The replica knows neither tenant. The writer does.
+        assert!(globex.create_database().await.is_err());
+        assert!(globex.try_run(async {}).await.is_err());
+        assert!(globex.drop_database().await.is_err());
+        assert!(twin.is_err(), "the key's unique index is on the writer");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test]
@@ -1064,6 +1377,27 @@ async fn one_bad_tenant_neednt_stop_the_rest(app: Application) -> laravel::Resul
     Ok(())
 }
 
+/// The name of the database, or schema, the caller's connection uses.
+async fn database_name() -> laravel::Result<String> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "schema") {
+        return value("select current_schema()".to_owned()).await;
+    }
+    match std::env::var("TENANCY_TEST_SERVER") {
+        Ok(server) if server.starts_with("postgres") => {
+            value("select current_database()".to_owned()).await
+        }
+        Ok(_) => value("select database()".to_owned()).await,
+        Err(_) => {
+            let file =
+                value("select file from pragma_database_list where name = 'main'".to_owned())
+                    .await?;
+            let name = file.rsplit('/').next().unwrap_or_default();
+
+            Ok(name.trim_end_matches(".sqlite").to_owned())
+        }
+    }
+}
+
 /// Runs `sql` on the caller's connection, and returns its first value as text.
 async fn value(sql: String) -> laravel::Result<String> {
     let rows = db::manager()
@@ -1203,7 +1537,8 @@ async fn a_tenant_cant_become_a_role_it_didnt_make() -> laravel::Result<()> {
         execute(format!("create role \"{theirs}\" login")).await?;
         let insider = create!(Tenant {
             slug: "insider",
-            name: format!("db:{theirs}")
+            name: theirs.to_string(),
+            database: Some(theirs.to_string())
         })
         .await?;
         // Its connection would become the role, which it mustn't, even without its schema made.
@@ -1228,7 +1563,8 @@ async fn a_tenant_cant_become_a_role_it_didnt_make() -> laravel::Result<()> {
         for (slug, role) in [("outsider", "reporting"), ("owner", user.as_str())] {
             let outsider = create!(Tenant {
                 slug: slug,
-                name: format!("db:{role}")
+                name: role.to_string(),
+                database: Some(role.to_string())
             })
             .await?;
             assert!(outsider.create_database().await.is_err());
@@ -1286,7 +1622,8 @@ async fn a_schema_on_the_search_path_cant_be_a_tenants() -> laravel::Result<()> 
         execute("create schema extensions").await?;
         let imposter = create!(Tenant {
             slug: "imposter",
-            name: "db:extensions"
+            name: "extensions",
+        database: Some("extensions".to_owned())
         })
         .await?;
 
@@ -1382,7 +1719,8 @@ async fn the_central_application_can_live_in_a_schema_of_its_own() -> laravel::R
         // No tenant can be given the central schema, by whatever name it has.
         let imposter = create!(Tenant {
             slug: "imposter",
-            name: "db:central"
+            name: "central",
+            database: Some("central".to_owned())
         })
         .await?;
         assert!(imposter.create_database().await.is_err());
@@ -1581,7 +1919,8 @@ async fn a_tenant_cant_take_over_an_account_it_didnt_make() -> laravel::Result<(
         ] {
             let tenant = create!(Tenant {
                 slug: slug,
-                name: format!("db:{database}")
+                name: database.to_string(),
+                database: Some(database.to_string())
             })
             .await?;
             assert!(
@@ -1747,7 +2086,8 @@ async fn an_internal_error_doesnt_tell_a_client_how_tenants_are_kept() -> larave
         // developers that names it.
         let acme = create!(Tenant {
             slug: "acme",
-            name: "db:not a name"
+            name: "not a name",
+            database: Some("not a name".to_owned())
         })
         .await?;
 

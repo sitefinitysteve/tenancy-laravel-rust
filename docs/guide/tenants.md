@@ -14,6 +14,8 @@ By default, the key comes from the model's `route_key` column (so with `#[model(
 
 Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at most 48 characters long. Anything else is rejected before it ever reaches a database name. Uppercase letters are disallowed because `Acme` and `acme` collide as subdomains, and on some database servers they collide as database names too. A new tenant also cannot take a [reserved key](/guide/identification#reserved-keys), such as `www` or `admin`.
 
+Keys must be unique. Give the key's column a unique index, as `table.string("slug").unique()` does. Two tenants with the same key would share one connection and one database, so the package [refuses to run either](/guide/isolation) while both exist.
+
 Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, impersonation tokens, queued jobs, workflow runs, and `tenancy::queue::as_tenant` steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
 
 ### Validating keys at sign-up
@@ -62,17 +64,25 @@ If you override `tenant_key`, make sure it matches the model's `route_key`, sinc
 
 By default, each tenant's database is named `<prefix><key>` (for example, `tenant_acme`). You can change the prefix with `TENANCY_DATABASE_PREFIX`.
 
-To give a tenant a custom database name, implement `database`:
+To give a tenant a database name of its own, keep it in a column of your tenants table and point `database` at that column:
 
 ```rust
+use tenancy::{Database, Tenantable};
+
 impl Tenantable for Tenant {
-    fn database(&self) -> Option<String> {
-        self.database_name.clone()
+    fn database() -> Database<Self> {
+        Database::column(Tenant::database)
     }
 }
 ```
 
+The column can be a `String` or an `Option<String>`. A tenant whose column is `NULL` gets the default `<prefix><key>` name.
+
 Custom database names may only contain lowercase letters, digits, `-`, and `_`, can be at most 63 characters long, and cannot match your central database name.
+
+Because the name lives in a column, the package can check it against your other tenants. A tenant whose database is already another tenant's, by that tenant's column or by its key, is refused before its connection is first used, and before its database is created or dropped. The same name is refused even when the two tenants are on different servers. Add a unique index on the column too, so the mistake is caught when the row is saved.
+
+A tenant's database also can't hold a table with the same name as your central tenants table. That table is how the package recognizes your central database, or a copy of it, behind a tenant's connection. See [How tenants are kept apart](/guide/isolation) for both checks, how often they are repeated (`TENANCY_CHECK_INTERVAL`), and what they don't catch.
 
 By default, tenant databases live on the same server and use the same credentials as your central database. On SQLite, each tenant's database file sits next to your central database file.
 
@@ -141,6 +151,26 @@ pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 ```
 
 On a route shared by both central and tenant domains, take `Option<Current<Tenant>>`: it is `None` in the central context and `Some(tenant)` on a tenant's domain. `Current<T>` dereferences to `T`, implements `AsRef<T>`, provides `into_inner()` to unwrap the model, and serializes transparently as `T` so you can pass it straight into view or Inertia props.
+
+### Loading relations with the tenant
+
+If most of your code reaches for the same relations of the tenant, such as its plan or its domains, have them loaded with it. Name them on `TenancyServiceProvider` with `find_with`, the way you'd pass them to `with` on a query:
+
+```rust
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .find_with((Tenant::plan, Tenant::domains));
+```
+
+`Tenant::current()` and `Current<Tenant>` then hand you the tenant with those relations already loaded:
+
+```rust
+pub async fn billing(tenant: Current<Tenant>) -> laravel::Result<String> {
+    Ok(format!("{} is on the {} plan", tenant.name, tenant.plan.name))
+}
+```
+
+The relations are read from your central database, next to the tenant, once per request or job. Pass a relation method or a tuple of them. Nested or constrained loads, such as `Tenant::domains.with(..)` or `Tenant::domains.query(..)`, aren't accepted here: load those yourself with `tenancy::central(tenant.load(..))`.
 
 ## Maintenance mode
 

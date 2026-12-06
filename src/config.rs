@@ -60,6 +60,13 @@ pub struct TenancyConfig {
     #[env("TENANCY_IMPERSONATION_LIFETIME", seconds, default = 60)]
     pub impersonation_lifetime: ExactDuration,
 
+    /// How long a tenant's database goes between checks that it isn't your central database, a
+    /// copy of it, or another tenant's, read from `TENANCY_CHECK_INTERVAL` in seconds. A minute
+    /// by default. A database is always checked before its first use. With `0`, it's checked
+    /// again every time work starts as the tenant, for the price of a query or two each time.
+    #[env("TENANCY_CHECK_INTERVAL", seconds, default = 60)]
+    pub check_interval: ExactDuration,
+
     /// The hosts that serve the central application. Without any, the host of `APP_URL` is the
     /// only central host.
     #[env("TENANCY_CENTRAL_DOMAINS", separator = ",")]

@@ -1,10 +1,12 @@
+use std::any::Any;
 use std::future::Future;
+use std::marker::PhantomData;
 use std::pin::Pin;
 use std::sync::Arc;
 
 use laravel::Result;
 use laravel::db::Value;
-use laravel::model::Model;
+use laravel::model::{Column, IntoEager, Model, ModelList};
 
 use crate::tenancy::Tenancy;
 use crate::{framework, scope};
@@ -33,6 +35,8 @@ use crate::{framework, scope};
 /// appears in your logs, and is what a request's subdomain is matched against.
 pub trait Tenantable: Model {
     /// The tenant's key: a short, stable name made of lowercase letters, digits, `-`, and `_`.
+    /// No two tenants may have the same key: give its column a unique index. Two tenants found
+    /// with one key are both refused.
     ///
     /// # Panics
     ///
@@ -63,9 +67,23 @@ pub trait Tenantable: Model {
         }
     }
 
-    /// The name of the tenant's database, for a tenant whose database isn't named after its key.
-    fn database(&self) -> Option<String> {
-        None
+    /// Where each tenant's database name comes from. By default it's the tenant's key, with
+    /// `TENANCY_DATABASE_PREFIX` in front, such as `tenant_acme`.
+    ///
+    /// To name a tenant's database yourself, keep the name in a column of the tenant:
+    ///
+    /// ```ignore
+    /// fn database() -> Database<Self> {
+    ///     Database::column(Tenant::database)
+    /// }
+    /// ```
+    ///
+    /// A tenant whose column is `NULL` is named after its key. Because the name is a column,
+    /// the package can ask the central database whether another tenant already uses it, and
+    /// refuses a tenant that would share another's database.
+    #[must_use]
+    fn database() -> Database<Self> {
+        Database::by_key()
     }
 
     /// The URL of the database server the tenant's database is on, for a tenant that isn't on your
@@ -108,6 +126,61 @@ pub trait Tenantable: Model {
         let _ = domain;
 
         async { Ok(None) }
+    }
+}
+
+/// Where each tenant's database name comes from: [`Tenantable::database`].
+pub struct Database<M> {
+    column: Option<&'static str>,
+    model: PhantomData<fn() -> M>,
+}
+
+impl<M: Model> Database<M> {
+    /// Names each tenant's database after its key, with `TENANCY_DATABASE_PREFIX` in front.
+    #[must_use]
+    pub const fn by_key() -> Self {
+        Self {
+            column: None,
+            model: PhantomData,
+        }
+    }
+
+    /// Names each tenant's database with this column: a `String` column, or an `Option<String>`
+    /// one whose `NULL` names the database after the tenant's key.
+    #[must_use]
+    pub fn column<T: DatabaseName>(column: Column<M, T>) -> Self {
+        Self {
+            column: Some(column.name()),
+            model: PhantomData,
+        }
+    }
+
+    /// The column, when the name is kept in one.
+    pub(crate) const fn column_name(&self) -> Option<&'static str> {
+        self.column
+    }
+}
+
+/// The type of a column that can hold a database's name: `String` or `Option<String>`.
+pub trait DatabaseName: sealed::Sealed {}
+
+impl DatabaseName for String {}
+impl DatabaseName for Option<String> {}
+
+mod sealed {
+    pub trait Sealed {}
+
+    impl Sealed for String {}
+    impl Sealed for Option<String> {}
+}
+
+/// The text in the tenant's `column`, or `None` when it's `NULL`.
+fn text_of<T: Model>(tenant: &T, column: &str) -> Option<String> {
+    let field = T::META.columns.iter().find(|field| field.name == column)?;
+
+    match (field.value)(tenant) {
+        Value::Text(Some(text)) => Some(text.into_owned()),
+        _ => None,
     }
 }
 
@@ -381,7 +454,7 @@ pub trait TenantOperations: Tenantable {
     fn current() -> impl Future<Output = Result<Option<Self>>> + Send {
         async {
             match scope::key() {
-                Some(key) => laravel::once_for(key, find::<Self>).await,
+                Some(key) => laravel::once_for(key, find_current::<Self>).await,
                 None => Ok(None),
             }
         }
@@ -445,29 +518,26 @@ pub(crate) fn not_turned_on(method: &str, used_by: &str) -> laravel::Error {
     ))
 }
 
+/// Finds the tenant whose key is `key`, with the relations the provider's
+/// [`find_with`](crate::TenancyServiceProvider::find_with) names, for the work that runs as it.
+async fn find_current<T: Tenantable>(key: String) -> Result<Option<T>> {
+    let mut tenant = find::<T>(key).await?;
+    if let Some(tenant) = tenant.as_mut() {
+        let tenancy = Tenancy::resolve().await;
+        let load = tenancy.catalog.find_with.as_ref();
+        if let Some(load) = load.and_then(|load| load.downcast_ref::<Load<T>>()) {
+            // The relations live beside the tenant, in the central database, not in the
+            // tenant's own.
+            scope::central(load(tenant)).await?;
+        }
+    }
+
+    Ok(tenant)
+}
+
 /// Finds the tenant whose key is `key`, in the central database.
 pub(crate) async fn find<T: Tenantable>(key: String) -> Result<Option<T>> {
     scope::central(framework::find_by_route_key::<T>(key)).await
-}
-
-/// The tenant's primary key, as text.
-fn primary_key<T: Tenantable>(tenant: &T) -> String {
-    let column = T::META.key.name();
-    let value = T::META
-        .columns
-        .iter()
-        .find(|field| field.name == column)
-        .map(|field| (field.value)(tenant));
-
-    match value {
-        Some(Value::Text(Some(key))) => key.into_owned(),
-        Some(Value::SmallInteger(Some(key))) => key.to_string(),
-        Some(Value::Integer(Some(key))) => key.to_string(),
-        Some(Value::BigInteger(Some(key))) => key.to_string(),
-        Some(Value::UnsignedInteger(Some(key))) => key.to_string(),
-        Some(other) => format!("{other:?}"),
-        None => String::new(),
-    }
 }
 
 /// The URL of `path` on `host`, with the scheme of `app`, the application's URL, and its port
@@ -514,8 +584,10 @@ impl Entry {
     pub(crate) fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
             key: tenant.tenant_key(),
-            id: primary_key(tenant),
-            database: tenant.database(),
+            id: framework::key_text(tenant),
+            database: T::database()
+                .column_name()
+                .and_then(|column| text_of(tenant, column)),
             server: tenant.database_server(),
             down: false,
             pending: false,
@@ -525,10 +597,28 @@ impl Entry {
 
 type Find = Arc<dyn Fn(String) -> Boxed<Option<Entry>> + Send + Sync>;
 
+/// Loads relations into a tenant model.
+pub(crate) type Load<T> = Arc<
+    dyn for<'a> Fn(&'a mut T) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>
+        + Send
+        + Sync,
+>;
+
+/// Loads `relations` into a tenant model each time it's called.
+pub(crate) fn load<T, R>(relations: R) -> Load<T>
+where
+    T: Tenantable,
+    R: IntoEager<T> + Clone + Send + Sync + 'static,
+{
+    Arc::new(move |tenant: &mut T| std::slice::from_mut(tenant).load(relations.clone()))
+}
+
 /// The application's tenants, behind functions that don't name its model.
 #[derive(Clone)]
 pub(crate) struct Catalog {
     pub model: &'static str,
+    /// The table the tenants are kept in, in the central database.
+    pub table: &'static str,
     pub find: Find,
     /// Finds the tenant whose primary key, as text, is the one given.
     pub find_by_id: Find,
@@ -541,7 +631,17 @@ pub(crate) struct Catalog {
     pub pending: Option<Pending>,
     /// Deletes the row of the tenant with the key.
     pub delete: fn(String) -> Boxed<()>,
+    /// The [`Load`] of the application's model that loads the relations named by `find_with`.
+    pub find_with: Option<Arc<dyn Any + Send + Sync>>,
+    /// The tenants whose database column holds the name given, when the tenants keep their
+    /// database names in a column. Read from the central database's writer.
+    pub named: Option<Named>,
+    /// Every tenant whose key is the one given: more than one when keys aren't unique. Read
+    /// from the central database's writer.
+    pub keyed: Named,
 }
+
+type Named = Arc<dyn Fn(String) -> Boxed<Vec<Entry>> + Send + Sync>;
 
 /// What the provider turns on for the application's tenant model, beyond [`Tenantable`].
 pub(crate) struct Abilities<T> {
@@ -549,6 +649,7 @@ pub(crate) struct Abilities<T> {
     pub pending: Option<fn(&T) -> bool>,
     pub maintain: Option<fn(String, bool) -> Boxed<()>>,
     pub pool: Option<Pending>,
+    pub find_with: Option<Load<T>>,
 }
 
 impl<T> Default for Abilities<T> {
@@ -558,6 +659,7 @@ impl<T> Default for Abilities<T> {
             pending: None,
             maintain: None,
             pool: None,
+            find_with: None,
         }
     }
 }
@@ -569,6 +671,7 @@ impl<T> Clone for Abilities<T> {
             pending: self.pending,
             maintain: self.maintain,
             pool: self.pool,
+            find_with: self.find_with.clone(),
         }
     }
 }
@@ -689,6 +792,7 @@ impl Catalog {
 
         Self {
             model: T::META.name,
+            table: T::META.table,
             find: Arc::new(move |key| {
                 Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(entry)) })
             }),
@@ -727,6 +831,27 @@ impl Catalog {
                     scope::central(framework::delete(tenant)).await
                 })
             },
+            named: T::database().column_name().map(|column| {
+                Arc::new(move |name: String| -> Boxed<Vec<Entry>> {
+                    Box::pin(async move {
+                        let tenants =
+                            scope::central(framework::where_text::<T>(column, name)).await?;
+
+                        Ok(tenants.iter().map(entry).collect())
+                    })
+                }) as Named
+            }),
+            keyed: Arc::new(move |key: String| -> Boxed<Vec<Entry>> {
+                Box::pin(async move {
+                    let tenants = scope::central(framework::where_route_key::<T>(key)).await?;
+
+                    Ok(tenants.iter().map(entry).collect())
+                })
+            }),
+            find_with: abilities
+                .find_with
+                .clone()
+                .map(|load| Arc::new(load) as Arc<dyn Any + Send + Sync>),
         }
     }
 }

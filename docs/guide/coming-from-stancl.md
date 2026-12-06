@@ -66,6 +66,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | --- | --- | --- |
 | `tenancy()->initialize($tenant)`, `tenancy()->end()` | `tenant.run(..)` | A tenant is a scope around a piece of work, with nothing to end |
 | `tenant()`, `tenancy()->tenant` | `Tenant::current()`, `Current<Tenant>` | Matches Laravel Rust's `Authenticated<User>` |
+| `Tenancy::$findWith = ['plan']` | [`.find_with(Tenant::plan)`](/guide/tenants#loading-relations-with-the-tenant) on `TenancyServiceProvider` | Matches Laravel Rust's `with` for eager loading |
 | `tenant('id')`, `getTenantKey()` | `tenancy::key()`, `tenant_key()` | Uses "key" consistently, matching `getTenantKey` |
 | `Tenant` model, `TenantWithDatabase` | `Tenantable` | A trait on your own model, like `Authenticatable` |
 | `InitializeTenancyByDomain`, `...BySubdomain`, `...ByRequestData` | `IdentifyTenant` | One middleware registered automatically; it identifies a tenant rather than mutating global state |
@@ -75,7 +76,8 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `PreventAccessFromUnwantedDomains` | `RequireTenant`, `RequireCentral` | Matches Laravel Rust's `RequireVerifiedEmail`; unknown hosts already return `404` globally |
 | `central_connection`, `CentralConnection` | Default connection | Keeps one connection name and one pool for central |
 | `tenancy.database.prefix` | `TENANCY_DATABASE_PREFIX` | Configuration uses environment variables, matching Laravel Rust |
-| `tenancy_db_name` | `Tenantable::database()` | Typed method on your model instead of a magic attribute |
+| `tenancy_db_name` | [`Database::column(Tenant::database)`](/guide/tenants#the-tenants-database) in `Tenantable::database()` | A typed column on your model instead of a magic attribute |
+| `DatabaseTenancyBootstrapper::$harden` | Always on | Checked before a tenant's pool is first used, then once every `TENANCY_CHECK_INTERVAL` seconds (default `60`) rather than on every request. Set it to `0` to check every time, as `$harden` does. See [How tenants are kept apart](/guide/isolation) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | `Tenantable::database_server()` | Single connection URL, matching `DATABASE_URL` |
 | `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()` | Direct method call instead of an event/job pipeline |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` | Uses "drop", matching SQL and `tenants:migrate-fresh` |
@@ -115,5 +117,5 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
 - `tenants:run`: Laravel Rust starts every console command in its own central context, so one command cannot re-dispatch another command inside a tenant scope. [Write a custom command](/guide/commands#writing-a-command-of-your-own) that flattens `tenancy::console::Tenants` for `--tenant` / `--skip-tenant` and calls `tenant.run(..)` instead.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
-- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust does not yet allow a package to conditionally wrap `migrate:fresh`, so run `tenants:drop` first.
+- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust does not yet dispatch database refresh events before dropping tables (see [laravel/rust-framework#795](https://github.com/laravel/rust-framework/issues/795) and [PR #816](https://github.com/laravel/rust-framework/pull/816)), so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

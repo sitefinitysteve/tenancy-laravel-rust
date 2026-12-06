@@ -29,7 +29,9 @@ pub use self::provider::TenancyServiceProvider;
 pub use self::scope::{central, key};
 pub use self::sync::Synced;
 pub use self::tenancy::is_reserved;
-pub use self::tenant::{HasPending, MaintenanceMode, TenantOperations, Tenantable};
+pub use self::tenant::{
+    Database, DatabaseName, HasPending, MaintenanceMode, TenantOperations, Tenantable,
+};
 
 /// The traits and types a handler or a route file uses most, in one import:
 ///
