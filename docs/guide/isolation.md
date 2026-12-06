@@ -17,7 +17,19 @@ This holds across all async control flow:
 - Panics, timeouts, and dropped futures clean up automatically, leaving the caller in its original scope.
 - Streamed response bodies (such as file or CSV exports) continue reading from the tenant's database after the handler returns.
 
-**Code outside the application context never guesses.** A task started with raw `tokio::spawn` loses the application context and the tenant along with it. Queries run there panic instead of falling back to the central database. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` also panic there rather than returning unprefixed shared names. Read-only helpers (`tenancy::key()` and `Tenant::current()`) simply return `None`.
+**Work that outlives its tenant never reaches the next tenant given its key.** A tenant can be deleted while some of its work is still running, such as a slow job, a spawned task, or a streamed export. Every connection pool a tenant opens gets a name no pool had before, and work keeps the name of the pool it started on. Once the tenant's pool is closed, as `drop_database()` does, that work's queries fail instead of reaching the database of a new tenant that reuses the key. `Tenant::current()` returns an error there rather than the new tenant.
+
+**A tenant given a deleted tenant's key inherits nothing left under the old tenant's names.** `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, `tenancy::broadcast::channel`, and the tenant [`Throttle`](/guide/central#rate-limits) put the tenant's primary key in every name beside its key (`tenant:acme:7:report`, `tenants/acme/7/`, `acme@7.orders`). The new tenant starts with an empty cache, no files, and its own throttle counts, and `TenantChannel` refuses it the old tenant's channels. A tenant whose primary key is empty, longer than 64 characters, or holds anything but ASCII letters, digits, `-`, and `_` makes these helpers, `tenancy::broadcast::prefix`, and `tenancy::workflow::token` panic (`Throttle` returns an error, and `TenantChannel` refuses), since such a key could make two names the same.
+
+**A tenant's database is dropped only once its work is done with it.** `drop_database()` closes the tenant's pool, then waits up to `TENANCY_DROP_WAIT` (default: `30` seconds) for work still holding one of its connections, such as an open transaction. Past that, nothing is dropped and it returns an error. With shared tables, this is what stops a transaction that commits during the delete from leaving rows that a new tenant with the key would take for its own.
+
+**Work that names a tenant without its primary key runs as no one.** A job or workflow step that carries a tenant's key and not its primary key can't be told apart from one dispatched by an earlier tenant with that key. A `TenantAware` job like that fails without running, and `tenancy::workflow` helpers panic rather than treat it as central.
+
+**A tenant that's deleted isn't remembered by a lookup that was under way.** With `TENANCY_LOOKUP_CACHE` on, a request that read a tenant just before `drop_database()` ran doesn't put it back in the cache when it finishes.
+
+**A burst of work checks a tenant once.** When a tenant's check is due and many requests arrive together, one runs the check and the rest wait for its answer, instead of each opening a connection of its own outside `TENANCY_MAX_CONNECTIONS`.
+
+**Code outside the application context never guesses.** A task started with raw `tokio::spawn` loses the application context and the tenant along with it. Queries run there panic instead of falling back to the central database. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, `tenancy::broadcast::channel`, `tenancy::broadcast::prefix`, and `tenancy::workflow::token` also panic there rather than returning unprefixed shared names. Read-only helpers (`tenancy::key()` and `Tenant::current()`) simply return `None`.
 
 **No tenant can be pointed at central or system data.** A tenant database cannot share the central database's name (regardless of capitalization) or use a system database name like `postgres`. A tenant schema cannot be `public` or any schema in `TENANCY_SEARCH_PATH`. Creating, connecting to, and dropping a tenant database all enforce these checks.
 
@@ -85,6 +97,7 @@ Laravel Rust does not yet provide hooks for a package to enforce these automatic
 - Use the database cache driver when tenants have their own users, because Laravel stores password reset tokens in the cache keyed by user ID. See [Cache](/guide/cache#what-laravel-keeps-in-the-cache-for-you).
 - Do not copy `users` rows with their password hashes between tenants. If two tenants have identical user rows and password hashes, anyone with the password on one tenant can sign in on the other.
 - Call `tenancy::sync::resync(..)` (or run `laravel tenants:sync`) after quiet writes, bulk query writes, or raw SQL on a synced central model, and add the optional `Hooks` guards on the copy model if you want to prevent accidental local edits to synced columns (guards protect the copy's integrity rather than isolation, and `tenants:sync` repairs any drift). See [Syncing resources](/guide/syncing#bulk-writes-and-repairing-drift).
+- Before you give a deleted tenant's key to a new tenant, let the old tenant's jobs and requests finish in every process, and wait out `TENANCY_LOOKUP_CACHE`. A process other than the one that deleted the tenant keeps its pools until its work ends. See [What the tests don't prove](/guide/proof#what-the-tests-don-t-prove).
 - Authorize the caller for the tenant. Identification selects a database; it does not prove the caller has permission to use it. This is especially important for [header](/guide/identification#a-header-that-names-the-tenant) and [origin](/guide/identification#the-page-that-made-the-request) identification.
 
 ## Middleware around identification
@@ -99,6 +112,8 @@ Global middleware you `prepend` runs around identification instead: both before 
 
 ## How it's tested
 
-`tests/isolation.rs` has a regression test for every guarantee on this page, and `tests/sync.rs` has one for each guarantee of synced resources. The test suite deliberately creates `projects` and `members` tables in the central database with the same names as the tenants' tables: if any query accidentally strays to the central database, it returns central rows and fails the test immediately.
+`tests/isolation.rs` has a regression test for every guarantee on this page, and `tests/sync.rs` has one for each guarantee of synced resources. `tests/load.rs` puts them under load: many tenants at once on few connections, work on several threads, and bursts of requests, jobs, checks, and reused keys. The test suite deliberately creates `projects` and `members` tables in the central database with the same names as the tenants' tables: if any query accidentally strays to the central database, it returns central rows and fails the test immediately.
 
 The full suite runs on SQLite, PostgreSQL, and MySQL, including a test that starts a real queue worker and verifies that both a tenant job and its `failed` hook execute against the right tenant database.
+
+[The tests behind each guarantee](/guide/proof) links every guarantee to the tests that prove it, and says how to run them yourself.

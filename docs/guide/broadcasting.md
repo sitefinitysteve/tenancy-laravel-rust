@@ -1,10 +1,10 @@
 # Broadcasting
 
-All tenants share your Reverb server, and channels are identified solely by name. If two tenants both broadcast on `orders`, they would receive each other's events. Prefix tenant channels with the tenant key to keep them separate.
+All tenants share your Reverb server, and channels are identified solely by name. If two tenants both broadcast on `orders`, they would receive each other's events. Prefix tenant channels with the tenant's key and primary key to keep them separate.
 
 ## Naming a tenant's channel
 
-Use `tenancy::broadcast::channel` to prepend the active tenant's key to a channel name:
+Use `tenancy::broadcast::channel` to prepend the active tenant's key and primary key to a channel name:
 
 ```rust
 use laravel::broadcast::{Broadcast, Channel};
@@ -16,17 +16,17 @@ impl Broadcast for OrderShipped {
 }
 ```
 
-Inside the `acme` tenant, this produces `acme.orders`. In the central context, it returns `orders` unchanged. This matches the naming convention used by Tenancy for Laravel, so existing frontends work with the same pattern.
+Inside the `acme` tenant whose primary key is `7`, this produces `acme@7.orders`. In the central context, it returns `orders` unchanged. The primary key is there so that a page still open on a deleted tenant's channel never hears a new tenant given the same key. Tenancy for Laravel names the channel after the primary key alone (`7.orders`); this package keeps the key too, so the name says which tenant it is.
 
 The channel name is resolved when the event is dispatched (in the tenant's context) and carried through the queued broadcast job. Static channel names declared in `#[event(broadcast(private = "orders"))]` cannot include the tenant key, so use `impl Broadcast` for tenant events.
 
 Any channel created without `tenancy::broadcast::channel` is shared across all tenants and the central application. Only omit the helper for intentionally global channels such as a public status page.
 
-Start central channel names with an uppercase letter (such as `App.orders.{order}`). Because tenant keys are always lowercase, a tenant channel can never collide with a central channel. Without that convention, a tenant with the key `orders` would broadcast on `orders.42` and collide with a central `orders.{id}` channel.
+Start central channel names with an uppercase letter (such as `App.orders.{order}`). A tenant channel starts with a lowercase key followed by `@`, so it can never collide with a central channel named that way.
 
 ## Authorizing a tenant's channel
 
-A user on `acme.example.com` can attempt to subscribe to `globex.orders` by guessing its name. Prefix tenant channel routes with `{tenant}` and extract `TenantChannel<Tenant>` in the authorization handler:
+A user on `acme.example.com` can attempt to subscribe to `globex@8.orders` by guessing its name. Prefix tenant channel routes with `{tenant}` and extract `TenantChannel<Tenant>` in the authorization handler:
 
 ```rust
 use tenancy::broadcast::TenantChannel;
@@ -40,7 +40,7 @@ use tenancy::broadcast::TenantChannel;
 })
 ```
 
-`TenantChannel` rejects the subscription with `403` unless the `{tenant}` segment in the channel name matches the tenant of the incoming request. Because channel authorization requests hit the tenant's domain, a user on `acme.example.com` can only join `acme.*` channels. Requests from a central domain have no tenant and are always rejected.
+`TenantChannel` rejects the subscription with `403` unless the `{tenant}` segment in the channel name (`acme@7`) matches the key and primary key of the tenant of the incoming request. Because channel authorization requests hit the tenant's domain, a user on `acme.example.com` can only join that tenant's channels, and not those of a deleted tenant that had the key `acme`. Requests from a central domain have no tenant and are always rejected.
 
 This applies to `routing.channels`, which registers its endpoint in the `web` group. If you mount `Channels` on your `api` group instead, the tenant can come from a [header](/guide/identification#a-header-that-names-the-tenant) or [`Origin`](/guide/identification#the-page-that-made-the-request), so make sure your handler verifies that the authenticated user belongs to that tenant.
 
@@ -51,11 +51,17 @@ Using `TenantChannel` on a channel pattern that does not contain `{tenant}` retu
 Laravel Echo needs the exact same prefixed channel name. Pass the resolved name to your frontend (for example, via an Inertia shared prop) so channel naming lives in one place:
 
 ```rust
-let channel = tenancy::broadcast::channel("orders");   // acme.orders
+let channel = tenancy::broadcast::channel("orders");   // acme@7.orders
 ```
 
 ```js
 window.Echo.private(props.ordersChannel).listen('OrderShipped', (event) => {
     console.log(event)
 })
+```
+
+When the browser has to build several names, share the prefix instead. `tenancy::broadcast::prefix()` returns `"acme@7."` inside a tenant, dot included, and `""` in the central context, so `` `${prefix}orders` `` is always the name `channel("orders")` gives:
+
+```js
+window.Echo.private(`${props.channelPrefix}orders`)
 ```

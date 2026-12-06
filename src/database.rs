@@ -227,6 +227,10 @@ impl Tenancy {
         self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         if self.isolation()? == Isolation::Rows {
+            // The work still under way finishes first. Otherwise a transaction that commits after
+            // the rows are deleted would leave rows behind, which a new tenant given the key
+            // would take for its own.
+            self.release(&tenant.key).await?;
             let bound = self.bound(tenant).await?;
             let deleted = scope::enter(bound, rows::delete_all()).await;
             self.disconnect(&tenant.key);
@@ -237,7 +241,9 @@ impl Tenancy {
         // a copy of it.
         self.refuse_shared(tenant, &database).await?;
         self.refuse_dropping_central(tenant, &database).await?;
-        self.disconnect(&tenant.key);
+        // A connection still in use would otherwise outlive the drop, and could reach a database
+        // or schema made later under the same name.
+        self.release(&tenant.key).await?;
         if self.isolation()? == Isolation::Schema {
             let central = self.schemas()?;
             let schema = quote(&database, '"');

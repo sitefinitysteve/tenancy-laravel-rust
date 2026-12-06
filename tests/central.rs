@@ -211,6 +211,8 @@ async fn a_name_isnt_shared_by_work_that_says_nowhere() -> laravel::Result<()> {
             async { tenancy::redis::key("report") }.boxed(),
             async { tenancy::storage::path("report") }.boxed(),
             async { tenancy::broadcast::channel("report") }.boxed(),
+            async { tenancy::broadcast::prefix() }.boxed(),
+            async { tenancy::workflow::token("report") }.boxed(),
         ];
         for name in names {
             assert!(AssertUnwindSafe(name).catch_unwind().await.is_err());
@@ -221,7 +223,7 @@ async fn a_name_isnt_shared_by_work_that_says_nowhere() -> laravel::Result<()> {
         );
         assert_eq!(
             acme.run(async { tenancy::cache::key("report") }).await,
-            "tenant:acme:report"
+            format!("tenant:acme:{}:report", acme.id)
         );
 
         Ok(())

@@ -1,5 +1,6 @@
 use laravel::http::{Middleware, Next};
 use laravel::prelude::*;
+use tenancy::Synced;
 use tenancy::prelude::*;
 
 use crate::models::{Tenant, User};
@@ -18,7 +19,7 @@ impl Middleware for EnsureTenantMember {
         let tenant = Tenant::current().await?;
 
         let member = match (user, tenant) {
-            (Some(user), Some(tenant)) => user.tenants().query().filter(Tenant::id.eq(tenant.id)).count().await? > 0,
+            (Some(user), Some(tenant)) => user.is_attached_to(&tenant).await?,
             _ => false,
         };
         laravel::abort_unless(member, 404)?;

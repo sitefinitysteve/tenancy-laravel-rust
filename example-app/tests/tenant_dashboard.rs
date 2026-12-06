@@ -1,54 +1,10 @@
-use app::models::{Project, Tenant, User};
-use laravel::model::create;
+mod common;
+
+use app::models::{Project, User};
+use common::{names, world};
+use laravel::model::update;
+use tenancy::Synced;
 use tenancy::testing::prelude::*;
-
-struct World {
-    acme: Tenant,
-    globex: Tenant,
-    initech: Tenant,
-    /// A member of Acme and Globex, and not of Initech.
-    user: User,
-}
-
-async fn world() -> laravel::Result<World> {
-    let mut tenants = Vec::new();
-    for (slug, name) in [("acme", "Acme"), ("globex", "Globex"), ("initech", "Initech")] {
-        let tenant = create!(Tenant { slug: slug, name: name }).await?;
-        tenant.create_database().await?;
-        tenants.push(tenant);
-    }
-    let [acme, globex, initech] = <[Tenant; 3]>::try_from(tenants).ok().unwrap();
-
-    acme.run(async { create!(Project { name: "Rocket skates" }).await })
-        .await?;
-    globex
-        .run(async {
-            create!(Project {
-                name: "Doomsday device"
-            })
-            .await
-        })
-        .await?;
-    initech
-        .run(async { create!(Project { name: "TPS reports" }).await })
-        .await?;
-
-    let user = User::factory().create().await?;
-    user.tenants().attach([&acme, &globex]).await?;
-
-    Ok(World {
-        acme,
-        globex,
-        initech,
-        user,
-    })
-}
-
-async fn names(tenant: &Tenant) -> laravel::Result<Vec<String>> {
-    let projects = tenant.run(async { Project::query().get().await }).await?;
-
-    Ok(projects.into_iter().map(|project| project.name).collect())
-}
 
 #[laravel::test]
 async fn a_tenants_dashboard_shows_only_its_own_projects(app: Application) -> laravel::Result<()> {
@@ -62,6 +18,7 @@ async fn a_tenants_dashboard_shows_only_its_own_projects(app: Application) -> la
         .equals("tenant.slug", "acme")
         .has_count("projects", 1)
         .equals("projects.0.name", "Rocket skates")
+        .equals("projects.0.member.name", "Wile E. Coyote")
         .satisfies("database", |database: String| database.contains("acme"));
 
     app.get("/globex/dashboard")
@@ -214,6 +171,74 @@ async fn a_user_without_tenants_is_told_so(app: Application) -> laravel::Result<
         .assert_inertia()
         .component("no-tenants")
         .has_count("tenants", 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenants_dashboard_shows_only_its_own_team(app: Application) -> laravel::Result<()> {
+    let world = world().await?;
+    world.peter.attach(&world.acme).await?;
+
+    app.get("/acme/dashboard")
+        .acting_as(&world.user)
+        .await
+        .assert_inertia()
+        .has_count("members", 2)
+        .equals("members.0.name", "Peter Gibbons")
+        .equals("members.1.name", "Wile E. Coyote");
+    app.get("/globex/dashboard")
+        .acting_as(&world.user)
+        .await
+        .assert_inertia()
+        .has_count("members", 1)
+        .equals("members.0.name", "Wile E. Coyote");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_new_project_is_credited_to_its_tenants_copy_of_the_user(app: Application) -> laravel::Result<()> {
+    let world = world().await?;
+
+    app.post("/globex/projects")
+        .acting_as(&world.user)
+        .from("/globex/dashboard")
+        .form([("name", "Hammock district")])
+        .await
+        .assert_redirect_to("/globex/dashboard");
+
+    // Globex's member IDs are its own: the project points at Globex's row for the user.
+    let (project, member) = world
+        .globex
+        .run(async {
+            let project = Project::query().order_by(Project::id.desc()).first_or_fail().await?;
+            let member = common::member(&world.user).await?;
+            Ok::<_, laravel::Error>((project, member))
+        })
+        .await?;
+    assert_eq!(project.member_id, member.map(|member| member.id));
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_current_tenant_arrives_with_its_creator_loaded(app: Application) -> laravel::Result<()> {
+    let mut world = world().await?;
+    update!(world.acme { creator_id: world.peter.id }).await?;
+
+    // Read from the central database with the tenant, by `find_with`, though the rest of the page
+    // reads Acme's database.
+    app.get("/acme/dashboard")
+        .acting_as(&world.user)
+        .await
+        .assert_inertia()
+        .equals("tenant.creator.name", "Peter Gibbons");
+    app.get("/globex/dashboard")
+        .acting_as(&world.user)
+        .await
+        .assert_inertia()
+        .equals("tenant.creator", serde_json::Value::Null);
 
     Ok(())
 }

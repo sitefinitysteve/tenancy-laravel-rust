@@ -2,6 +2,8 @@
 
 This is a full-stack Laravel for Rust application with an Inertia + React + TypeScript + Tailwind frontend.
 
+It's the example app for the `tenancy` package in the parent directory, so **think about tenant data leaks on every change**. Keep each tenant's data in its tenant's database, reach central data only through `tenancy::central(..)` or central models, and ask of every handler, job, query, cache key, session value and file path whether it could show one tenant another's data. If it could, fix it before anything else.
+
 ## Project Layout
 
 - `src/app.rs` — Application configuration (`Application::configure()`), migrations, auth, routing, and middleware.

@@ -639,3 +639,55 @@ async fn syncing_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_deleted_tenants_late_write_never_reaches_the_next_owner_of_its_key()
+-> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let first = tenant("acme").await?;
+
+        // Work of the first `acme`'s, in a transaction, that writes while its tenant is being
+        // deleted and commits after.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let late = first.run(async {
+            db::transaction(async |_| {
+                create!(Project { name: "Late" }).await?;
+                let _ = started.send(());
+                let _ = finished.await;
+
+                Ok(())
+            })
+            .await
+        });
+        let deleted = async {
+            let _ = waiting.await;
+            let dropped = first.drop_database();
+            let released = async {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                let _ = finish.send(());
+            };
+            let (dropped, ()) = futures_util::join!(dropped, released);
+
+            dropped
+        };
+        let (late, deleted) = futures_util::join!(late, deleted);
+        deleted?;
+        let _ = late;
+        Tenant::query().delete().await?;
+
+        // The key is given to a new customer, who starts with nothing.
+        let second = tenant("acme").await?;
+        assert_ne!(first.id, second.id);
+        assert!(second.run(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}

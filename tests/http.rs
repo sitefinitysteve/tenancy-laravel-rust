@@ -337,11 +337,11 @@ async fn a_cache_key_names_the_tenant(app: Application) -> laravel::Result<()> {
     assert_eq!(tenancy::redis::key("visits"), "visits");
     assert_eq!(
         acme.run(async { tenancy::redis::key("visits") }).await,
-        "tenant:acme:visits"
+        format!("tenant:acme:{}:visits", acme.id)
     );
     assert_eq!(
         acme.run(async { tenancy::cache::key("report") }).await,
-        "tenant:acme:report"
+        format!("tenant:acme:{}:report", acme.id)
     );
 
     Ok(())
@@ -353,10 +353,17 @@ async fn a_broadcast_channel_names_the_tenant(app: Application) -> laravel::Resu
     let acme = tenant("acme").await?;
 
     assert_eq!(tenancy::broadcast::channel("orders"), "orders");
+    assert_eq!(tenancy::broadcast::prefix(), "");
     assert_eq!(
         acme.run(async { tenancy::broadcast::channel("orders.42") })
             .await,
-        "acme.orders.42"
+        format!("acme@{}.orders.42", acme.id)
+    );
+    assert_eq!(
+        acme.run(async { format!("{}orders", tenancy::broadcast::prefix()) })
+            .await,
+        acme.run(async { tenancy::broadcast::channel("orders") })
+            .await
     );
 
     Ok(())
@@ -373,24 +380,27 @@ async fn a_tenants_channel_can_be_joined_only_from_that_tenant() -> laravel::Res
     app.scope(async || {
         app.command("migrate --force").await.assert_successful();
         let acme = tenant("acme").await?;
-        tenant("globex").await?;
+        let globex = tenant("globex").await?;
         let join = |channel: &str| {
             app.post("/broadcasting/auth")
                 .header("sec-fetch-site", "same-origin")
                 .form([("socket_id", "1234.5678"), ("channel_name", channel)])
         };
 
-        join("private-acme.orders")
+        let acme_orders = format!("private-acme@{}.orders", acme.id);
+        join(&acme_orders).for_tenant(&acme).await.assert_ok();
+        // Another tenant's channel, from acme's domain.
+        join(&format!("private-globex@{}.orders", globex.id))
             .for_tenant(&acme)
             .await
-            .assert_ok();
-        // Another tenant's channel, from acme's domain.
-        join("private-globex.orders")
+            .assert_forbidden();
+        // A tenant's channel named by its key alone, as a deleted tenant with the key had it too.
+        join("private-acme.orders")
             .for_tenant(&acme)
             .await
             .assert_forbidden();
         // A tenant's channel, from a central domain.
-        join("private-acme.orders").await.assert_forbidden();
+        join(&acme_orders).await.assert_forbidden();
         // A handler whose pattern has no tenant to check.
         join("private-orders")
             .for_tenant(&acme)
@@ -432,7 +442,7 @@ async fn a_tenant_knows_its_urls_and_its_files(app: Application) -> laravel::Res
     assert_eq!(
         acme.run(async { tenancy::storage::path("/logo.png") })
             .await,
-        "tenants/acme/logo.png"
+        format!("tenants/acme/{}/logo.png", acme.id)
     );
 
     Ok(())
@@ -707,4 +717,39 @@ async fn a_sign_up_form_can_check_a_key() -> laravel::Result<()> {
     assert!(invalid("acme.example").await);
 
     Ok(())
+}
+
+#[laravel::test]
+async fn a_lookup_that_finishes_after_its_tenant_is_deleted_isnt_remembered() -> laravel::Result<()>
+{
+    let app = common::configure_with([("TENANCY_LOOKUP_CACHE", "60")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        // A request has read `acme` from the central database, and is still on its way when the
+        // tenant is deleted.
+        let (reached, release) = common::hold_next_lookup();
+        let request = app.get("/whoami").header("host", "acme.test");
+        let deleted = async {
+            let _ = reached.await;
+            acme.drop_database().await?;
+            Tenant::query().delete().await?;
+            let _ = release.send(());
+
+            Ok::<_, laravel::Error>(())
+        };
+        let (_, deleted) = futures_util::join!(request.into_future(), deleted);
+        deleted?;
+
+        // The next request isn't answered from what that lookup found.
+        app.get("/whoami")
+            .header("host", "acme.test")
+            .await
+            .assert_not_found();
+
+        Ok(())
+    })
+    .await
 }

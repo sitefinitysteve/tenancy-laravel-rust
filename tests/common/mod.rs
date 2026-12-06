@@ -51,6 +51,30 @@ pub struct Domain {
     pub updated_at: Timestamp,
 }
 
+/// The next domain lookup says it has read the tenant on the first channel, then waits on the
+/// second before it answers, so a test can change things while a lookup is under way.
+pub static LOOKUP_GATE: std::sync::Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+> = std::sync::Mutex::new(None);
+
+/// Holds the next domain lookup once it has read its tenant. Wait on the first receiver for it to
+/// get there, and send on the sender to let it go on.
+pub fn hold_next_lookup() -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (reached, waiting) = tokio::sync::oneshot::channel();
+    let (release, released) = tokio::sync::oneshot::channel();
+    *LOOKUP_GATE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, released));
+
+    (waiting, release)
+}
+
 /// Where the tenant named `remote` keeps its database: another directory, or the test server.
 pub fn remote_server() -> String {
     static DIRECTORY: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -79,10 +103,26 @@ impl Tenantable for Tenant {
 
     /// The tenant named `acme` also answers at `acme.test`.
     async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
-        match domain.strip_suffix(".test") {
-            Some(slug) => Tenant::query().filter(Tenant::slug.eq(slug)).first().await,
-            None => Ok(None),
+        let tenant = match domain.strip_suffix(".test") {
+            Some(slug) => {
+                Tenant::query()
+                    .filter(Tenant::slug.eq(slug))
+                    .first()
+                    .await?
+            }
+            None => None,
+        };
+        // A test can hold a lookup here, after the tenant is read and before it's used.
+        let gate = LOOKUP_GATE
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some((reached, release)) = gate {
+            let _ = reached.send(());
+            let _ = release.await;
         }
+
+        Ok(tenant)
     }
 }
 
@@ -233,11 +273,31 @@ pub async fn names() -> laravel::Result<Vec<String>> {
 }
 
 /// The tenant the caller runs as, and the connection its queries go to.
+///
+/// Each pool a tenant opens has a name of its own, `tenant_<key>#<n>`. The number is left off, so
+/// tests can say which tenant's connection it is.
 pub fn here() -> (Option<String>, String) {
-    (
-        tenancy::key(),
-        laravel::db::manager().default_connection_name(),
-    )
+    let connection = laravel::db::manager().default_connection_name();
+    let connection = match connection.split_once('#') {
+        Some((tenant, _)) => tenant.to_owned(),
+        None => connection,
+    };
+
+    (tenancy::key(), connection)
+}
+
+/// The name of the connection the tenant `slug` has open now.
+///
+/// # Panics
+///
+/// Panics when the tenant has no connection open.
+pub fn connection(slug: &str) -> String {
+    let prefix = format!("tenant_{slug}#");
+    laravel::db::manager()
+        .connection_names()
+        .into_iter()
+        .find(|name| name.starts_with(&prefix))
+        .unwrap_or_else(|| panic!("`{slug}` has no connection open"))
 }
 
 /// A global middleware the application put ahead of every other, so it runs around the middleware

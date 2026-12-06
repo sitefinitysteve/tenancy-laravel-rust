@@ -35,7 +35,7 @@ Dispatch the job normally. When dispatched inside a tenant request or `tenant.ru
 
 With [strict mode](/guide/central#strict-mode) enabled, any job without `TenantAware` fails instead of silently running against the central database.
 
-The worker reloads the tenant from the central database on every attempt. If the tenant has been deleted, the job fails rather than running without a tenant. The job also stores the tenant's primary key alongside its tenant key, so if a deleted tenant's key is later reused by a new tenant, the old job still fails instead of running under the wrong tenant.
+The worker reloads the tenant from the central database on every attempt. If the tenant has been deleted, the job fails rather than running without a tenant. The job also stores the tenant's primary key alongside its tenant key, so if a deleted tenant's key is later reused by a new tenant, the old job still fails instead of running under the wrong tenant. A job that names a tenant's key without its primary key, as a forged or damaged payload would, doesn't run at all.
 
 ::: danger A job without `TenantAware` runs on your central database
 Laravel Rust does not yet let packages register global job middleware, so you must add `TenantAware` yourself. Without it, a job that touches tenant data queries the central database instead, silently succeeding if a table with the same name exists there.

@@ -185,7 +185,7 @@ async fn another_connection_inside_a_tenant_is_still_the_tenant(
         .run(async {
             // Work an application sends to another connection still belongs to the tenant, and
             // `run` brings it back to the tenant's own database.
-            db::using_connection("tenant_globex", async {
+            db::using_connection(common::connection("globex"), async {
                 (tenancy::key(), acme.run(async { here() }).await)
             })
             .await
@@ -828,7 +828,11 @@ async fn central_leaves_the_tenant_behind_from_anywhere(app: Application) -> lar
     })
     .await?;
     // On another tenant's connection by hand, `central` still means central.
-    let place = db::using_connection("tenant_globex", tenancy::central(async { here() })).await;
+    let place = db::using_connection(
+        common::connection("globex"),
+        tenancy::central(async { here() }),
+    )
+    .await;
     drop(globex);
 
     assert_eq!(place, central());
@@ -956,9 +960,9 @@ async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> l
     app.command("migrate --force").await.assert_successful();
     let mut twin = tenant("twin").await?;
     let mut lodger = tenant("lodger").await?;
-    // Named after this run's databases, so they're cleaned up with them.
-    let ours = twin.run(database_name()).await?;
-    let (mirror, spare) = (format!("{ours}_mirror"), format!("{ours}_spare"));
+    // In a test, the package gives each stored name the test's own prefix, so they're cleaned up
+    // with the run's other databases.
+    let (mirror, spare) = ("mirror".to_owned(), "spare".to_owned());
     // What marks a database as the central one, or a copy of it, is a tenants table. This one
     // has no rows and few of the columns, as a backup from long ago would: nothing in it says
     // which tenants exist now.
@@ -999,7 +1003,7 @@ async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> l
     {
         // A copy whose tables are in a schema of their own, as with `TENANCY_CENTRAL_SCHEMA`:
         // a query with no schema in front of it wouldn't find them.
-        let tucked = format!("{ours}_tucked");
+        let tucked = "tucked".to_owned();
         leave_behind(
             "tucker",
             &tucked,
@@ -1046,7 +1050,7 @@ async fn a_database_that_becomes_a_copy_of_the_central_one_is_refused_when_its_n
 
         // It runs again once its database is its own.
         tenancy::central(async {
-            let pool = db::connection("tenant_acme")?;
+            let pool = db::connection(&common::connection("acme"))?;
             pool.query("DROP TABLE tenants").statement().await
         })
         .await?;
@@ -1092,9 +1096,9 @@ async fn a_tenant_whose_database_cant_be_checked_doesnt_run(
 async fn no_two_tenants_can_share_a_database(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let initech = tenant("initech").await?;
-    let theirs = initech.run(database_name()).await?;
-    // Named after this run's databases, so it's cleaned up with them.
-    let shared = format!("{theirs}_shared");
+    // In a test, the package gives a stored name the test's own prefix, so it's cleaned up with
+    // the run's other databases.
+    let shared = "shared".to_owned();
     let acme = create!(Tenant {
         slug: "acme",
         name: "Acme",
@@ -1116,11 +1120,11 @@ async fn no_two_tenants_can_share_a_database(app: Application) -> laravel::Resul
     assert!(globex.try_run(async {}).await.is_err());
     assert!(globex.drop_database().await.is_err());
 
-    // Given the database another tenant has by its key.
+    // Given the database another tenant has by its key, under the name the key gives it.
     let hooli = create!(Tenant {
         slug: "hooli",
         name: "Hooli",
-        database: Some(theirs)
+        database: Some("tenant_initech".to_owned())
     })
     .await?;
     assert!(hooli.create_database().await.is_err());
@@ -1142,6 +1146,51 @@ async fn no_two_tenants_can_share_a_database(app: Application) -> laravel::Resul
     // Neither tenant's data was touched.
     assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
     assert!(initech.run(names_of()).await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn two_tests_that_store_the_same_database_name_dont_share_a_database() -> laravel::Result<()>
+{
+    // Two applications, as two of an application's tests are, whose tenants both keep the name
+    // `ledger` in their column.
+    let mut databases = Vec::new();
+    for product in ["Rocket", "Anvil"] {
+        let app = common::create();
+        let (database, seen) = app
+            .scope(async || {
+                app.command("migrate --force").await.assert_successful();
+                let acme = create!(Tenant {
+                    slug: "acme",
+                    name: "Acme",
+                    database: Some("ledger".to_owned())
+                })
+                .await?;
+                acme.create_database().await?;
+                acme.run(async { create!(Project { name: product }).await })
+                    .await?;
+
+                Ok::<_, laravel::Error>((
+                    acme.run(database_name()).await?,
+                    acme.run(names_of()).await?,
+                ))
+            })
+            .await?;
+
+        // The second test doesn't find what the first one left.
+        assert_eq!(seen, [product]);
+        databases.push(database);
+    }
+
+    // Each has the name its test gave it, which a later run cleans up like any tenant's.
+    assert_ne!(databases[0], databases[1]);
+    for database in &databases {
+        assert!(
+            database.starts_with("tenant_test_") && database.ends_with("-ledger"),
+            "{database}"
+        );
+    }
 
     Ok(())
 }
@@ -1328,6 +1377,7 @@ async fn only_so_many_tenants_keep_a_connection_open() -> laravel::Result<()> {
                 .connection_names()
                 .into_iter()
                 .filter(|name| name.starts_with("tenant_"))
+                .filter_map(|name| name.split_once('#').map(|(tenant, _)| tenant.to_owned()))
                 .collect::<Vec<_>>()
         };
         let acme = tenant("acme").await?;
@@ -1551,11 +1601,12 @@ async fn a_twin_that_names_a_role_it_didnt_make_stops_the_first_tenant_too() -> 
         let theirs = format!("{prefix}reporting");
         execute(format!("create role \"{theirs}\" login")).await?;
         execute("ALTER TABLE tenants DROP CONSTRAINT tenants_slug_unique").await?;
-        // A second row with `acme`'s key, naming a role that can sign in.
+        // A second row with `acme`'s key, naming a role that can sign in: in this test,
+        // `tenant_reporting` is the schema, and so the role, `theirs`.
         let twin = create!(Tenant {
             slug: "acme",
             name: "Twin",
-            database: Some(theirs.clone())
+            database: Some("tenant_reporting".to_owned())
         })
         .await?;
 
@@ -1590,10 +1641,11 @@ async fn a_tenant_cant_become_a_role_it_didnt_make() -> laravel::Result<()> {
         // A role that isn't the package's, in the package's namespace: it can sign in.
         let theirs = format!("{prefix}reporting");
         execute(format!("create role \"{theirs}\" login")).await?;
+        // In this test, `tenant_reporting` is the schema, and so the role, `theirs`.
         let insider = create!(Tenant {
             slug: "insider",
             name: theirs.to_string(),
-            database: Some(theirs.to_string())
+            database: Some("tenant_reporting".to_owned())
         })
         .await?;
         // Its connection would become the role, which it mustn't, even without its schema made.
@@ -1690,6 +1742,46 @@ async fn a_schema_on_the_search_path_cant_be_a_tenants() -> laravel::Result<()> 
         )
         .await?;
         assert_eq!(schemas, "1");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_renamed_tenant_keeps_its_data_in_a_test_that_refreshes_the_database()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    let app = common::configure_refreshed();
+
+    // A tenant whose database is named in its column, as a pending tenant's is, keeps it when
+    // its key changes. Each pool of a refreshed test is a transaction that never commits, so a
+    // new pool for the new key wouldn't see the tables and rows the old one wrote.
+    app.scope(async || {
+        let mut acme = create!(Tenant {
+            slug: "acme",
+            name: "Acme",
+            database: Some("ledger".to_owned())
+        })
+        .await?;
+        acme.create_database().await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        update!(acme { slug: "acme-corp" }).await?;
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+
+        // A new tenant that takes the old key gets a database of its own, not the renamed one's.
+        let newcomer = tenant("acme").await?;
+        assert!(newcomer.run(names()).await?.is_empty());
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
 
         Ok(())
     })
@@ -2245,6 +2337,196 @@ async fn a_tenant_finds_only_its_own_workflow_runs() -> laravel::Result<()> {
                 .await,
             "decision"
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn work_still_running_when_its_tenant_is_deleted_never_reaches_the_next_owner_of_the_key(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let first = tenant("acme").await?;
+    first
+        .run(async { create!(Project { name: "Old" }).await })
+        .await?;
+
+    // Work bound to the first `acme` that's still running, as a slow job or a streamed export
+    // would be, when the tenant is deleted.
+    let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+    let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+    #[allow(clippy::async_yields_async)]
+    let straggler = first.run(async {
+        laravel::task::spawn(async {
+            let _ = started.send(());
+            let _ = finished.await;
+
+            let names = names().await;
+            let current = Tenant::current().await.map(|tenant| tenant.map(|t| t.id));
+
+            (names, current)
+        })
+    });
+    let straggler = straggler.await;
+    let _ = waiting.await;
+
+    // The tenant is deleted, and its key is given to a new customer, whose connection opens.
+    first.drop_database().await?;
+    Tenant::query().delete().await?;
+    let second = tenant("acme").await?;
+    assert_ne!(first.id, second.id);
+    second
+        .run(async { create!(Project { name: "Secret" }).await })
+        .await?;
+
+    let _ = finish.send(());
+    let (names, current) = straggler.await.expect("no panic");
+
+    // The first tenant's work fails: it never reads the second tenant's data, or takes the
+    // second tenant for its own.
+    assert!(names.is_err(), "{names:?}");
+    assert!(current.is_err(), "{current:?}");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn work_that_names_a_tenant_without_its_primary_key_isnt_taken_for_central(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("acme").await?;
+
+    // Work that carries a tenant's key and not its primary key, as a forged or damaged job
+    // would. It's neither that tenant's nor central, so it gets no central token.
+    laravel::context::add_hidden("tenancy.tenant", "acme");
+    let token = std::panic::catch_unwind(|| tenancy::workflow::token("decision"));
+
+    assert!(token.is_err(), "it was given the token {token:?}");
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenant_isnt_dropped_while_its_work_still_holds_its_database() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_DROP_WAIT", "1")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // Work as `acme` with a transaction open, that goes on past the wait.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let busy = acme.run(async {
+            db::transaction(async |_| {
+                create!(Project { name: "Busy" }).await?;
+                let _ = started.send(());
+                let _ = finished.await;
+
+                Ok(())
+            })
+            .await
+        });
+        let dropped = async {
+            let _ = waiting.await;
+            let first = acme.drop_database().await;
+            let _ = finish.send(());
+
+            first
+        };
+        let (busy, first) = futures_util::join!(busy, dropped);
+
+        // The drop gave up, and left the database as it was.
+        let error = first.expect_err("the drop waits for the work, and gives up");
+        assert!(
+            format!("{error:#}").contains("TENANCY_DROP_WAIT"),
+            "{error:#}"
+        );
+        busy?;
+        assert_eq!(acme.run(names()).await?, ["Rocket", "Busy"]);
+
+        // With the work done, it goes ahead.
+        acme.drop_database().await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_given_a_deleted_tenants_key_inherits_nothing_left_under_its_names()
+-> laravel::Result<()> {
+    // A cache store, a disk, and a broadcast server that every tenant shares.
+    let app = common::configure_with([
+        ("CACHE_STORE", "memory"),
+        ("BROADCAST_CONNECTION", "reverb"),
+        ("REVERB_APP_ID", "1"),
+        ("REVERB_APP_KEY", "key"),
+        ("REVERB_APP_SECRET", "secret"),
+    ]);
+    app.scope(async || {
+        let _disk = laravel::storage::manager().fake("local")?;
+        app.command("migrate --force").await.assert_successful();
+        let first = tenant("acme").await?;
+
+        // The first `acme` leaves things behind: a cache entry, a file, and a spent throttle.
+        first
+            .run(async {
+                laravel::cache::put(&tenancy::cache::key("report"), "Old", 1.hours()).await?;
+                laravel::storage::put(&tenancy::storage::path("invoice.pdf"), "Old").await
+            })
+            .await?;
+        for _ in 0..2 {
+            app.get("/throttled").for_tenant(&first).await.assert_ok();
+        }
+        let old_names = first
+            .run(async {
+                (
+                    tenancy::redis::key("visits"),
+                    tenancy::broadcast::channel("orders"),
+                )
+            })
+            .await;
+
+        // The tenant is deleted, and its key given to a new customer.
+        first.drop_database().await?;
+        Tenant::query().delete().await?;
+        let second = tenant("acme").await?;
+        assert_ne!(first.id, second.id);
+
+        let (report, invoice, new_names) = second
+            .run(async {
+                Ok::<_, laravel::Error>((
+                    laravel::cache::get::<String>(&tenancy::cache::key("report")).await?,
+                    laravel::storage::exists(&tenancy::storage::path("invoice.pdf")).await?,
+                    (
+                        tenancy::redis::key("visits"),
+                        tenancy::broadcast::channel("orders"),
+                    ),
+                ))
+            })
+            .await?;
+        assert_eq!(report, None);
+        assert!(!invoice);
+        assert_ne!(old_names.0, new_names.0);
+        assert_ne!(old_names.1, new_names.1);
+        // The first tenant's requests don't count against the second's.
+        app.get("/throttled").for_tenant(&second).await.assert_ok();
+        // Nor can a page left open on the first tenant's channel be authorized to listen on.
+        app.post("/broadcasting/auth")
+            .header("sec-fetch-site", "same-origin")
+            .form([
+                ("socket_id", "1234.5678"),
+                ("channel_name", &format!("private-{}", old_names.1)),
+            ])
+            .for_tenant(&second)
+            .await
+            .assert_forbidden();
 
         Ok(())
     })

@@ -67,6 +67,14 @@ pub struct TenancyConfig {
     #[env("TENANCY_CHECK_INTERVAL", seconds, default = 60)]
     pub check_interval: ExactDuration,
 
+    /// How long `drop_database` waits for work that's still using the tenant's database, such as
+    /// a transaction or a streamed export, read from `TENANCY_DROP_WAIT` in seconds. Half a
+    /// minute by default. The tenant's connection pool is closed first, so no new work starts on
+    /// it, and nothing is deleted until the work under way has finished. Past the wait, the
+    /// database is left as it is and `drop_database` returns an error: try again later.
+    #[env("TENANCY_DROP_WAIT", seconds, default = 30)]
+    pub drop_wait: ExactDuration,
+
     /// The hosts that serve the central application. Without any, the host of `APP_URL` is the
     /// only central host.
     #[env("TENANCY_CENTRAL_DOMAINS", separator = ",")]

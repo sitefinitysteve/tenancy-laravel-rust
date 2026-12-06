@@ -60,11 +60,42 @@ app.command("tenants:migrate").await.assert_successful();
 Laravel's `refresh_database` gives each test its own copy of your central database and rolls back changes afterward. Because tenant databases are created dynamically during a test, the package manages their lifecycle automatically in the `testing` environment:
 
 - Each test gets a unique prefix for its tenant databases (such as `tenant_test_4821_3_acme`). Two parallel tests that both create an `acme` tenant never collide.
+- A database name kept in a [column](/guide/tenants#the-tenants-database) gets the test's prefix too, so two tests that both store `ledger` never share a database either.
 - When a test run creates its first tenant database, it cleans up any databases left behind by previous finished runs.
 
 No manual setup or teardown is needed. Databases from the most recent run remain on disk until the next run, which is handy if you want to inspect what a failing test wrote.
 
 Your test database user needs permission to create and drop databases, just as it does for `refresh_database`.
+
+### Database names kept in a column
+
+Store the name in the column the way you would in production. The package translates it for the test, and leaves the column as you wrote it:
+
+| The column holds | In production | In a test |
+| --- | --- | --- |
+| `NULL` (key `acme`) | `tenant_acme` | `tenant_test_4821_3_acme` |
+| `tenant_acme` | `tenant_acme` | `tenant_test_4821_3_acme` |
+| `ledger` | `ledger` | `tenant_test_4821_3-ledger` |
+
+A stored name that starts with `TENANCY_DATABASE_PREFIX` has that prefix swapped for the test's. Any other name follows the test's prefix and a `-`. Two tenants therefore share a database in a test exactly when they would in production, and a tenant that would share one is [refused](/guide/isolation) in both. The names production refuses are refused in a test too: your central database's name, a system database such as `postgres`, and with schemas, `public` and the schemas of `TENANCY_SEARCH_PATH`.
+
+Three things follow:
+
+- Don't assert that a tenant's database has the name in its column. In a test, `current_database()` returns the translated name.
+- Don't store a name you read back from a tenant's connection. It already has the test's prefix, and it would be given another.
+- The translated name is longer than the stored one, and must still fit in 63 characters. Keep the names your tests store short. The same is true of long tenant keys.
+
+This makes a tenant whose key changes safe to test. A [pending tenant](/guide/tenants#pending-tenants) that keeps its database name in a column can be given the customer's key when it is claimed:
+
+```rust
+let mut tenant = Tenant::pull_pending().await?.expect("a pending tenant");
+update!(tenant { slug: "hooli" }).await?;
+
+// Still the database that was built for it.
+tenant.run(async { /* .. */ }).await?;
+```
+
+A renamed tenant keeps the connection it already had, as long as its database and server stay the same. Under `refresh_database` that matters: each tenant connection is a transaction that never commits, so a new one wouldn't see the tables and rows the tenant wrote before it was renamed. A tenant that later takes the old key gets a connection of its own.
 
 On MySQL, `CREATE TABLE` implicitly commits any open transaction, which would normally break `refresh_database` (since `refresh_database` wraps each test in a transaction). The package runs tenant migrations on a separate connection on MySQL so `create_database()` works inside `refresh_database` tests: the tables stay for the duration of the test, while row changes still roll back.
 

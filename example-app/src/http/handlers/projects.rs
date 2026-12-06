@@ -1,11 +1,12 @@
+use laravel::auth::Authenticated;
 use laravel::inertia;
 use laravel::model::create;
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::models::Project;
+use crate::models::{Member, Project, User};
 
-#[laravel::input(fills = Project)]
+#[laravel::input]
 #[validate(authenticated)]
 pub struct NewProject {
     #[validate(required, max_length(255))]
@@ -16,8 +17,17 @@ pub async fn index() -> laravel::Result<Json<Vec<Project>>> {
     Ok(Json(Project::query().get().await?))
 }
 
-pub async fn store(Valid(input): Valid<NewProject>) -> laravel::Result<Redirect> {
-    let project = create!(Project { ..input }).await?;
+/// Adds a project, credited to the signed-in user's member row in this tenant.
+pub async fn store(
+    Authenticated(user): Authenticated<User>,
+    Valid(input): Valid<NewProject>,
+) -> laravel::Result<Redirect> {
+    let member = Member::query().filter(Member::user_id.eq(user.id)).first().await?;
+    let project = create!(Project {
+        name: &input.name,
+        member_id: member.map(|member| member.id),
+    })
+    .await?;
 
     inertia::flash(
         "toast",

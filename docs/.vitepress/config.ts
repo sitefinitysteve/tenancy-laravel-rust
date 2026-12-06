@@ -26,7 +26,7 @@ export default defineConfig({
         items: [
           { text: 'Introduction', link: '/' },
           { text: 'Installation', link: '/guide/installation' },
-          { text: 'Upgrading to 0.12', link: '/guide/upgrade' },
+          { text: 'Upgrading', link: '/guide/upgrade' },
         ],
       },
       {
@@ -37,6 +37,7 @@ export default defineConfig({
           { text: 'Running code as a tenant', link: '/guide/running-as-a-tenant' },
           { text: 'The central application', link: '/guide/central' },
           { text: 'How tenants are kept apart', link: '/guide/isolation' },
+          { text: 'The tests behind each guarantee', link: '/guide/proof' },
           { text: 'Design decisions', link: '/guide/design' },
           { text: 'User impersonation', link: '/guide/impersonation' },
         ],

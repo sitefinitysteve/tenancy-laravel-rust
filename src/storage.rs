@@ -16,16 +16,18 @@ use crate::scope;
 /// storage::put(&tenancy::storage::path("logo.png"), bytes).await?;
 /// ```
 ///
-/// Inside the `acme` tenant, the path is `tenants/acme/logo.png`.
+/// Inside the `acme` tenant whose primary key is `7`, the path is `tenants/acme/7/logo.png`. The
+/// primary key keeps a later tenant given the key `acme` out of the files the first one left.
 ///
 /// # Panics
 ///
 /// Panics outside the application, such as in a task spawned with `tokio::spawn`, where there's
-/// no telling which tenant the work belongs to.
+/// no telling which tenant the work belongs to, and when the tenant's primary key has anything
+/// but ASCII letters, digits, `-`, and `_` in it.
 #[must_use]
 pub fn path(path: &str) -> String {
-    match scope::key_in("tenancy::storage::path()") {
-        Some(tenant) => format!("tenants/{tenant}/{}", path.trim_start_matches('/')),
+    match scope::tenant_in("tenancy::storage::path()") {
+        Some((tenant, id)) => format!("tenants/{tenant}/{id}/{}", path.trim_start_matches('/')),
         None => path.to_owned(),
     }
 }
@@ -47,7 +49,7 @@ pub struct Asset {
 ///
 /// Name the wildcard `path`. It may sit inside a `/{tenant}` prefix too.
 ///
-/// On `acme`'s domain, `/tenancy/assets/logo.png` is `tenants/acme/public/logo.png`, which
+/// On `acme`'s domain, `/tenancy/assets/logo.png` is `tenants/acme/7/public/logo.png`, which
 /// `path("public/logo.png")` names. Only that folder is served: the tenant's other files, such as
 /// its invoices, aren't anyone's to download by guessing their names. A request on a central
 /// domain gets a `404`, as does a path that tries to leave the folder.

@@ -2,7 +2,7 @@ use laravel::inertia::{self, Props, props};
 use laravel::prelude::*;
 use serde_json::json;
 
-use crate::models::{Tenant, User};
+use crate::models::User;
 
 pub struct HandleInertiaRequests;
 
@@ -11,7 +11,7 @@ impl inertia::Middleware for HandleInertiaRequests {
         let user: Option<User> = request.user().await?;
         // Only the user's own tenants, for the picker in the sidebar.
         let tenants = match &user {
-            Some(user) => user.tenants().query().order_by(Tenant::name).get().await?,
+            Some(user) => user.tenants().await?,
             None => Vec::new(),
         };
         let session = request.session().ok();

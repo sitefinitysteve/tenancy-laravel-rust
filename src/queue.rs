@@ -82,9 +82,16 @@ pub async fn as_tenant<T>(future: impl Future<Output = laravel::Result<T>>) -> l
     };
 
     // The key may belong to another tenant by now, when the one that dispatched this job was
-    // deleted and its key given away. The primary key tells them apart.
+    // deleted and its key given away. The primary key tells them apart, so a job without one
+    // can't be told apart either, and runs as no one.
     let dispatcher = laravel::context::get_hidden::<String>(scope::HIDDEN_ID);
-    if dispatcher.is_some_and(|dispatcher| dispatcher != tenant.id) {
+    let Some(dispatcher) = dispatcher else {
+        return Err(laravel::Error::msg(format!(
+            "this job or workflow run names the tenant `{key}` without its primary key, so it can't \
+                 be told from a later tenant with that key, and doesn't run"
+        )));
+    };
+    if dispatcher != tenant.id {
         return Err(laravel::Error::msg(format!(
             "the tenant `{key}` that dispatched this job or started this workflow run no longer exists: \
                  another tenant has its key now"

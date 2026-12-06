@@ -16,7 +16,7 @@ Keys may only contain lowercase letters, digits, `-`, and `_`, and can be at mos
 
 Keys must be unique. Give the key's column a unique index, as `table.string("slug").unique()` does. Two tenants with the same key would share one connection and one database, so the package [refuses to run either](/guide/isolation) while both exist.
 
-Never reuse a deleted tenant's key for a new tenant. The key names the tenant's database, storage folder, and cache prefix, so anything left behind would be exposed to the new tenant. The package does guard sessions, impersonation tokens, queued jobs, workflow runs, and `tenancy::queue::as_tenant` steps automatically by recording the tenant's primary key alongside its key, so they never carry over to a later tenant that reused the key.
+Avoid reusing a deleted tenant's key for a new tenant. If you do, wait until the old tenant's jobs and requests have finished in every process. The package guards sessions, impersonation tokens, queued jobs, workflow runs, `tenancy::queue::as_tenant` steps, and the names its cache, Redis, storage, broadcast, and throttle helpers build, by recording the tenant's primary key alongside its key, so none of them carry over to a later tenant that reused the key. Names you build from the key yourself aren't guarded.
 
 ### Validating keys at sign-up
 
@@ -80,6 +80,8 @@ The column can be a `String` or an `Option<String>`. A tenant whose column is `N
 
 Custom database names may only contain lowercase letters, digits, `-`, and `_`, can be at most 63 characters long, and cannot match your central database name.
 
+The name in the column is used exactly as it is stored. The one exception is your tests: in the `testing` environment each test adds a prefix of its own to it, the way it does to the default names, so two tests that store the same name never share a database. See [Tenant databases in tests](/guide/testing#tenant-databases-in-tests).
+
 Because the name lives in a column, the package can check it against your other tenants. A tenant whose database is already another tenant's, by that tenant's column or by its key, is refused before its connection is first used, and before its database is created or dropped. The same name is refused even when the two tenants are on different servers. Add a unique index on the column too, so the mistake is caught when the row is saved.
 
 A tenant's database also can't hold a table with the same name as your central tenants table. That table is how the package recognizes your central database, or a copy of it, behind a tenant's connection. See [How tenants are kept apart](/guide/isolation) for both checks, how often they are repeated (`TENANCY_CHECK_INTERVAL`), and what they don't catch.
@@ -111,6 +113,8 @@ acme.create_database().await?;   // creates the database and runs tenant migrati
 acme.migrate().await?;           // runs any pending tenant migrations
 acme.drop_database().await?;     // drops the database and all of its data
 ```
+
+`drop_database()` closes the tenant's connection pool first, so no new work starts on it, then waits for work that's still using the tenant's database, such as an open transaction or a streamed export, before it deletes anything. It waits up to `TENANCY_DROP_WAIT` seconds (default: `30`). If the work isn't done by then, nothing is dropped and `drop_database()` returns an error, so you can try again. That way a late write from a deleted tenant can't land in a database, schema, or set of rows that a new tenant later gets under the same key.
 
 `create_database()` is idempotent. If the database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
 
@@ -282,7 +286,7 @@ let tenant = match Tenant::pull_pending().await? {
 };
 ```
 
-`pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed, preventing sign-ups from receiving half-built databases. Keep the claimed tenant's key unchanged, since its database is already named after it.
+`pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed, preventing sign-ups from receiving half-built databases. Keep the claimed tenant's key unchanged, since its database is already named after it. To give it the customer's key instead, keep each tenant's database name in a [column](#the-tenants-database), set when the pending tenant is created: the name then stays the same when the key changes.
 
 `pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant and filters them with `is_pending()`. Any non-pending tenant returned by a custom `only_pending()` is skipped, so it is never handed out or deleted. Without `.pending_tenants()` on `TenancyServiceProvider`, `Tenant::pull_pending()`, `tenants:pending-create`, and `tenants:pending-clear` return an error telling you to add it.
 

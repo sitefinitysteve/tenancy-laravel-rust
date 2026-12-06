@@ -166,3 +166,22 @@ async fn a_workflow_store_that_would_follow_a_tenants_connection_stops_the_appli
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_job_that_names_a_tenant_without_its_primary_key_doesnt_run(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+
+    // A job that carries a tenant's key and not its primary key can't be told apart from one
+    // dispatched by an earlier tenant with that key, so it doesn't run as anyone.
+    laravel::context::add_hidden("tenancy.tenant", "acme");
+    let dispatched = common::RecordTenant.dispatch().await;
+
+    assert!(dispatched.is_err(), "{dispatched:?}");
+    assert!(acme.run(common::names()).await?.is_empty());
+    assert!(common::names().await?.is_empty());
+
+    Ok(())
+}

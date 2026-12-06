@@ -750,3 +750,33 @@ async fn a_copy_table_without_a_unique_link_is_refused(app: Application) -> lara
 
     Ok(())
 }
+
+/// Runs only on a server, where Laravel's `refresh_database` gives a test one connection.
+#[laravel::test]
+async fn syncing_works_in_a_test_that_refreshes_the_database() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    let app = common::configure_refreshed();
+
+    // A copy is written while its attachment is locked on the test's only central connection.
+    // It must not wait for a second one, which would never come.
+    app.scope(async || {
+        let acme = tenant("acme").await?;
+        let mut ada = account("Ada").await?;
+        ada.attach(&acme).await?;
+        assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
+
+        update!(ada {
+            name: "Ada Lovelace"
+        })
+        .await?;
+        assert_eq!(copies(&acme).await?, [copy("Ada Lovelace", "member")]);
+
+        ada.detach(&acme).await?;
+        assert!(copies(&acme).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}

@@ -2,12 +2,12 @@ use laravel::auth::Authenticated;
 use laravel::inertia::{self, props};
 use laravel::prelude::*;
 
-use crate::models::{Tenant, User};
+use crate::models::User;
 
 /// Sends the user to the dashboard of the tenant they last opened, or else their first tenant.
 #[laravel::auth::page(home)]
 pub async fn show(Authenticated(user): Authenticated<User>, session: Session) -> laravel::Result<Response> {
-    let tenants = user.tenants().query().order_by(Tenant::name).get().await?;
+    let tenants = user.tenants().await?;
     let last = session.get::<String>("tenant");
     let tenant = tenants
         .iter()

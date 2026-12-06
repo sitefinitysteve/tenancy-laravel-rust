@@ -1,10 +1,11 @@
-import { router, usePage } from '@inertiajs/react';
-import { Building2, Check, ChevronsUpDown } from 'lucide-react';
+import { Link, router, usePage } from '@inertiajs/react';
+import { Building2, Check, ChevronsUpDown, Plus } from 'lucide-react';
 import {
     DropdownMenu,
     DropdownMenuContent,
     DropdownMenuItem,
     DropdownMenuLabel,
+    DropdownMenuSeparator,
     DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { SidebarMenu, SidebarMenuButton, SidebarMenuItem } from '@/components/ui/sidebar';
@@ -45,7 +46,7 @@ export function TenantSwitcher() {
                             <div className="grid flex-1 text-left text-sm leading-tight">
                                 <span className="truncate font-semibold">{current?.name ?? 'No tenants'}</span>
                                 <span className="truncate text-xs text-muted-foreground">
-                                    {current ? `/${current.slug}` : 'Ask to be added to one'}
+                                    {current ? `/${current.slug}` : 'Create one to start'}
                                 </span>
                             </div>
                             <ChevronsUpDown className="ml-auto" />
@@ -72,6 +73,15 @@ export function TenantSwitcher() {
                                 {current?.id === tenant.id && <Check className="ml-auto size-4" />}
                             </DropdownMenuItem>
                         ))}
+                        <DropdownMenuSeparator />
+                        <DropdownMenuItem asChild className="cursor-pointer gap-2 p-2">
+                            <Link href="/workspaces/create" data-test="tenant-switcher-create">
+                                <div className="flex size-6 items-center justify-center rounded-sm border">
+                                    <Plus className="size-4" />
+                                </div>
+                                New workspace
+                            </Link>
+                        </DropdownMenuItem>
                     </DropdownMenuContent>
                 </DropdownMenu>
             </SidebarMenuItem>

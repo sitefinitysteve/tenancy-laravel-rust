@@ -280,6 +280,37 @@ When a copy is created, it gets the synced columns plus your tenant table's data
 
 `detach` works the same way: outside a transaction, a copy that can't be removed leaves the record attached.
 
+### Attaching in a seeder
+
+Laravel runs each `db:seed` in one transaction, so a record attached in a seeder gets its copy only once the seed commits. If your seed also writes rows that need the copies, such as a member's role or a project that points at a member, attach after the commit with `db::after_commit`. By then no transaction is open, so `attach` makes each copy before it returns:
+
+```rust
+use laravel::db::{self, seeder};
+use laravel::model::{create, update};
+use tenancy::Synced;
+use tenancy::prelude::*;
+
+#[seeder(default)]
+pub async fn database() -> laravel::Result<()> {
+    let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
+    acme.create_database().await?;
+    let ada = create!(User::factory() { name: "Ada" }).await?;
+
+    db::after_commit(async move || {
+        ada.attach(&acme).await?;
+
+        acme.run(async {
+            let mut member = Member::query().filter(Member::user_id.eq(ada.id)).first_or_fail().await?;
+            update!(member { role: "owner" }).await
+        })
+        .await
+    })
+    .await
+}
+```
+
+The [example app's seeder](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/example-app/database/seeders/mod.rs) does this for three tenants.
+
 To check one tenant, call `is_attached_to`:
 
 ```rust

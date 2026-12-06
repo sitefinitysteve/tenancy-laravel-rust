@@ -8,6 +8,8 @@ pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
             table.string("email").unique();
             table.timestamp("email_verified_at").nullable();
             table.string("password");
+            // Admins can sign in as a tenant's member, to see what they see.
+            table.boolean("is_admin").default(false);
             table.remember_token();
             table.timestamps();
         })

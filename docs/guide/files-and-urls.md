@@ -10,7 +10,9 @@ use laravel::storage;
 storage::put(&tenancy::storage::path("logo.png"), bytes).await?;
 ```
 
-Inside the `acme` tenant, this resolves to `tenants/acme/logo.png`. In the central context, it returns `logo.png` unchanged. Because it only transforms the path string, it works with every disk driver.
+Inside the `acme` tenant whose primary key is `7`, this resolves to `tenants/acme/7/logo.png`. In the central context, it returns `logo.png` unchanged. Because it only transforms the path string, it works with every disk driver. The primary key is in the path so that a new tenant given a deleted tenant's key never sees the old tenant's files.
+
+To delete a tenant's files, delete `tenancy::storage::path("")` inside that tenant. Don't delete `tenants/acme` as a whole: a later tenant with the same key keeps its files in there too.
 
 ::: warning This one is on you
 Paths written without `tenancy::storage::path` are shared across tenants. Laravel Rust does not yet provide a hook for a package to scope a disk automatically.
@@ -37,7 +39,7 @@ route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
 
 The wildcard parameter must be named `path`. You can also place this route inside a `/{tenant}` prefix when using [path identification](/guide/identification#a-path-that-names-the-tenant).
 
-Only files inside the tenant's `public/` subfolder are served. On `acme`'s domain, `/tenancy/assets/logo.png` serves `tenants/acme/public/logo.png` from your default disk, so store public files at `tenancy::storage::path("public/logo.png")`. Other files in the tenant's directory (such as `tenancy::storage::path("invoices/42.pdf")`) are never served, so nobody can download private files by guessing their paths. Requests on central domains and path traversal attempts (like `../invoices/42.pdf`) return `404`. Responses use Laravel's standard file headers, including `nosniff` and a sandboxed content security policy.
+Only files inside the tenant's `public/` subfolder are served. On `acme`'s domain, `/tenancy/assets/logo.png` serves `tenants/acme/7/public/logo.png` from your default disk, so store public files at `tenancy::storage::path("public/logo.png")`. Other files in the tenant's directory (such as `tenancy::storage::path("invoices/42.pdf")`) are never served, so nobody can download private files by guessing their paths. Requests on central domains and path traversal attempts (like `../invoices/42.pdf`) return `404`. Responses use Laravel's standard file headers, including `nosniff` and a sandboxed content security policy.
 
 Always compute `tenancy::storage::path` *inside* the `async` block passed to `run`. Writing `acme.run(storage::put(&tenancy::storage::path("logo.png"), bytes))` evaluates `path(...)` before `run` starts (in the caller's context, returning `"logo.png"` with no tenant prefix, or panicking in strict mode). Write `acme.run(async { storage::put(&tenancy::storage::path("logo.png"), bytes).await })` instead.
 

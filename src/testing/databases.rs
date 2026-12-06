@@ -4,7 +4,8 @@
 //! database is created while the test runs, so nothing rolls it back. Instead, in the `testing`
 //! environment every application names its tenants' databases with a prefix of its own, so two
 //! tests that both create an `acme` tenant never share a database, and the first test of a run
-//! drops the databases that earlier runs left behind.
+//! drops the databases that earlier runs left behind. A name kept in a tenant's column gets the
+//! prefix as well.
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -24,6 +25,20 @@ pub(crate) fn prefix(configured: &str) -> String {
         std::process::id(),
         APPLICATIONS.fetch_add(1, Ordering::Relaxed)
     )
+}
+
+/// What a test calls the database that a tenant's column names `stored`, given the test's own
+/// `prefix` and the `configured` one it was made from.
+///
+/// Two tenants share a database in a test exactly when they would outside one. A stored name in
+/// the configured prefix's namespace, such as `tenant_acme`, becomes the name a tenant with the
+/// key `acme` and an empty column has, as it is outside tests. Any other name follows a `-`
+/// where a key would follow a `_`, so it can't be the name any key gives.
+pub(crate) fn named(prefix: &str, configured: &str, stored: &str) -> String {
+    match stored.strip_prefix(configured) {
+        Some(key) => format!("{prefix}{key}"),
+        None => format!("{}-{stored}", prefix.strip_suffix('_').unwrap_or(prefix)),
+    }
 }
 
 /// The ID of the process that created the test database `name`, when `name` is a test database
@@ -137,7 +152,32 @@ pub(crate) fn sweep_directory(directory: &std::path::Path, configured: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_stale, owner, prefix};
+    use super::{is_stale, named, owner, prefix};
+
+    #[test]
+    fn a_stored_name_is_a_test_database_of_its_own() {
+        let test = prefix("tenant_");
+        let other = prefix("tenant_");
+
+        // A name of its own is told apart from every name a key gives, in every application.
+        let stored = named(&test, "tenant_", "acme");
+        assert_ne!(stored, format!("{test}acme"));
+        assert_ne!(stored, named(&other, "tenant_", "acme"));
+        assert_ne!(stored, named(&test, "tenant_", "acme2"));
+        // The name the key `acme` gives outside tests is the name it gives in one.
+        assert_eq!(
+            named(&test, "tenant_", "tenant_acme"),
+            format!("{test}acme")
+        );
+        // Either way it's swept up with the test run's other databases.
+        assert_eq!(owner(&stored, "tenant_"), Some(std::process::id()));
+        assert!(!is_stale(&stored, "tenant_"));
+        assert!(is_stale("tenant_test_4294967294_0-acme", "tenant_"));
+
+        // With no prefix configured, every name is in its namespace.
+        let bare = prefix("");
+        assert_eq!(named(&bare, "", "acme"), format!("{bare}acme"));
+    }
 
     #[test]
     fn a_test_database_names_the_process_that_made_it() {

@@ -2,6 +2,8 @@
 
 Multi-tenancy for Laravel Rust applications: a community package inspired by Tenancy for Laravel (stancl/tenancy v4). The library crate is called `tenancy`. Its one job is to make sure **tenants never see each other's data**. Every change is judged by that first.
 
+**Think about tenant data leaks on every change, before anything else.** A leak is the worst bug this package can have. Before you finish any change, however small, ask how it could let one tenant's work reach another tenant's data or the central database's: under concurrency, when a key is reused, when a tenant is deleted while its work is still running, across processes, in caches, sessions, files, queues and streamed responses. If it could, close the hole and add a regression test that fails without the fix. If you can't rule a leak out, say so plainly in your report.
+
 It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl can switch the application over to a tenant and switch it back. Laravel Rust runs many requests at once on the same threads, so here tenancy is a *scope*. A piece of work (a request, a job, a `run` block) is bound to one tenant for its whole life. Running as another tenant starts a separate piece of work. It never switches the current one. Don't bring in PHP-style "switch the global connection" designs.
 
 ## Layout
@@ -49,7 +51,7 @@ Plain `cargo test` covers SQLite only. If your change touches connections, schem
 
 To release, write the notes in `releases/v0.7.0.md` and commit them, then run `scripts/release 0.7.0` on a clean, up-to-date `main`. It bumps the version, runs the checks, commits and pushes, waits for CI to pass, tags the release, releases it on GitHub with the notes, and asks before publishing to crates.io. Only release when asked.
 
-Every version gets a GitHub Release, with notes written by hand for the people who use the package, never a list of commits. Follow the earlier releases: a short opening that says what the release is about, then sections such as **Leaks closed**, **Fixed**, **New**, **Breaking changes** (each with what to do), **How it was checked**, and **Not here yet**, with links to the docs.
+Every version gets a GitHub Release, with notes written by hand for the people who use the package, never a list of commits. Keep them concise and focused on what changed for users; leave out internal reasoning, implementation blow-by-blows, and review process details. Follow the earlier releases: a short opening that says what the release is about, then sections such as **Leaks closed**, **Fixed**, **New**, **Breaking changes** (each with what to do), **How it was checked**, and **Not here yet**, with links to the docs.
 
 To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain: Rust 1.99+ and edition 2024. No custom lint or rustfmt config exists, so stock `clippy` and `rustfmt` apply. Leave clippy clean, and put an `#[allow(...)]` with a reason only where a lint is genuinely wrong.
 

@@ -53,7 +53,7 @@ The example app uses the package straight from this checkout (`path = ".."` in i
    laravel migrate --seed
    ```
 
-   If the `laravel` database doesn't exist yet, `migrate` offers to create it. The seeder creates three tenants (`acme`, `globex` and `initech`), creates each one's database with its projects, and adds two users.
+   If the `laravel` database doesn't exist yet, `migrate` offers to create it. The seeder creates three tenants (`acme`, `globex` and `initech`), creates each one's database with its projects, and adds three users, each attached to the tenants they belong to, and an admin.
 
 4. Start the app, a queue worker and Vite together:
 
@@ -61,7 +61,7 @@ The example app uses the package straight from this checkout (`path = ".."` in i
    laravel dev
    ```
 
-   Without the Laravel CLI, `npm run dev` starts the same three processes. The app rebuilds and restarts when you change its Rust code or `.env`.
+   Without the Laravel CLI, `npm run dev` starts the same three processes. The app rebuilds and restarts when you change its Rust code or `.env`. The queue worker matters: it runs the exports, and it brings each tenant's copy of a user up to date after the user changes.
 
 5. Open `http://127.0.0.1:8000` and log in:
 
@@ -69,8 +69,22 @@ The example app uses the package straight from this checkout (`path = ".."` in i
    | --- | --- | --- |
    | `test@example.com` | `password` | Acme and Globex. Switch between them with the picker in the sidebar. |
    | `peter@example.com` | `password` | Initech only. |
+   | `ada@example.com` | `password` | Acme only. |
+   | `admin@example.com` | `password` | None. An admin, who can sign in as any tenant's member from **Support**. |
 
-To start over, run `laravel migrate:fresh --seed`. That rebuilds the central database. Tenant databases from earlier seeds stay and keep their projects. To empty those as well, run `laravel tenants:migrate-fresh` first, while the tenants are still listed in the central database; the seed then puts their projects back. `laravel tenants:list` shows each tenant and its database.
+6. Try what the package does:
+
+   - **Compare tenants.** Switch between Acme and Globex. Each dashboard names the database it read, and shows only that tenant's projects and team.
+   - **Change who you are.** In Settings, rename yourself. Acme's and Globex's teams show the new name once the worker has run, and Initech's team is untouched. The role next to your name is each tenant's own.
+   - **Create a workspace.** Choose **New workspace** in the picker. Try the address `admin` or `settings` first: both are refused. A valid one gets a database of its own, with you as its owner.
+   - **Build workspaces ahead of time.** Run `laravel tenants:pending-create --count 3`, then create a workspace. It takes one of the three, so no database is built while you wait. Its dashboard names a database such as `workspace_k3x9…`: the name kept in the tenant's `database` column, which stays put when the tenant gets your address.
+   - **Export.** Choose **Export to CSV** on a dashboard, then reload. The file was written by a queued job, as that tenant, to a folder of that tenant's own under `storage/app/private/tenants/<tenant>/`.
+   - **Sign in as someone.** Log in as `admin@example.com` and open **Support**. Each **Sign in as** button makes a single-use token that only that tenant accepts.
+   - **Close a tenant.** Run `laravel tenants:down --tenant globex`. Globex answers `503` and Acme carries on. `laravel tenants:up --tenant globex` opens it again.
+
+To start over, run `laravel tenants:migrate-fresh`, then `laravel migrate:fresh --seed`. The first empties each tenant's database while the tenants are still listed in the central database, and the second rebuilds the central database and seeds everything again. `laravel tenants:list` shows each tenant and its database.
+
+If you set up the example app before it had members, its old tenant databases (`tenant_acme`, `tenant_globex`, `tenant_initech`) have no `members` table. Drop them, then run `laravel migrate:fresh --seed`.
 
 ## Testing the example app
 

@@ -68,15 +68,23 @@ pub fn start<W: Workflow>(workflow: W) -> PendingStart<W> {
 ///
 /// # Panics
 ///
-/// Panics outside the application.
+/// Panics outside the application, and when the tenant's primary key has anything but ASCII
+/// letters, digits, `-`, and `_` in it, as [`cache::key`](crate::cache::key) does.
 #[must_use]
 #[track_caller]
 pub fn token(name: impl AsRef<str>) -> String {
     let name = name.as_ref();
 
     match owner("tenancy::workflow::token") {
-        Some((key, id)) => format!("tenant:{key}:{id}:{name}"),
-        None => name.to_owned(),
+        Some((key, id)) => {
+            // A separator in the primary key could give two tenants with the key the same token.
+            scope::assert_nameable("tenancy::workflow::token", &key, &id);
+            format!("tenant:{key}:{id}:{name}")
+        }
+        None => {
+            scope::assert_somewhere("tenancy::workflow::token");
+            name.to_owned()
+        }
     }
 }
 
@@ -134,7 +142,14 @@ fn owner(helper: &str) -> Option<(String, String)> {
 
     // A run's steps, and a job without `TenantAware`, start outside the tenant, but carry it.
     let key = laravel::context::get_hidden::<String>(scope::HIDDEN)?;
-    let id = laravel::context::get_hidden::<String>(scope::HIDDEN_ID)?;
+    // Work that names a tenant without its primary key can't be told from an earlier tenant with
+    // the key, and isn't central either, so it gets no answer at all.
+    let Some(id) = laravel::context::get_hidden::<String>(scope::HIDDEN_ID) else {
+        panic!(
+            "`{helper}` ran in work that names the tenant `{key}` without its primary key, as a \
+             forged or damaged job would: it can't tell which tenant that is"
+        );
+    };
 
     Some((key, id))
 }

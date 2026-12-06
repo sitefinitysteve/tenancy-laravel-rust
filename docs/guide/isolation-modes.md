@@ -192,6 +192,8 @@ Two settings cap how many connections a single process can open:
 | `TENANCY_MAX_CONNECTIONS` | `3` | Maximum connections per tenant pool |
 | `TENANCY_MAX_OPEN_TENANTS` | `20` | Maximum tenant pools kept open at once |
 
+`TENANCY_DROP_WAIT` (default: `30` seconds) is how long `drop_database()` waits for work that's still using a tenant's connections before it gives up. See [Tenants](/guide/tenants).
+
 With the defaults, one process can open up to 60 tenant connections plus its central pool. PostgreSQL defaults to 100 total connections across *all* processes (web servers, queue workers, and schedulers). Multiply `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` by your process count and keep it below your database server's `max_connections`. On the first tenant query, the package checks one process's budget against the server limit and logs a warning if it exceeds it.
 
 Active tenants with queries in flight are never evicted from the pool cache, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load. If you run many active tenants at once, put a connection pooler like PgBouncer in session mode in front of PostgreSQL.

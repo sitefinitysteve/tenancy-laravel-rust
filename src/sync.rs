@@ -571,14 +571,18 @@ pub(crate) struct Resource {
     pub check: fn(&Tenancy) -> Result<()>,
     /// Listens for the model's updates and deletes.
     pub listen: fn(&mut Dispatcher),
-    /// Brings the current tenant's copy of the record up to date: copies it, when `Some`, or
-    /// removes it.
-    copy: fn(String, bool) -> Boxed<()>,
+    /// Brings the current tenant's copy of the record up to date: writes these synced columns,
+    /// when `Some`, or removes it.
+    copy: fn(String, Option<SyncedValues>) -> Boxed<()>,
     /// The keys of the records the current tenant has copies of.
     copies: fn() -> Boxed<Vec<String>>,
-    /// Whether the central record exists.
-    exists: fn(String) -> Boxed<bool>,
+    /// The central record's synced columns, by the copy's column names, or `None` when it doesn't
+    /// exist. Runs on the caller's central connection.
+    read: fn(String) -> Boxed<Option<SyncedValues>>,
 }
+
+/// A central record's synced values, by the copy's column names.
+type SyncedValues = Vec<(&'static str, Value<'static>)>;
 
 impl Resource {
     pub(crate) fn of<M: Synced>() -> Self {
@@ -588,9 +592,9 @@ impl Resource {
             type_id: TypeId::of::<M>,
             check: check::<M>,
             listen: listen::<M>,
-            copy: |id, attached| Box::pin(copy::<M>(id, attached)),
+            copy: |id, values| Box::pin(copy::<M>(id, values)),
             copies: || Box::pin(copies::<M>()),
-            exists: |id| Box::pin(exists::<M>(id)),
+            read: |id| Box::pin(read::<M>(id)),
         }
     }
 }
@@ -926,12 +930,20 @@ async fn reconcile(
                 .pluck("detached_at")
                 .await?;
             let attached = matches!(detached.as_slice(), [None]);
-            let exists = attached && (resource.exists)(resource_id.to_owned()).await?;
+            // Read here, on the connection that holds the lock, so a copy never needs a second
+            // central connection while it waits for its tenant's. With one connection, as in a
+            // test that refreshes the database, a second one would never come.
+            let values = if attached {
+                (resource.read)(resource_id.to_owned()).await?
+            } else {
+                None
+            };
+            let exists = values.is_some();
 
             let id = resource_id.to_owned();
             Box::pin(scope::enter(
                 bound.clone(),
-                SYNCING.scope((), (resource.copy)(id, exists)),
+                SYNCING.scope((), (resource.copy)(id, values)),
             ))
             .await?;
 
@@ -980,28 +992,39 @@ async fn identify(tenancy: &Tenancy, key: &str, id: &str) -> Result<Option<Entry
     Ok(Some(tenant))
 }
 
-/// Whether the central record `id` exists. Runs in the central context.
-async fn exists<M: Synced>(id: String) -> Result<bool> {
+/// The synced columns of the central record `id`, by the copy's column names, or `None` when it
+/// doesn't exist. Runs in the central context.
+async fn read<M: Synced>(id: String) -> Result<Option<SyncedValues>> {
     let Some(key) = parse_key::<M::Key>(&id) else {
-        return Ok(false);
+        return Ok(None);
+    };
+    let Some(record) = db::table(M::META.table)
+        .filter(col(M::META.key.name()).eq(key))
+        .first::<M>()
+        .await?
+    else {
+        return Ok(None);
     };
 
-    db::table(M::META.table)
-        .filter(col(M::META.key.name()).eq(key))
-        .exists()
-        .await
+    Ok(Some(
+        M::columns()
+            .pairs
+            .iter()
+            .map(|(central, tenant)| (*tenant, value_of(&record, central)))
+            .collect(),
+    ))
 }
 
-/// Copies the central record `id` into the current tenant, or removes its copy when `copy` is
-/// false. Runs as the tenant.
-async fn copy<M: Synced>(id: String, copy: bool) -> Result<()> {
+/// Writes `values`, read from the central record `id`, to the current tenant's copy, or removes
+/// the copy when there are none. Runs as the tenant.
+async fn copy<M: Synced>(id: String, values: Option<SyncedValues>) -> Result<()> {
     let columns = M::columns();
     let Some(key) = parse_key::<M::Key>(&id) else {
         return Ok(());
     };
     let copies = M::TenantModel::META;
 
-    if !copy {
+    let Some(values) = values else {
         let found: Vec<M::TenantModel> = db::table(copies.table)
             .filter(col(columns.link).eq(key))
             .get()
@@ -1010,17 +1033,6 @@ async fn copy<M: Synced>(id: String, copy: bool) -> Result<()> {
             M::remove(found).await?;
         }
 
-        return Ok(());
-    }
-
-    let Some(record) = scope::central(async {
-        db::table(M::META.table)
-            .filter(col(M::META.key.name()).eq(key.clone()))
-            .first::<M>()
-            .await
-    })
-    .await?
-    else {
         return Ok(());
     };
 
@@ -1035,9 +1047,9 @@ async fn copy<M: Synced>(id: String, copy: bool) -> Result<()> {
     let now = laravel::now().timestamp();
     let mut row = Values::new().set(columns.link, key);
     let mut updates = Vec::new();
-    for (central, tenant) in &columns.pairs {
-        row = row.set(tenant, value_of(&record, central));
-        updates.push(*tenant);
+    for (tenant, value) in values {
+        row = row.set(tenant, value);
+        updates.push(tenant);
     }
     if let Some(created) = &copies.created_at {
         row = row.set(created.name, now);
@@ -1157,12 +1169,13 @@ pub(crate) async fn sync_tenant(
             .count();
 
         // Copies no attachment accounts for, such as ones a tenant made with a query, are removed.
+        // Each is reconciled like any other, with its attachment locked, so a record attached
+        // since the attachments were read above keeps the copy it was just given.
         let bound = tenancy.bound(tenant).await?;
         let known: HashSet<&str> = attached.iter().map(|(id, _)| id.as_str()).collect();
-        let copies = scope::enter(bound.clone(), (resource.copies)()).await?;
+        let copies = scope::enter(bound, (resource.copies)()).await?;
         for orphan in copies.iter().filter(|id| !known.contains(id.as_str())) {
-            let id = orphan.clone();
-            scope::enter(bound.clone(), SYNCING.scope((), (resource.copy)(id, false))).await?;
+            reconcile(tenancy, *resource, &tenant.key, &tenant.id, orphan).await?;
         }
     }
 

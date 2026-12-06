@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -20,6 +21,13 @@ use crate::tenant::{Catalog, Entry};
 
 /// A tenant's registered connection.
 struct Open {
+    /// The name the connection is registered under. Each pool gets a name no pool had before, so
+    /// work still bound to a pool that has since been closed fails, instead of finding the
+    /// tenant's next pool, which may be another tenant's after the key is reused.
+    connection: String,
+    /// The primary key of the tenant the pool was opened for. Another tenant with the key gets a
+    /// pool of its own.
+    id: String,
     /// The database and server it points at.
     place: (String, Option<String>),
     /// How much work is bound to the tenant right now.
@@ -49,14 +57,25 @@ pub struct Tenancy {
     pub(crate) migrations: Migrations,
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
-    /// Each registered tenant connection.
+    /// Each registered tenant connection, by tenant key.
     connected: Mutex<HashMap<String, Open>>,
+    /// Counts the pools opened, to give each one a connection name of its own.
+    generations: AtomicU64,
+    /// The pools of tenants being dropped that may still have work using them, by tenant key.
+    /// Kept until that work is done, so a drop that's tried again waits for it too.
+    closing: Mutex<HashMap<String, Vec<db::AnyConnection>>>,
+    /// One lock for each tenant key whose check is under way, so work that arrives meanwhile
+    /// waits for that check instead of running one of its own.
+    checking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// When each tenant key was last distrusted. Locked only with `connected` held.
     distrusted: Mutex<Distrusted>,
     /// Counts the uses of tenants' connections, to tell which has gone unused longest.
     uses: AtomicU64,
     /// The tenants that requests named lately, for `TENANCY_LOOKUP_CACHE`.
     found: Mutex<HashMap<String, (Entry, Instant)>>,
+    /// Counts the times a tenant was forgotten, so a lookup that was under way meanwhile isn't
+    /// remembered: it may have read a tenant that's gone now. Written with `found` locked.
+    forgotten: AtomicU64,
     /// Set once the connections tenants may open have been compared with the server's limit.
     budget_checked: OnceLock<()>,
     /// The schemas on the central connection's search path, once it has been asked. They hold
@@ -65,6 +84,9 @@ pub struct Tenancy {
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
     pub(crate) testing: bool,
+    /// In tests, `TENANCY_DATABASE_PREFIX` as it's configured. The prefix in `config` is the
+    /// test's own there, and this is the one the names in a tenant's column are compared under.
+    configured: Option<String>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.
@@ -100,13 +122,18 @@ impl Tenancy {
             migrations,
             central,
             connected: Mutex::default(),
+            generations: AtomicU64::new(0),
+            checking: Mutex::default(),
+            closing: Mutex::default(),
             distrusted: Mutex::default(),
             uses: AtomicU64::new(0),
             found: Mutex::default(),
+            forgotten: AtomicU64::new(0),
             budget_checked: OnceLock::new(),
             central_schemas: OnceLock::new(),
             test_database: OnceLock::new(),
             testing,
+            configured: sweep.clone(),
             sweep: Mutex::new(sweep),
             role_checked: OnceLock::new(),
             synced: Vec::new(),
@@ -172,10 +199,11 @@ impl Tenancy {
         let tenant = match self.remembered(key) {
             Some(tenant) => tenant,
             None => {
+                let since = self.forgotten.load(Ordering::SeqCst);
                 let tenant = (self.catalog.find)(key.to_owned())
                     .await?
                     .ok_or_else(|| laravel::Error::from(crate::http::TenantNotFound))?;
-                self.remember(key, &tenant);
+                self.remember(key, &tenant, since);
 
                 tenant
             }
@@ -227,9 +255,10 @@ impl Tenancy {
         let tenant = match self.remembered(&name) {
             Some(tenant) => Some(tenant),
             None => {
+                let since = self.forgotten.load(Ordering::SeqCst);
                 let tenant = (self.catalog.find_by_domain)(host.to_owned()).await?;
                 if let Some(tenant) = &tenant {
-                    self.remember(&name, tenant);
+                    self.remember(&name, tenant, since);
                 }
 
                 tenant
@@ -253,12 +282,17 @@ impl Tenancy {
             .map(|(tenant, _)| tenant.clone())
     }
 
-    fn remember(&self, name: &str, tenant: &Entry) {
+    /// Remembers the tenant a lookup that started at `since`, a count of the tenants forgotten,
+    /// found. Not when a tenant has been forgotten since: what it found may be gone.
+    fn remember(&self, name: &str, tenant: &Entry, since: u64) {
         let lifetime = Duration::from(self.config.lookup_cache);
         if lifetime.is_zero() {
             return;
         }
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.forgotten.load(Ordering::SeqCst) != since {
+            return;
+        }
         // Requests can name any number of hosts, so what's out of date goes before more comes in.
         found.retain(|_, (_, at)| at.elapsed() < lifetime);
         // Any host can be asked for, so there's a limit to how many are remembered at once.
@@ -286,14 +320,40 @@ impl Tenancy {
             // Tenants share the central database, so a tenant has no database to name.
             return Ok(key.to_owned());
         }
-        let name = database.map_or_else(
-            || format!("{}{key}", self.config.database_prefix),
-            str::to_owned,
-        );
-        if !is_database(&name) {
+        let prefix = &self.config.database_prefix;
+        let name = match (database, self.configured.as_deref()) {
+            (None, _) => format!("{prefix}{key}"),
+            (Some(stored), None) => stored.to_owned(),
+            // In a test, the name in a tenant's column is the test's own too, like the names
+            // keys give, so two tests never share a database and later runs clean both up. The
+            // name is checked as it's stored first: what's refused outside tests is refused here.
+            (Some(stored), Some(configured)) => {
+                self.check_database(key, stored, stored)?;
+                crate::testing::databases::named(prefix, configured, stored)
+            }
+        };
+        self.check_database(key, &name, database.unwrap_or(&name))?;
+        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
+            self.check_role_name(&name)?;
+        }
+
+        Ok(name)
+    }
+
+    /// Checks that `name` can name the database, or schema, of the tenant `key`, whose column
+    /// holds `stored`: that it's safe in a connection's name and URL, and doesn't hold the
+    /// central application's data.
+    fn check_database(&self, key: &str, name: &str, stored: &str) -> Result<()> {
+        if !is_database(name) {
+            // In a test the name is longer than the one stored, by the test's own prefix.
+            let stored = if name == stored {
+                String::new()
+            } else {
+                format!(", which is what `{stored}` is called in tests")
+            };
             return Err(laravel::Error::msg(format!(
-                "`{name}` can't be the database of the tenant `{key}`: a database name is made of \
-                     lowercase letters, digits, `-`, and `_`, and is at most 63 characters long"
+                "`{name}`{stored} can't be the database of the tenant `{key}`: a database name is made \
+                     of lowercase letters, digits, `-`, and `_`, and is at most 63 characters long"
             )));
         }
         // Checked here, where creating, connecting to, and dropping a tenant's database all get
@@ -303,28 +363,48 @@ impl Tenancy {
                 name == "public"
                     || name == "information_schema"
                     || name.starts_with("pg_")
-                    || self.search_path()?.contains(&name.as_str())
-                    || self.central_schema()? == Some(name.as_str())
+                    || self.search_path()?.contains(&name)
+                    || self.central_schema()? == Some(name)
                     || self
                         .central_schemas
                         .get()
-                        .is_some_and(|schemas| schemas.contains(&name))
+                        .is_some_and(|schemas| schemas.iter().any(|schema| schema == name))
             }
-            _ => {
-                central_database(self.central_url()?) == name
-                    || SYSTEM_DATABASES.contains(&name.as_str())
-            }
+            _ => central_database(self.central_url()?) == name || SYSTEM_DATABASES.contains(&name),
         };
         if reserved {
             return Err(laravel::Error::msg(format!(
                 "`{name}` holds the central application's data, so it can't be a tenant's"
             )));
         }
-        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
-            self.check_role_name(&name)?;
-        }
 
-        Ok(name)
+        Ok(())
+    }
+
+    /// The name other tenants are asked about to learn whether any shares the tenant's
+    /// `database`: the one in the tenant's column, or the one its key gives.
+    ///
+    /// Outside tests that's `database` itself. In a test, `database` has the test's own prefix,
+    /// and the tenants' columns hold the names as they're stored, so those are what's compared:
+    /// two tenants share a database in a test exactly when they would outside one.
+    fn stored_database<'a>(
+        &'a self,
+        tenant: &'a Entry,
+        database: &'a str,
+    ) -> (Cow<'a, str>, &'a str) {
+        match self.configured.as_deref() {
+            None => (
+                Cow::Borrowed(database),
+                self.config.database_prefix.as_str(),
+            ),
+            Some(configured) => (
+                tenant.database.as_deref().map_or_else(
+                    || Cow::Owned(format!("{configured}{}", tenant.key)),
+                    Cow::Borrowed,
+                ),
+                configured,
+            ),
+        }
     }
 
     /// How the application keeps its tenants apart.
@@ -689,14 +769,14 @@ impl Tenancy {
             checked?;
             let _ = self.role_checked.set(());
         }
-        let connection = format!("tenant_{key}");
+        let configured = format!("tenant_{key}");
         if laravel::config()
             .database
             .connections
-            .contains_key(&connection)
+            .contains_key(&configured)
         {
             return Err(laravel::Error::msg(format!(
-                "the tenant `{key}` would use the connection `{connection}`, which your application \
+                "the tenant `{key}` would use the connection `{configured}`, which your application \
                      already configures: rename that connection"
             )));
         }
@@ -706,8 +786,9 @@ impl Tenancy {
         let place = (database, tenant.server.clone());
         let interval = Duration::from(self.config.check_interval);
         let mut attempts = 0;
+        // Held from the start of this work's check until its pool is registered.
+        let mut turn = None;
         let mut connected = loop {
-            attempts += 1;
             // The pool registered for this place, read together with the pool itself under one
             // lock. `since` marks the moment, so a distrust that lands while the check runs is
             // seen afterwards.
@@ -718,8 +799,8 @@ impl Tenancy {
                     .unwrap_or_else(PoisonError::into_inner);
                 let since = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
                 let open = connected
-                    .get_mut(&connection)
-                    .filter(|open| open.place == place);
+                    .get_mut(key.as_str())
+                    .filter(|open| open.place == place && open.id == tenant.id);
                 // Checked before a pool's first use, and again once `TENANCY_CHECK_INTERVAL` has
                 // passed, so a busy tenant pays for it once in a while and not on every request.
                 // A tenant whose database or server changes gets a new pool, checked before it's
@@ -739,13 +820,20 @@ impl Tenancy {
                             key: key.to_owned(),
                             id: tenant.id.clone(),
                             _lease: Lease::of(&open.leased),
-                            connection,
+                            connection: open.connection.clone(),
                         });
                     }
-                    Some(_) => (db::connection(&connection).ok(), since),
+                    Some(open) => (db::connection(&open.connection).ok(), since),
                     None => (None, since),
                 }
             };
+            // One check of a key at a time. Work that waited for another's check looks again, and
+            // finds the pool that check approved.
+            if turn.is_none() {
+                turn = Some(self.turn(key).lock_owned().await);
+                continue;
+            }
+            attempts += 1;
             if let Err(error) = self.verify(tenant, &place.0, pool).await {
                 self.distrust(key);
                 return Err(error);
@@ -781,28 +869,49 @@ impl Tenancy {
             }
         };
         // The place has just been checked, so whichever pool is registered for it now may be
-        // used. A tenant whose database has moved since it was last seen connects to the new one.
-        if connected.get(&connection).map(|open| &open.place) != Some(&place) {
-            if !connected.contains_key(&connection) {
-                self.make_room(&mut connected);
+        // used. A tenant whose database has moved since it was last seen connects to the new one,
+        // and a tenant that isn't the one the pool was opened for, as after its key is reused,
+        // gets a pool of its own. The old pool's name is never used again, so work still bound
+        // to it fails rather than reaching this tenant's database.
+        if connected
+            .get(key.as_str())
+            .is_none_or(|open| open.place != place || open.id != tenant.id)
+        {
+            let config = self.connection_config(tenant)?;
+            // The same tenant under the key it had before, as after a pending tenant is claimed
+            // and renamed, keeps the pool that already reaches its database. In a test that uses
+            // `refresh_database`, each pool is one transaction that never commits, so a new pool
+            // wouldn't see what the old one wrote. Only a pool opened for this tenant, at this
+            // place, moves, so no other tenant's pool can be taken over.
+            let renamed = connected
+                .iter()
+                .find(|(_, open)| open.id == tenant.id && open.place == place)
+                .map(|(other, _)| other.clone());
+            match connected.remove(key.as_str()) {
+                Some(old) => self.forget(&old),
+                None if renamed.is_none() => self.make_room(&mut connected),
+                None => {}
             }
-            db::manager().add_connection(&connection, self.connection_config(tenant)?);
-            let leased = connected
-                .remove(&connection)
-                .map(|open| open.leased)
-                .unwrap_or_default();
-            connected.insert(
-                connection.clone(),
-                Open {
-                    place,
-                    leased,
-                    used: 0,
-                    checked: None,
-                },
-            );
+            let open = match renamed.and_then(|other| connected.remove(&other)) {
+                Some(open) => open,
+                None => {
+                    let generation = self.generations.fetch_add(1, Ordering::Relaxed) + 1;
+                    let connection = format!("tenant_{key}#{generation}");
+                    db::manager().add_connection(&connection, config);
+                    Open {
+                        connection,
+                        id: tenant.id.clone(),
+                        place,
+                        leased: Arc::default(),
+                        used: 0,
+                        checked: None,
+                    }
+                }
+            };
+            connected.insert(key.clone(), open);
         }
         let open = connected
-            .get_mut(&connection)
+            .get_mut(key.as_str())
             .expect("the connection was just registered");
         open.checked = Some((tenant.id.clone(), Instant::now()));
         open.used = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
@@ -812,20 +921,30 @@ impl Tenancy {
         Ok(Bound {
             key: key.to_owned(),
             id: tenant.id.clone(),
-            connection,
+            connection: open.connection.clone(),
             _lease: lease,
         })
+    }
+
+    /// The lock that lets one check of `key` run at a time.
+    fn turn(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut checking = self.checking.lock().unwrap_or_else(PoisonError::into_inner);
+        if checking.len() >= 1024 && !checking.contains_key(key) {
+            // Kept small: a lock nobody holds or waits on is only held by this map.
+            checking.retain(|_, turn| Arc::strong_count(turn) > 1);
+        }
+
+        Arc::clone(checking.entry(key.to_owned()).or_default())
     }
 
     /// Has the tenant's pool checked again before it's next used, as when a check has just
     /// failed for a tenant with its key.
     fn distrust(&self, key: &str) {
-        let connection = format!("tenant_{key}");
         let mut connected = self
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(open) = connected.get_mut(&connection) {
+        if let Some(open) = connected.get_mut(key) {
             open.checked = None;
         }
         // Recorded by key, whether or not the key has a pool, so a check of it that's already
@@ -876,9 +995,10 @@ impl Tenancy {
             // Tenants share the central database by design, and have no database to name.
             return Ok(());
         }
-        let mut others = named(database.to_owned()).await?;
+        let (stored, prefix) = self.stored_database(tenant, database);
+        let mut others = named(stored.clone().into_owned()).await?;
         // A tenant whose column is empty uses the name its key gives it.
-        if let Some(key) = database.strip_prefix(self.config.database_prefix.as_str())
+        if let Some(key) = stored.strip_prefix(prefix)
             && is_key(key)
         {
             // The tenant's own key was read above already.
@@ -1095,32 +1215,87 @@ impl Tenancy {
                 .iter()
                 .filter(|(_, open)| open.leased.load(Ordering::SeqCst) == 0)
                 .min_by_key(|(_, open)| open.used)
-                .map(|(connection, _)| connection.clone());
-            let Some(connection) = idle else {
+                .map(|(key, _)| key.clone());
+            let Some(open) = idle.and_then(|key| connected.remove(&key)) else {
                 break;
             };
-            connected.remove(&connection);
-            db::manager().remove_connection(&connection);
+            self.forget(&open);
         }
+    }
+
+    /// Closes a pool that's no longer registered for its tenant, and forgets what was learned
+    /// about its connection.
+    fn forget(&self, open: &Open) {
+        db::manager().remove_connection(&open.connection);
+        let prefix = format!("{}.", open.connection);
+        self.linked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|checked| !checked.starts_with(&prefix));
+    }
+
+    /// Closes the tenant's pool and waits, up to `TENANCY_DROP_WAIT`, for the work still using
+    /// its connections to finish, as before its database is dropped. No new work starts on the
+    /// pool meanwhile: its name is never used again.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when work is still using the pool once the wait is over.
+    pub(crate) async fn release(&self, key: &str) -> Result<()> {
+        let pools = {
+            let mut connected = self
+                .connected
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
+            let pools = closing.entry(key.to_owned()).or_default();
+            if let Some(open) = connected.remove(key) {
+                if let Ok(pool) = db::connection(&open.connection) {
+                    pools.push(pool);
+                }
+                self.forget(&open);
+            }
+
+            pools.clone()
+        };
+        self.disconnect(key);
+
+        let wait = Duration::from(self.config.drop_wait);
+        let closed = async {
+            for pool in &pools {
+                pool.close().await;
+            }
+        };
+        if tokio::time::timeout(wait, closed).await.is_err() {
+            return Err(laravel::Error::msg(format!(
+                "work as the tenant `{key}` was still using its database after `TENANCY_DROP_WAIT` \
+                     ({}s), so its database was left as it is: try again once that work is done",
+                wait.as_secs()
+            )));
+        }
+        self.closing
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(key);
+
+        Ok(())
     }
 
     /// Forgets the tenant's connection and closes its pool, as after its database is dropped.
     pub(crate) fn disconnect(&self, key: &str) {
-        let connection = format!("tenant_{key}");
         // Held until the framework has forgotten the connection too, so a tenant that's bound
         // meanwhile can't be left registered here and missing there.
         let mut connected = self
             .connected
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if connected.remove(&connection).is_some() {
-            db::manager().remove_connection(&connection);
+        if let Some(open) = connected.remove(key) {
+            self.forget(&open);
         }
         drop(connected);
-        self.found
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .retain(|_, (tenant, _)| tenant.key != key);
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        found.retain(|_, (tenant, _)| tenant.key != key);
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 }
 

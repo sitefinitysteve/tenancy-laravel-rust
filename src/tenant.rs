@@ -81,6 +81,9 @@ pub trait Tenantable: Model {
     /// A tenant whose column is `NULL` is named after its key. Because the name is a column,
     /// the package can ask the central database whether another tenant already uses it, and
     /// refuses a tenant that would share another's database.
+    ///
+    /// In the `testing` environment, each test puts a prefix of its own on the name, as it does
+    /// on the names keys give, so two tests that store the same name don't share a database.
     #[must_use]
     fn database() -> Database<Self> {
         Database::by_key()
@@ -451,12 +454,33 @@ pub trait TenantOperations: Tenantable {
     /// Returns the tenant the current work runs as, or `None` in the central context.
     ///
     /// The tenant is read from the central database once for each request or job.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the tenant can't be read, or when its key now belongs to another
+    /// tenant, as when work outlives the tenant it was started for and the key is given to a new
+    /// one.
     fn current() -> impl Future<Output = Result<Option<Self>>> + Send {
         async {
-            match scope::key() {
-                Some(key) => laravel::once_for(key, find_current::<Self>).await,
-                None => Ok(None),
+            let Some(bound) = scope::current() else {
+                return Ok(None);
+            };
+            let tenant = laravel::once_for(bound.key.clone(), find_current::<Self>).await?;
+            // Found by key, and a key can be given to a new tenant once its first owner is
+            // deleted. Work that's still running for the first owner never takes the new one for
+            // its own.
+            if tenant
+                .as_ref()
+                .is_some_and(|tenant| framework::key_text(tenant) != bound.id)
+            {
+                return Err(laravel::Error::msg(format!(
+                    "the tenant `{}` this work runs as has been deleted, and its key given to \
+                         another tenant",
+                    bound.key
+                )));
             }
+
+            Ok(tenant)
         }
     }
 

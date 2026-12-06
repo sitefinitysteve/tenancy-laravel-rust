@@ -31,7 +31,9 @@ let key = tenancy::cache::key("report");
 let report: Option<Report> = cache::get(&key).await?;
 ```
 
-Inside the `acme` tenant, this returns `tenant:acme:report`. In the central context, it returns `report` unchanged. Use the same helper for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names.
+Inside the `acme` tenant whose primary key is `7`, this returns `tenant:acme:7:report`. In the central context, it returns `report` unchanged. Use the same helper for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names.
+
+The primary key is in the name so that a new tenant given a deleted tenant's key starts with an empty cache, instead of reading what the old tenant left behind.
 
 ::: warning This one is on you
 Any cache key written without `tenancy::cache::key` is shared across all tenants on shared stores. If you want automatic isolation without remembering to prefix keys, use the database cache store.
@@ -47,7 +49,7 @@ use laravel::redis;
 redis::incr(&tenancy::redis::key("visits"), 1).await?;
 ```
 
-Inside the `acme` tenant, this returns `tenant:acme:visits`. In the central context, it returns `visits` unchanged. Use it for lists, sets, and pub/sub channels too.
+Inside the `acme` tenant whose primary key is `7`, this returns `tenant:acme:7:visits`. In the central context, it returns `visits` unchanged. Use it for lists, sets, and pub/sub channels too.
 
 ::: warning This one is on you
 Laravel Rust does not currently let packages attach an automatic prefix to every Redis command, so keys written without `tenancy::redis::key` are shared between tenants.

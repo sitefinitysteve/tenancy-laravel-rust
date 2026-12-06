@@ -242,7 +242,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `src/` | The package. |
 | `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar, and each tenant's dashboard reads only its own database. See [Running the example app](#running-the-example-app). |
+| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar and create new ones. Each tenant has its own database, a team synced from the central users, and CSV exports that a queued job writes to the tenant's own folder. See [Running the example app](CONTRIBUTING.md#running-the-example-app). |
 
 ## Contributing
 

@@ -632,7 +632,7 @@ impl Throttle {
 
         // Laravel names a throttle's counts after its bucket, or after its limits when it has
         // none. A tenant's counts take the tenant's name as well, so the bucket is always given.
-        if let Some(tenant) = scope::key() {
+        if let Some(tenant) = scope::current() {
             let bucket = self.bucket.clone().unwrap_or_else(|| {
                 // In the order Laravel keeps them, so the same limits given in another order
                 // count together.
@@ -645,7 +645,8 @@ impl Throttle {
 
                 limits.join(":")
             });
-            throttle = throttle.bucket(format!("tenant:{tenant}:{bucket}"));
+            // The primary key keeps a later tenant given the same key from inheriting the counts.
+            throttle = throttle.bucket(format!("tenant:{}:{}:{bucket}", tenant.key, tenant.id));
         } else if let Some(bucket) = &self.bucket {
             throttle = throttle.bucket(bucket.clone());
         }
@@ -660,6 +661,18 @@ impl Throttle {
 
 impl Middleware for Throttle {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        // The same rule as the other names built from the primary key: one with a separator in it
+        // could share a bucket with another tenant's.
+        if let Some(tenant) = scope::current()
+            && !scope::nameable(&tenant.id)
+        {
+            return Err(laravel::Error::msg(format!(
+                "`tenancy::http::Throttle` can't count requests for the tenant `{}`: its primary key \
+                 has to be made of ASCII letters, digits, `-`, and `_`, at most 64 of them",
+                tenant.key
+            )));
+        }
+
         self.for_current_tenant().handle(request, next).await
     }
 }

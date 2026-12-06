@@ -34,7 +34,7 @@ With strict mode enabled, every piece of code runs in one of three explicit stat
 | --- | --- | --- |
 | Tenant | Tenant requests, `tenant.run(..)`, and `TenantAware` jobs dispatched by a tenant | Queries hit the tenant's database; helpers prefix with the tenant key |
 | Central | Requests to a central domain, `tenancy::central(..)`, and `TenantAware` jobs dispatched centrally | Queries hit the central database; helpers return unprefixed names |
-| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`, workflow steps without `tenancy::queue::as_tenant`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, and `tenancy::broadcast::channel` panic instead of returning shared names |
+| Unscoped | Everything else (plain commands, scheduled tasks, jobs without `TenantAware`, workflow steps without `tenancy::queue::as_tenant`) | Queries fail with an error telling you to run as a tenant or wrap in `tenancy::central(..)`. `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, `tenancy::broadcast::channel`, `tenancy::broadcast::prefix`, and `tenancy::workflow::token` panic instead of returning shared names |
 
 You do not need an extra database connection. Your central connection stays your default `DB_CONNECTION` with a single pool, and your central models stay pinned to it by name.
 

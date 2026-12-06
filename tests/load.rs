@@ -1,0 +1,604 @@
+//! Tenants under load: many at once, on few connections, on many threads, and in bursts of
+//! requests, jobs and checks. Each test fails if any tenant's work reaches another's data, or the
+//! central database's.
+//!
+//! The central database has a `projects` table too, so a query that strays there finds rows
+//! instead of failing.
+
+mod common;
+
+use std::collections::BTreeMap;
+use std::future::IntoFuture;
+
+use common::{Project, RecordTenant, Tenant, User, names, tenant};
+use futures_util::future::join_all;
+use laravel::db;
+use laravel::model::{create, update};
+use tenancy::testing::prelude::*;
+
+/// The rounds of work each tenant does in a test.
+const ROUNDS: usize = 10;
+
+/// Creates tenants `load0`, `load1` and so on, `count` of them.
+async fn tenants(count: usize) -> laravel::Result<Vec<Tenant>> {
+    let mut tenants = Vec::new();
+    for number in 0..count {
+        tenants.push(tenant(&format!("load{number}")).await?);
+    }
+
+    Ok(tenants)
+}
+
+/// Writes `ROUNDS` projects as the tenant, checking after each that the tenant sees its own and
+/// no others, from its own task and from one it spawns.
+async fn busy(tenant: Tenant) -> laravel::Result<()> {
+    let slug = tenant.slug.clone();
+    tenant
+        .run(async move {
+            let own = format!("{slug}-");
+            for round in 0..ROUNDS {
+                create!(Project {
+                    name: format!("{slug}-{round}")
+                })
+                .await?;
+                tokio::task::yield_now().await;
+                assert_eq!(tenancy::key().as_deref(), Some(slug.as_str()));
+
+                let seen = names().await?;
+                assert_eq!(seen.len(), round + 1, "{slug} saw {seen:?}");
+                assert!(seen.iter().all(|name| name.starts_with(&own)), "{seen:?}");
+
+                let spawned = laravel::task::spawn(async { (tenancy::key(), names().await) })
+                    .await
+                    .expect("no panic");
+                assert_eq!(spawned.0.as_deref(), Some(slug.as_str()));
+                let seen = spawned.1?;
+                assert!(seen.iter().all(|name| name.starts_with(&own)), "{seen:?}");
+            }
+
+            Ok(())
+        })
+        .await
+}
+
+/// Checks every tenant ended with its own `ROUNDS` projects, and the central database with none.
+async fn each_kept_its_own(tenants: &[Tenant]) -> laravel::Result<()> {
+    for tenant in tenants {
+        let slug = tenant.slug.clone();
+        let mut seen = tenant.run(names()).await?;
+        seen.sort();
+        let mut expected: Vec<String> =
+            (0..ROUNDS).map(|round| format!("{slug}-{round}")).collect();
+        expected.sort();
+        assert_eq!(seen, expected);
+    }
+    assert!(names().await?.is_empty(), "central: {:?}", names().await?);
+
+    Ok(())
+}
+
+/// The tenants' connections registered now, by tenant.
+fn open() -> Vec<String> {
+    db::manager()
+        .connection_names()
+        .into_iter()
+        .filter_map(|name| name.split_once('#').map(|(tenant, _)| tenant.to_owned()))
+        .collect()
+}
+
+#[laravel::test]
+async fn a_crowd_of_tenants_on_a_few_connections_never_see_each_other() -> laravel::Result<()> {
+    // Far more tenants than may keep a pool open, each pool smaller than the work on it, so pools
+    // are closed, reopened and waited on all the while.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "3"),
+        ("TENANCY_MAX_CONNECTIONS", "2"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = tenants(16).await?;
+
+        laravel::task::map(tenants.clone(), 16, busy).await?;
+
+        each_kept_its_own(&tenants).await?;
+        // Once the work is done, the limit holds again.
+        tenant("latecomer").await?.run(names()).await?;
+        assert!(open().len() <= 3, "{:?}", open());
+
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn tenants_on_many_threads_never_see_each_other() {
+    // `#[laravel::test]` runs on one thread, where work only takes turns. Here each tenant's work
+    // is a task of its own, on a runtime with several threads, so it runs truly at once.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+
+    runtime
+        .block_on(async {
+            let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "4")]);
+            app.scope(async || {
+                app.command("migrate --force").await.assert_successful();
+                let tenants = tenants(12).await?;
+
+                let handles: Vec<_> = tenants
+                    .iter()
+                    .cloned()
+                    .map(|tenant| laravel::task::spawn(busy(tenant)))
+                    .collect();
+                for handle in handles {
+                    handle.await.expect("no panic")?;
+                }
+
+                each_kept_its_own(&tenants).await
+            })
+            .await
+        })
+        .expect("the tenants kept apart");
+}
+
+#[laravel::test]
+async fn a_burst_of_work_on_one_tenant_checks_it_and_runs() -> laravel::Result<()> {
+    // Checked every time work starts as a tenant, so every run in the burst checks the database.
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "0")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        let runs = (0..40).map(|number| {
+            let tenant = if number % 4 == 0 { &globex } else { &acme };
+            tenant.try_run(names())
+        });
+        for (number, seen) in join_all(runs).await.into_iter().enumerate() {
+            let expected = if number % 4 == 0 { "Reactor" } else { "Rocket" };
+            assert_eq!(seen??, [expected]);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_second_tenant_with_a_key_stops_every_run_of_it_at_once() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "0")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        // A warm pool, which the burst below may otherwise trust.
+        acme.run(names()).await?;
+
+        // An application whose key column has no unique index, and a second row with `acme`'s
+        // key.
+        let drop = match std::env::var("TENANCY_TEST_SERVER") {
+            Ok(server) if server.starts_with("mysql") => {
+                "DROP INDEX tenants_slug_unique ON tenants"
+            }
+            Ok(_) => "ALTER TABLE tenants DROP CONSTRAINT tenants_slug_unique",
+            Err(_) => "DROP INDEX tenants_slug_unique",
+        };
+        execute(drop).await?;
+        let twin = create!(Tenant {
+            slug: "acme",
+            name: "Twin",
+            database: Some("elsewhere".to_owned())
+        })
+        .await?;
+
+        // Every run of the key is refused, whichever row it's for, while the other tenant runs.
+        let (acme, twin_ref, globex) = (&acme, &twin, &globex);
+        let runs = (0..30).map(|number| async move {
+            match number % 3 {
+                0 => ("acme", acme.try_run(names()).await.and_then(|seen| seen)),
+                1 => (
+                    "twin",
+                    twin_ref.try_run(names()).await.and_then(|seen| seen),
+                ),
+                _ => (
+                    "globex",
+                    globex.try_run(names()).await.and_then(|seen| seen),
+                ),
+            }
+        });
+        for (who, seen) in join_all(runs).await {
+            match who {
+                "globex" => assert!(seen?.is_empty()),
+                _ => assert!(seen.is_err(), "{who} ran: {seen:?}"),
+            }
+        }
+
+        // Once the key is its own again, the burst runs.
+        twin.delete().await?;
+        let runs = (0..30).map(|_| acme.try_run(names()));
+        for seen in join_all(runs).await {
+            assert_eq!(seen??, ["Rocket"]);
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_burst_of_requests_to_many_tenants_stays_apart() -> laravel::Result<()> {
+    // Every way a request names its tenant, with the lookup cache on.
+    let app = common::configure_with([
+        ("TENANCY_HEADER", "X-Tenant"),
+        ("TENANCY_LOOKUP_CACHE", "60"),
+        ("TENANCY_MAX_OPEN_TENANTS", "3"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = tenants(6).await?;
+        for tenant in &tenants {
+            let only = format!("{}-only", tenant.slug);
+            tenant
+                .run(async { create!(Project { name: only }).await })
+                .await?;
+        }
+        create!(Project { name: "Central" }).await?;
+
+        let mut requests = Vec::new();
+        for round in 0..4 {
+            for tenant in &tenants {
+                requests.push(request(&app, tenant, round));
+            }
+            requests.push(Box::pin(async {
+                let response = app.get("/central/projects").await;
+                response.assert_ok();
+                assert_eq!(response.text(), "Central");
+            }));
+            requests.push(Box::pin(async {
+                app.get("/projects")
+                    .header("host", "nobody.localhost")
+                    .await
+                    .assert_not_found();
+            }));
+        }
+        join_all(requests).await;
+
+        Ok(())
+    })
+    .await
+}
+
+type Request<'a> = std::pin::Pin<Box<dyn Future<Output = ()> + 'a>>;
+
+/// One request to `tenant`, of a kind chosen by `round`, checked to answer with the tenant's own
+/// data.
+fn request<'a>(app: &'a Application, tenant: &'a Tenant, round: usize) -> Request<'a> {
+    let slug = tenant.slug.as_str();
+    let only = format!("{slug}-only");
+
+    match round {
+        0 => Box::pin(async move {
+            let response = app.get("/projects").for_tenant(tenant).await;
+            response.assert_ok();
+            assert_eq!(response.text(), only);
+        }),
+        1 => Box::pin(async move {
+            // A body that queries as it's read, after every middleware has returned.
+            let response = app.get("/projects.txt").for_tenant(tenant).await;
+            response.assert_ok();
+            assert_eq!(response.text(), format!("{only}\nas {slug}"));
+            let response = app.get("/lazy.txt").for_tenant(tenant).await;
+            assert!(
+                response.text().ends_with(&format!("projects=[{only}]")),
+                "{}",
+                response.text()
+            );
+        }),
+        2 => Box::pin(async move {
+            let response = app.get("/api/whoami").header("x-tenant", slug).await;
+            response.assert_ok();
+            assert_eq!(response.text(), slug);
+        }),
+        _ => Box::pin(async move {
+            let response = app.get("/settings").for_tenant(tenant).await;
+            response.assert_ok();
+            assert_eq!(response.text(), slug);
+            let response = app.get(format!("/{slug}/dashboard")).await;
+            assert_eq!(response.text(), slug);
+        }),
+    }
+}
+
+#[laravel::test(app = common::create)]
+async fn an_impersonation_token_redeemed_many_times_at_once_signs_in_once(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async {
+        create!(User {
+            name: "User",
+            email: "alice@acme.test",
+            password: "secret"
+        })
+        .await
+    })
+    .await?;
+    let token = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+
+    let attempts = (0..12).map(|_| async {
+        app.get(format!("/impersonate/{token}"))
+            .for_tenant(&acme)
+            .await
+            .status()
+    });
+    let statuses = join_all(attempts).await;
+
+    let signed_in = statuses
+        .iter()
+        .filter(|status| status.as_u16() == 200)
+        .count();
+    let refused = statuses
+        .iter()
+        .filter(|status| status.as_u16() == 403)
+        .count();
+    assert_eq!((signed_in, refused), (1, 11), "{statuses:?}");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn many_sign_ups_at_once_each_get_a_pending_tenant_of_their_own(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    app.command("tenants:pending-create --count 3")
+        .await
+        .assert_successful();
+
+    let claims = join_all((0..10).map(|_| Tenant::pull_pending())).await;
+
+    let mut claimed = Vec::new();
+    for claim in claims {
+        if let Some(tenant) = claim? {
+            claimed.push(tenant.slug);
+        }
+    }
+    claimed.sort();
+    claimed.dedup();
+    assert_eq!(claimed.len(), 3, "{claimed:?}");
+    assert!(Tenant::pull_pending().await?.is_none());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn workers_running_at_once_run_each_job_as_its_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("TENANCY_MAX_OPEN_TENANTS", "2"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = tenants(5).await?;
+        for round in 0..4 {
+            for tenant in &tenants {
+                tenant
+                    .run(async { RecordTenant.dispatch().await.map(drop) })
+                    .await?;
+            }
+            if round % 2 == 0 {
+                RecordTenant.dispatch().await?;
+            }
+        }
+
+        join_all((0..3).map(|_| app.command("queue:work --stop-when-empty").into_future())).await;
+
+        // Each job ran once, as the tenant that dispatched it.
+        for tenant in &tenants {
+            let ran = tenant.run(names()).await?;
+            assert_eq!(ran, vec![format!("ran as {}", tenant.slug); 4]);
+        }
+        assert_eq!(names().await?, vec!["ran as central".to_owned(); 2]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn tenants_deleted_and_recreated_under_load_never_reach_each_other() -> laravel::Result<()> {
+    // Keys are given to new tenants while other work runs, and while the old tenants' work may
+    // still be in flight.
+    let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "3")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let keys = ["acme", "globex", "initech"];
+        let mut current = BTreeMap::new();
+        for key in keys {
+            let tenant = tenant(key).await?;
+            let mark = format!("{key}#{}", tenant.id);
+            tenant
+                .run(async { create!(Project { name: mark }).await })
+                .await?;
+            current.insert(key, tenant);
+        }
+
+        for _ in 0..3 {
+            // Work bound to each tenant, still running when it's replaced. It reads once before,
+            // then waits until every key has a new owner and reads again.
+            let (replaced, waiting) = tokio::sync::watch::channel(false);
+            let stragglers: Vec<_> = current
+                .values()
+                .map(|tenant| {
+                    let mark = format!("{}#{}", tenant.slug, tenant.id);
+                    let tenant = tenant.clone();
+                    let mut waiting = waiting.clone();
+                    laravel::task::spawn(async move {
+                        tenant
+                            .run(async {
+                                let before = names().await;
+                                let _ = waiting.wait_for(|replaced| *replaced).await;
+                                let mut after = Vec::new();
+                                for _ in 0..5 {
+                                    after.push(names().await);
+                                    tokio::task::yield_now().await;
+                                }
+
+                                (mark, before, after)
+                            })
+                            .await
+                    })
+                })
+                .collect();
+            // Every straggler has read once, and holds its tenant's connection.
+            tokio::task::yield_now().await;
+
+            for key in keys {
+                let old = current.remove(key).expect("a tenant");
+                old.drop_database().await?;
+                Tenant::query()
+                    .filter(Tenant::id.eq(old.id))
+                    .delete()
+                    .await?;
+                let new = tenant(key).await?;
+                let mark = format!("{key}#{}", new.id);
+                new.run(async { create!(Project { name: mark }).await })
+                    .await?;
+                current.insert(key, new);
+                tokio::task::yield_now().await;
+            }
+
+            let _ = replaced.send(true);
+            for straggler in stragglers {
+                let (mark, before, after) = straggler.await.expect("no panic");
+                assert_eq!(before?, vec![mark.clone()]);
+                // Once its tenant is gone, its work fails: it never reads the new owner's data.
+                for read in after {
+                    assert!(read.is_err(), "{mark} read {read:?}");
+                }
+            }
+        }
+
+        for (key, tenant) in &current {
+            assert_eq!(tenant.run(names()).await?, [format!("{key}#{}", tenant.id)]);
+        }
+        assert!(names().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_renamed_under_load_keeps_its_work_to_itself() -> laravel::Result<()> {
+    // A tenant whose database changes while work is bound to it. Only run where a tenant's
+    // database is a database of its own: with schemas, the new name needs a schema made by hand.
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode != "database") {
+        return Ok(());
+    }
+    let app = common::create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        // A burst of work as both while `acme` moves to a database of its own name.
+        let before = acme.clone();
+        let reads = (0..20).map(|number| {
+            let tenant = if number % 2 == 0 { &before } else { &globex };
+            tenant.try_run(names())
+        });
+        let moved = async {
+            tokio::task::yield_now().await;
+            update!(acme {
+                database: Some("tenant_acme_moved".to_owned())
+            })
+            .await?;
+            acme.create_database().await
+        };
+        let (reads, moved) = futures_util::join!(join_all(reads), moved);
+        moved?;
+
+        for (number, seen) in reads.into_iter().enumerate() {
+            let seen = seen??;
+            if number % 2 == 1 {
+                assert_eq!(seen, ["Reactor"]);
+            } else {
+                assert!(!seen.contains(&"Reactor".to_owned()), "{seen:?}");
+            }
+        }
+        // Its new database is empty, and its work goes there now.
+        assert!(acme.run(names()).await?.is_empty());
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+
+        Ok(())
+    })
+    .await
+}
+
+async fn execute(sql: &str) -> laravel::Result<()> {
+    db::manager()
+        .default_connection()?
+        .query(db::sqlx::AssertSqlSafe(sql.to_owned()))
+        .statement()
+        .await
+        .map(drop)
+}
+
+#[laravel::test]
+async fn a_burst_on_a_tenant_whose_check_is_due_checks_it_once() -> laravel::Result<()> {
+    // A check is due a second after the last one.
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "1")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // Counts the checks that read the tenants with `acme`'s key, one per check.
+        let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = std::sync::Arc::clone(&checks);
+        db::listen(move |query| {
+            if query.sql.contains("tenants") && query.sql.contains("slug") {
+                counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+        checks.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let runs = (0..30).map(|_| acme.try_run(names()));
+        for seen in join_all(runs).await {
+            assert_eq!(seen??, ["Rocket"]);
+        }
+
+        // One run checks the tenant, and the rest wait for it and use its answer.
+        let checked = checks.load(std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(checked, 1, "the tenant was checked {checked} times");
+
+        Ok(())
+    })
+    .await
+}

@@ -1,5 +1,5 @@
-import { Link } from '@inertiajs/react';
-import { BookOpen, FolderGit2, LayoutGrid } from 'lucide-react';
+import { Link, usePage } from '@inertiajs/react';
+import { BookOpen, FolderGit2, LayoutGrid, LifeBuoy } from 'lucide-react';
 import AppLogo from '@/components/app-logo';
 import { NavFooter } from '@/components/nav-footer';
 import { NavMain } from '@/components/nav-main';
@@ -31,6 +31,7 @@ const footerNavItems: NavItem[] = [
 ];
 
 export function AppSidebar() {
+    const { auth } = usePage().props;
     const tenant = useCurrentTenant();
     const dashboard = tenantUrl(tenant, '/dashboard');
 
@@ -40,6 +41,7 @@ export function AppSidebar() {
             href: dashboard,
             icon: LayoutGrid,
         },
+        ...(auth.user?.is_admin ? [{ title: 'Support', href: '/admin/tenants', icon: LifeBuoy }] : []),
     ];
 
     return (

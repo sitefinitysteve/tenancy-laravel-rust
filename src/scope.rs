@@ -127,20 +127,53 @@ pub fn key() -> Option<String> {
     current().map(|bound| bound.key.clone())
 }
 
-/// The current tenant's key, for a helper that would return the wrong name without a context.
+/// The current tenant's key and primary key, for a helper that would return the wrong name
+/// without a context.
+///
+/// Names carry the primary key as well as the key, so a tenant given a deleted tenant's key
+/// doesn't inherit what's left under the old tenant's names: its cache entries, files, Redis keys,
+/// channel subscriptions, and throttle counts.
 #[track_caller]
-pub(crate) fn key_in(helper: &str) -> Option<String> {
+pub(crate) fn tenant_in(helper: &str) -> Option<(String, String)> {
     let context = context(helper);
-    // With `TENANCY_STRICT`, work that's neither a tenant's nor central gets no name at all. The
-    // name unchanged would be the one every tenant shares.
+    assert_somewhere(helper);
+
+    let bound = held(&context).filter(|_| !on_central())?;
+    assert_nameable(helper, &bound.key, &bound.id);
+
+    Some((bound.key.clone(), bound.id.clone()))
+}
+
+/// Panics when work that's neither a tenant's nor central asks for a name, with
+/// `TENANCY_STRICT`: the name unchanged would be the one every tenant shares.
+#[track_caller]
+pub(crate) fn assert_somewhere(helper: &str) {
     assert!(
         !nowhere(),
         "`{helper}` ran nowhere: with `TENANCY_STRICT`, run it as a tenant, or inside `tenancy::central(..)`"
     );
+}
 
-    held(&context)
-        .filter(|_| !on_central())
-        .map(|bound| bound.key.clone())
+/// Panics when a tenant's primary key can't go in a name.
+#[track_caller]
+pub(crate) fn assert_nameable(helper: &str, key: &str, id: &str) {
+    assert!(
+        nameable(id),
+        "`{helper}` can't name the tenant `{key}`: its primary key `{}` has to be made of ASCII \
+         letters, digits, `-`, and `_`, at most 64 of them, to go in a name",
+        id.escape_debug(),
+    );
+}
+
+/// Whether a primary key can go in a name as it is: an integer, a UUID, or a ULID can. A key with
+/// a separator in it, such as `/`, `:`, `.`, or `@`, could make two tenants' names the same, or
+/// climb out of a tenant's directory, so it's refused rather than escaped.
+pub(crate) fn nameable(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
 /// Binds the request's context to `bound` for the rest of its life, then runs the rest of the
@@ -255,4 +288,35 @@ pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
         framework::read_body_in_current_context(response)
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::nameable;
+
+    #[test]
+    fn a_primary_key_goes_in_a_name_only_when_it_cant_be_mistaken_for_another() {
+        for id in [
+            "7",
+            "01J9Z3K8Q4",
+            "0b0e8f5e-3c1a-4c4e-9a7e-2f6d1c3b5a90",
+            "a_b",
+        ] {
+            assert!(nameable(id), "{id}");
+        }
+        let long = "1".repeat(65);
+        for id in [
+            "",
+            "../globex",
+            "1:2",
+            "1.2",
+            "1@2",
+            "1/2",
+            "a b",
+            "é",
+            long.as_str(),
+        ] {
+            assert!(!nameable(id), "{id}");
+        }
+    }
 }
