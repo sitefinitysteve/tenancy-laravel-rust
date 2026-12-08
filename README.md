@@ -39,7 +39,7 @@ The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.14" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.15" }
 ```
 
 1. **Make a model for your tenants**, with a migration for its table, and implement `Tenantable` for it. Pin it to your default connection, and name the column that holds each tenant's key:
