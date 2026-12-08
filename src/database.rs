@@ -4,8 +4,8 @@ use std::sync::PoisonError;
 
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Database, Source};
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, DatabaseManager, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{self, Connection, DatabaseManager, Driver};
 
 use crate::framework::Seeder;
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
@@ -16,7 +16,7 @@ use crate::{framework, rows, scope};
 impl Tenancy {
     /// A connection to the server at `url` that isn't to any tenant's database, for the statements
     /// that create and drop one.
-    fn server(&self, url: &str, driver: Driver) -> Result<AnyConnection> {
+    fn server(&self, url: &str, driver: Driver) -> Result<Connection> {
         let database = match driver {
             Driver::Postgres => "postgres",
             // Every MySQL and MariaDB account can open `information_schema`.
@@ -35,7 +35,7 @@ impl Tenancy {
     /// MySQL takes no placeholder for a password, so it's written into those statements, and a
     /// listener that logs SQL would log it. A connection of a manager of its own reports to that
     /// manager's listeners, of which there are none.
-    fn unheard_server(&self, url: &str) -> Result<(DatabaseManager, AnyConnection)> {
+    fn unheard_server(&self, url: &str) -> Result<(DatabaseManager, Connection)> {
         let mut server = ConnectionConfig::new(tenant_url(url, "information_schema")?);
         server.max_connections = 1;
         let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
@@ -75,7 +75,7 @@ impl Tenancy {
     /// A connection of its own to the central database, for the statements that create and drop
     /// a schema. They mustn't join a transaction the caller has open on the central connection,
     /// which the tenant's own connection couldn't see into.
-    pub(crate) fn schemas(&self) -> Result<AnyConnection> {
+    pub(crate) fn schemas(&self) -> Result<Connection> {
         let mut central = self.shared_database()?;
         central.max_connections = 1;
         central.read = None;
@@ -466,7 +466,7 @@ impl Tenancy {
 /// could have made: one that can't sign in, has no powers of its own, and was granted no other
 /// role. A tenant's connection becomes its role, and dropping the tenant drops all the role owns,
 /// so a role that's anyone else's is refused.
-pub(crate) async fn tenant_role(central: &AnyConnection, name: &str) -> Result<bool> {
+pub(crate) async fn tenant_role(central: &Connection, name: &str) -> Result<bool> {
     let sql = format!(
         "SELECT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication \
          OR rolbypassrls OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid))::text \
@@ -521,7 +521,7 @@ fn without_password(error: &laravel::Error, user: &str, password: &str) -> larav
 /// MySQL reads `_` in a granted database's name as any one character, so a grant on
 /// `tenant_a_b` would also cover `tenant_a1b`, another tenant's. Escaped, it covers its own. With
 /// MySQL's `partial_revokes` on, names are read as they're written, and nothing is escaped.
-async fn granted(server: &AnyConnection, database: &str) -> String {
+async fn granted(server: &Connection, database: &str) -> String {
     // MariaDB has no `partial_revokes`, and always reads `_` as a wildcard.
     let literal = match server
         .query("SELECT @@GLOBAL.partial_revokes")
@@ -553,7 +553,7 @@ fn sqlite_file(server: &str, database: &str) -> Result<std::path::PathBuf> {
 
 /// Whether the MySQL database `database`, on the server `server` is connected to, has a table
 /// named `table`, as far as `server`'s user can see.
-async fn has_tenants_table(server: &AnyConnection, database: &str, table: &str) -> Result<bool> {
+async fn has_tenants_table(server: &Connection, database: &str, table: &str) -> Result<bool> {
     let literal = |text: &str| format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"));
     let sql = format!(
         "SELECT count(*) FROM information_schema.tables WHERE table_schema = {} AND table_name = {}",
@@ -568,7 +568,7 @@ async fn has_tenants_table(server: &AnyConnection, database: &str, table: &str) 
     Ok(row.try_get::<i64>(0)? > 0)
 }
 
-async fn exists(server: &AnyConnection, database: &str) -> Result<bool> {
+async fn exists(server: &Connection, database: &str) -> Result<bool> {
     let name = database.replace('\'', "''");
     let sql = format!("SELECT 1 FROM pg_database WHERE datname = '{name}'");
     let rows = server.query(AssertSqlSafe(sql)).select().await?;

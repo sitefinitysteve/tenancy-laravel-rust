@@ -1,8 +1,8 @@
-use laravel::db::{self, AnyTransaction, values};
+use laravel::db::{self, Transaction, values};
 
 /// A migration that writes a row as well as making a table, the way one that fills in defaults
 /// does. The row is written through the default connection, as a model would write it.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("settings", |table| {
             table.id();

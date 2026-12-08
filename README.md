@@ -30,11 +30,11 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early software. Laravel Rust is in beta, and this package works with any `0.2` release. CI tests the oldest and the newest every day. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
+> Early software. Laravel Rust is in beta, and this package works with any `0.3` release. CI tests the oldest and the newest every day. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
 
 ## Installation
 
-The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.2` release.
+The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.3` release.
 
 ```toml
 # Cargo.toml
@@ -127,7 +127,7 @@ Everything it does, next to `stancl/tenancy`, is in the [comparison below](#vers
 
 The [full documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/) goes through everything above, page by page:
 
-- **Introduction:** [Introduction](https://sitefinitysteve.github.io/tenancy-laravel-rust/), [Installation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation), [Upgrading to 0.12](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade)
+- **Introduction:** [Introduction](https://sitefinitysteve.github.io/tenancy-laravel-rust/), [Installation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation), [Upgrading to 0.15](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade), [Upgrading with a coding agent](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent)
 - **Concepts:** [Tenants](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants), [Shared tables, schemas, or databases](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes), [Running code as a tenant](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant), [How tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation), [User impersonation](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation)
 - **Identifying tenants:** [Tenant identification](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification)
 - **Tenant data:** [Migrations](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations), [Queues](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues), [Cache](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache), [Broadcasting](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting), [Search](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search), [Syncing resources](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing), [Files and URLs](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls)
@@ -184,7 +184,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Create and drop tenant databases | ✅ | ✅ | `create_database()`, `drop_database()` |
 | Hardened tenant connections | ✅ | ✅ | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), or that another tenant already uses, is refused before its first use. [Checked again](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0` |
 | Block SQLite `ATTACH` | ✅ | ❌ | |
-| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | Not supported in Laravel Rust yet (needs `migrate:fresh` events — see [laravel/rust-framework#795](https://github.com/laravel/rust-framework/issues/795) / [PR #816](https://github.com/laravel/rust-framework/pull/816)); run [`tenants:drop`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-drop) first |
+| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | Not supported: Laravel Rust 0.3 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-drop) first |
 | **Identification and routes** | | | |
 | By subdomain | ✅ | ✅ | Enabled automatically |
 | By custom domain | ✅ | ✅ | [`find_by_domain`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-domain-of-the-tenants-own) |

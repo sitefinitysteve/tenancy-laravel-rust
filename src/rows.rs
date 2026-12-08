@@ -4,9 +4,9 @@ use std::future::{Future, IntoFuture};
 use std::pin::Pin;
 
 use laravel::Result;
+use laravel::db::AssertSqlSafe;
 use laravel::db::schema::IntoColumns;
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{self, AnyConnection, AnyTransaction};
+use laravel::db::{self, Connection, Transaction};
 
 use crate::tenancy::{SETTING, quote};
 
@@ -22,7 +22,7 @@ const POLICY: &str = "tenancy";
 /// Call it in the migration that creates the table:
 ///
 /// ```ignore
-/// pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+/// pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 ///     tx.schema()
 ///         .create("projects", |table| {
 ///             table.id();
@@ -49,7 +49,7 @@ const POLICY: &str = "tenancy";
 /// table that already has rows, which have no tenant to belong to. Returns one, too, when the
 /// table has a unique index or a foreign key that would reach across tenants, and says what to
 /// use instead.
-pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Result<()> {
+pub async fn belongs_to_tenant(tx: &mut Transaction<'_>, table: &str) -> Result<()> {
     let name = quote(table, '"');
     let column = quote(COLUMN, '"');
     let index = quote(&format!("{table}_{COLUMN}_index"), '"');
@@ -160,7 +160,7 @@ pub async fn belongs_to_tenant(tx: &mut AnyTransaction<'_>, table: &str) -> Resu
 ///
 /// Returns an error when the index can't be created.
 pub async fn unique(
-    tx: &mut AnyTransaction<'_>,
+    tx: &mut Transaction<'_>,
     table: &str,
     columns: impl IntoColumns,
 ) -> Result<()> {
@@ -195,7 +195,7 @@ pub async fn unique(
 /// ```
 #[must_use = "name the table it refers to with `.on(..)`, and `.await` it"]
 pub fn foreign<'a, 't>(
-    tx: &'a mut AnyTransaction<'t>,
+    tx: &'a mut Transaction<'t>,
     table: &str,
     column: &str,
 ) -> PendingForeign<'a, 't> {
@@ -208,7 +208,7 @@ pub fn foreign<'a, 't>(
 
 /// A foreign key from a tenant's row, waiting for the table it refers to. See [`foreign`].
 pub struct PendingForeign<'a, 't> {
-    tx: &'a mut AnyTransaction<'t>,
+    tx: &'a mut Transaction<'t>,
     table: String,
     column: String,
 }
@@ -230,7 +230,7 @@ impl<'a, 't> PendingForeign<'a, 't> {
 /// A foreign key from a tenant's row to another of the tenant's rows. `.await` it to add it.
 #[must_use = "a foreign key does nothing until you `.await` it"]
 pub struct ForeignKey<'a, 't> {
-    tx: &'a mut AnyTransaction<'t>,
+    tx: &'a mut Transaction<'t>,
     table: String,
     column: String,
     parent: String,
@@ -326,7 +326,7 @@ impl<'a> IntoFuture for ForeignKey<'a, '_> {
 }
 
 /// Fails when `central` connects as a role that row-level security doesn't apply to.
-pub(crate) async fn check_role(central: &AnyConnection) -> Result<()> {
+pub(crate) async fn check_role(central: &Connection) -> Result<()> {
     let sql = "SELECT rolsuper OR rolbypassrls FROM pg_roles WHERE rolname = current_user";
     let rows = central.query(sql).select().await?;
     let exempt: bool = match rows.first() {

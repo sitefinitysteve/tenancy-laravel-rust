@@ -42,7 +42,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Create and drop tenant databases | ✅ | ✅ | `create_database()`, `drop_database()` |
 | Hardened tenant connections | ✅ | ✅ | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), or that another tenant already uses, is refused before its first use. [Checked again](/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0` |
 | Block SQLite `ATTACH` | ✅ | ❌ | |
-| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | Not supported in Laravel Rust yet (needs `migrate:fresh` events — see [laravel/rust-framework#795](https://github.com/laravel/rust-framework/issues/795) / [PR #816](https://github.com/laravel/rust-framework/pull/816)); run [`tenants:drop`](/guide/commands#tenants-drop) first |
+| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | Not supported: Laravel Rust 0.3 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](/guide/commands#tenants-drop) first |
 | **Identification and routes** | | | |
 | By subdomain | ✅ | ✅ | Enabled automatically |
 | By custom domain | ✅ | ✅ | [`find_by_domain`](/guide/identification#a-domain-of-the-tenants-own) |

@@ -561,7 +561,7 @@ async fn a_tenant_renamed_under_load_keeps_its_work_to_itself() -> laravel::Resu
 async fn execute(sql: &str) -> laravel::Result<()> {
     db::manager()
         .default_connection()?
-        .query(db::sqlx::AssertSqlSafe(sql.to_owned()))
+        .query(db::AssertSqlSafe(sql.to_owned()))
         .statement()
         .await
         .map(drop)
@@ -578,11 +578,18 @@ async fn a_burst_on_a_tenant_whose_check_is_due_checks_it_once() -> laravel::Res
         acme.run(async { create!(Project { name: "Rocket" }).await })
             .await?;
 
-        // Counts the checks that read the tenants with `acme`'s key, one per check.
+        // Counts the checks that read the tenants with `acme`'s key, one per check. Only the
+        // `where` clause is looked at: a check also reads the tenants using `acme`'s database, and
+        // that query lists the key's column among the ones it selects.
         let checks = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counted = std::sync::Arc::clone(&checks);
         db::listen(move |query| {
-            if query.sql.contains("tenants") && query.sql.contains("slug") {
+            if query.sql.contains("tenants")
+                && query
+                    .sql
+                    .split_once(" where ")
+                    .is_some_and(|(_, filter)| filter.contains("slug"))
+            {
                 counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             }
         });

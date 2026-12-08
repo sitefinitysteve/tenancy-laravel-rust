@@ -10,8 +10,8 @@
 use std::sync::atomic::{AtomicU32, Ordering};
 
 use laravel::Result;
-use laravel::db::sqlx::AssertSqlSafe;
-use laravel::db::{AnyConnection, Driver};
+use laravel::db::AssertSqlSafe;
+use laravel::db::{Connection, Driver};
 
 /// What follows the configured prefix in every test's database names.
 const MARKER: &str = "test_";
@@ -69,7 +69,7 @@ fn is_stale(name: &str, configured: &str) -> bool {
 }
 
 /// Drops the test databases on `server` that finished test runs left behind.
-pub(crate) async fn sweep_server(server: &AnyConnection, configured: &str) -> Result<()> {
+pub(crate) async fn sweep_server(server: &Connection, configured: &str) -> Result<()> {
     let (list, quote, force) = match server.driver() {
         Driver::Postgres => ("SELECT datname FROM pg_database", '"', " WITH (FORCE)"),
         Driver::MySql | Driver::MariaDb => (
@@ -111,7 +111,7 @@ pub(crate) async fn sweep_server(server: &AnyConnection, configured: &str) -> Re
 }
 
 /// Drops the test schemas in `central`'s database that finished test runs left behind.
-pub(crate) async fn sweep_schemas(central: &AnyConnection, configured: &str) -> Result<()> {
+pub(crate) async fn sweep_schemas(central: &Connection, configured: &str) -> Result<()> {
     let list = "SELECT schema_name FROM information_schema.schemata";
 
     for row in central.query(list).select().await?.iter() {

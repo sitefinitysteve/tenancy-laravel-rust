@@ -1468,7 +1468,7 @@ async fn database_name() -> laravel::Result<String> {
 async fn value(sql: String) -> laravel::Result<String> {
     let rows = db::manager()
         .default_connection()?
-        .query(db::sqlx::AssertSqlSafe(sql))
+        .query(db::AssertSqlSafe(sql))
         .select()
         .await?;
 
@@ -1478,7 +1478,7 @@ async fn value(sql: String) -> laravel::Result<String> {
 async fn execute(sql: impl Into<String>) -> laravel::Result<()> {
     db::manager()
         .default_connection()?
-        .query(db::sqlx::AssertSqlSafe(sql.into()))
+        .query(db::AssertSqlSafe(sql.into()))
         .statement()
         .await
         .map(drop)
@@ -1706,7 +1706,8 @@ async fn a_request_that_writes_is_refused_with_another_tenants_session() -> lara
             .with_cookies_from(&remembered)
             .for_tenant(&globex)
             .await
-            .assert_status(419);
+            .assert_status(403)
+            .assert_header("x-csrf-error", "token-mismatch");
         assert!(globex.run(names()).await?.is_empty());
         // A request with no session of its own is still welcome.
         app.post("/record").for_tenant(&globex).await.assert_ok();
@@ -1999,7 +2000,7 @@ async fn a_tenants_database_user_reaches_no_other_database() -> laravel::Result<
                 let rows = db::manager()
                     .default_connection()
                     .expect("a connection")
-                    .query(db::sqlx::AssertSqlSafe(sql))
+                    .query(db::AssertSqlSafe(sql))
                     .select()
                     .await;
 

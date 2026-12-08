@@ -43,7 +43,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.2.0', 'latest']
+        laravel: ['0.3.0', 'latest']
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         isolation: [database, schema]
-        laravel: ['0.2.0', 'latest']
+        laravel: ['0.3.0', 'latest']
     services:
       postgres:
         image: postgres:18
@@ -91,7 +91,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.2.0', 'latest']
+        laravel: ['0.3.0', 'latest']
     services:
       postgres:
         image: postgres:18
@@ -122,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        laravel: ['0.2.0', 'latest']
+        laravel: ['0.3.0', 'latest']
     services:
       mysql:
         image: mysql:8.4

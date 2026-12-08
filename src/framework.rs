@@ -6,11 +6,12 @@
 
 use laravel::Result;
 use laravel::context::Context;
-use laravel::db::{AnyConnection, Migrations};
+use laravel::db::{Connection, Migrations};
 use laravel::http::Response;
 use laravel_internals::context::{InContext, Internals as _};
-use laravel_internals::db::migrations::Migrator;
 use laravel_internals::db::migrations::schema_dump::{self, SchemaFile};
+use laravel_internals::db::migrations::{MigrationsInternals as _, Migrator};
+use laravel_internals::db::seeders::SeedersInternals as _;
 
 /// The current context's own `T`, created the first time it's asked for.
 ///
@@ -56,15 +57,12 @@ pub(crate) async fn tenant_dump() -> Result<Option<SchemaFile>> {
 
 /// Writes the schema of `connection`'s database to `path`, with the rows of its `migrations`
 /// table and no other rows.
-pub(crate) async fn dump(connection: &AnyConnection, path: &std::path::Path) -> Result<()> {
+pub(crate) async fn dump(connection: &Connection, path: &std::path::Path) -> Result<()> {
     schema_dump::dump(connection, path, true).await
 }
 
 /// Whether every one of `migrations` has run on `connection`'s database.
-pub(crate) async fn is_migrated(
-    connection: AnyConnection,
-    migrations: &Migrations,
-) -> Result<bool> {
+pub(crate) async fn is_migrated(connection: Connection, migrations: &Migrations) -> Result<bool> {
     let migrator = Migrator {
         connection,
         migrations,
@@ -82,7 +80,7 @@ pub(crate) async fn is_migrated(
 /// Runs the migrations that haven't run on `connection` yet, and returns how many ran. A database
 /// no migration has run on is built from `dump` first, when there is one.
 pub(crate) async fn migrate(
-    connection: AnyConnection,
+    connection: Connection,
     migrations: &Migrations,
     dump: Option<&SchemaFile>,
     starting: impl FnMut(&str),
@@ -164,6 +162,14 @@ pub(crate) fn read_body_in_current_context(mut response: Response) -> Response {
     *response.body_mut() = InContext::wrap(body, context, tracing::Span::current());
 
     response
+}
+
+/// The seeder named `name`, or the default one when `name` is `None`.
+pub(crate) fn find_seeder(
+    seeders: &laravel::db::Seeders,
+    name: Option<&str>,
+) -> Result<&'static Seeder> {
+    seeders.find(name)
 }
 
 /// A seeder the application registered with `#[seeder]`.

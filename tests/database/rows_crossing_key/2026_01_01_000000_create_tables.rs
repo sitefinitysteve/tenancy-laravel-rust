@@ -1,7 +1,7 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// A plain foreign key to a table whose rows belong to tenants.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query("CREATE TABLE projects (id bigserial PRIMARY KEY)")
         .statement()
         .await?;

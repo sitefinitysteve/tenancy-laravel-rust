@@ -1,9 +1,9 @@
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
 /// Tables that refer to each other, so a tenant's rows can't be deleted in just any order, and
 /// `users`, whose emails are unique within each tenant, and `comments`, which outlive the
 /// assignment they were on.
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.query(
         "CREATE TABLE assignments (\
          id bigserial PRIMARY KEY, \

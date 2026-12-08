@@ -1,5 +1,57 @@
 # Upgrading
 
+## To 0.15 from 0.14
+
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent) for a prompt you can paste into it.
+
+### Laravel Rust 0.3
+
+**Impact:** High. 0.15 works with Laravel Rust `0.3` releases only.
+
+Upgrade your application to Laravel Rust `0.3` first, following its [upgrade guide](https://laravel.com/rust/docs/upgrade). Then change your tenant migrations the same way as your central ones: they take `&mut Transaction<'_>`, or `&Connection` when they run without a transaction.
+
+**What to search for:** `AnyTransaction` and `AnyConnection` in `database/migrations/tenant/`.
+
+```rust
+// Before
+use laravel::db::AnyTransaction;
+
+pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+
+// After
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+```
+
+`make:tenant-migration` writes the new form.
+
+### Deleting a tenant
+
+**Impact:** Low.
+
+Laravel Rust 0.3's connection pool can hand out a connection that a query was taking just as the pool closed, after `drop_database()` has stopped waiting for the tenant's work. Stop a tenant's work before you delete it, and don't give its key to a new tenant straight away. See [Isolation](/guide/isolation).
+
+### Another tenant's session
+
+**Impact:** Low.
+
+A state-changing request that brings a session from another tenant, or from a central domain, is refused the way Laravel 0.3 refuses a stale CSRF token: with its `TokenMismatch` error, a `403` response and an `X-CSRF-Error: token-mismatch` header. It used to get `419`.
+
+**What to search for:** `419` in your tests and frontend. Check for `TokenMismatch` on the server, or the `X-CSRF-Error` header in the browser, as Laravel's upgrade guide describes. An `errors.render(|_: &TokenMismatch, ..|)` handler that redirects expired Inertia forms handles these requests too.
+
+### Throttle counts
+
+**Impact:** Low.
+
+`tenancy::http::Throttle` names a tenant's counts after its limits in a new way when you give it no `bucket`. Inside a tenant, those counts start again from zero once, at deploy.
+
+### Database URLs
+
+**Impact:** Low.
+
+The URL tenants' connections are made from can't set `dbname`, `user`, or `password` in its query string, and a SQLite one can't set `mode=memory`. Laravel 0.3 reads these options over the database and user in the URL itself, so tenants could have connected to the database the option names, or all shared one in-memory database. Tenants' work fails with an error until you remove the option. Put the database and user in the URL itself.
+
 ## To 0.14 from 0.13
 
 ### Names carry the tenant's primary key

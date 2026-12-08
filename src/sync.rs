@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::Result;
-use laravel::db::{self, AnyTransaction, Builder, FromRow, Value, Values, col, values};
+use laravel::db::{self, Builder, FromRow, Transaction, Value, Values, col, values};
 use laravel::event::{Dispatcher, Event};
 use laravel::model::{Changes, Column, Deleted, Model, Updated};
 use laravel::queue::{Queueable, job};
@@ -306,7 +306,7 @@ impl<M: Model, N> Columns<M, N> {
 #[macro_export]
 macro_rules! __sync_tables {
     () => {
-        pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             $crate::sync::__create_tables(tx).await
         }
     };
@@ -316,7 +316,7 @@ macro_rules! __sync_tables {
 pub use crate::__sync_tables as tables;
 
 #[doc(hidden)]
-pub async fn __create_tables(tx: &mut AnyTransaction<'_>) -> Result<()> {
+pub async fn __create_tables(tx: &mut Transaction<'_>) -> Result<()> {
     tx.query(
         "CREATE TABLE tenant_resources (\
          resource varchar(64) NOT NULL, \

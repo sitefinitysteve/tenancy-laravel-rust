@@ -35,7 +35,7 @@ use std::str::FromStr;
 use std::time::Duration;
 
 use laravel::Result;
-use laravel::db::{self, AnyTransaction, col, values};
+use laravel::db::{self, Transaction, col, values};
 use laravel::http::Redirect;
 
 use crate::scope;
@@ -49,7 +49,7 @@ const TABLE: &str = "tenant_impersonation_tokens";
 #[macro_export]
 macro_rules! __impersonation_table {
     () => {
-        pub async fn migrate(tx: &mut ::laravel::db::AnyTransaction<'_>) -> ::laravel::Result<()> {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
             $crate::impersonation::__create_tables(tx).await
         }
     };
@@ -59,7 +59,7 @@ macro_rules! __impersonation_table {
 pub use crate::__impersonation_table as table;
 
 #[doc(hidden)]
-pub async fn __create_tables(tx: &mut AnyTransaction<'_>) -> Result<()> {
+pub async fn __create_tables(tx: &mut Transaction<'_>) -> Result<()> {
     tx.query(
         "CREATE TABLE tenant_impersonation_tokens (\
          token varchar(64) NOT NULL PRIMARY KEY, \

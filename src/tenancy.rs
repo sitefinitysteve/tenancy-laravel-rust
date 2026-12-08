@@ -9,7 +9,7 @@ use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Source};
 use laravel::container::Inject;
 use laravel::context::Context;
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Migrations};
 use sha2::Sha256;
 
@@ -63,7 +63,7 @@ pub struct Tenancy {
     generations: AtomicU64,
     /// The pools of tenants being dropped that may still have work using them, by tenant key.
     /// Kept until that work is done, so a drop that's tried again waits for it too.
-    closing: Mutex<HashMap<String, Vec<db::AnyConnection>>>,
+    closing: Mutex<HashMap<String, Vec<db::Connection>>>,
     /// One lock for each tenant key whose check is under way, so work that arrives meanwhile
     /// waits for that check instead of running one of its own.
     checking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -1036,7 +1036,7 @@ impl Tenancy {
         &self,
         tenant: &Entry,
         database: &str,
-        pool: Option<db::AnyConnection>,
+        pool: Option<db::Connection>,
     ) -> Result<()> {
         let isolation = self.isolation()?;
         // First, since it only reads the central database.
@@ -1073,7 +1073,7 @@ impl Tenancy {
         &self,
         tenant: &Entry,
         database: &str,
-        pool: Option<&db::AnyConnection>,
+        pool: Option<&db::Connection>,
     ) -> Result<()> {
         let isolation = self.isolation()?;
         let found = if let Some(pool) = pool {
@@ -1130,7 +1130,7 @@ impl Tenancy {
     /// too.
     async fn has_tenants_table(
         &self,
-        connection: &db::AnyConnection,
+        connection: &db::Connection,
         isolation: Isolation,
         database: &str,
     ) -> Result<bool> {
@@ -1506,6 +1506,20 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         Some((location, query)) => (location, Some(query)),
         None => (url, None),
     };
+    // The tenant's database is named in the URL's path. Laravel lets some options name another
+    // database instead, or sign in as someone else, and SQLite's `mode=memory` leaves the file
+    // out altogether, so every tenant would open one shared in-memory database.
+    for (option, value) in query.map(options).unwrap_or_default() {
+        let names_another = matches!(option.as_str(), "dbname" | "user" | "password")
+            || (location.starts_with("sqlite:") && option == "mode" && value == "memory");
+        if names_another {
+            return Err(laravel::Error::msg(format!(
+                "a database URL that tenants' URLs are made from can't set `{option}={value}`: \
+                     the package names each tenant's database, and signs in as the URL's user. Put \
+                     the database and user in the URL itself"
+            )));
+        }
+    }
     let location = if let Some(path) = location.strip_prefix("sqlite:") {
         let path = path.strip_prefix("//").unwrap_or(path);
         if path.is_empty() || path == ":memory:" {
@@ -1536,6 +1550,47 @@ pub(crate) fn tenant_url(url: &str, database: &str) -> Result<String> {
         Some(query) => format!("{location}?{query}"),
         None => location,
     })
+}
+
+/// The options in a URL's query, decoded as Laravel reads them.
+fn options(query: &str) -> Vec<(String, String)> {
+    let decode = |text: &str| {
+        let bytes = text.as_bytes();
+        let mut decoded = Vec::with_capacity(bytes.len());
+        let mut index = 0;
+        while index < bytes.len() {
+            let byte = bytes[index];
+            let escaped = (byte == b'%')
+                .then(|| text.get(index + 1..index + 3))
+                .flatten()
+                .and_then(|hex| u8::from_str_radix(hex, 16).ok());
+            match (byte, escaped) {
+                (_, Some(escaped)) => {
+                    decoded.push(escaped);
+                    index += 3;
+                }
+                (b'+', None) => {
+                    decoded.push(b' ');
+                    index += 1;
+                }
+                (byte, None) => {
+                    decoded.push(byte);
+                    index += 1;
+                }
+            }
+        }
+
+        String::from_utf8_lossy(&decoded).into_owned()
+    };
+
+    query
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .map(|pair| {
+            let (option, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(option), decode(value))
+        })
+        .collect()
 }
 
 /// The user a database URL signs in as, such as `root` in `mysql://root:secret@db/app`.
@@ -1608,6 +1663,43 @@ mod tests {
     #[test]
     fn an_in_memory_database_cant_hold_tenants() {
         assert!(tenant_url("sqlite::memory:", "tenant_acme").is_err());
+        // Laravel opens one shared in-memory database for every such URL, whatever its file.
+        for url in [
+            "sqlite://storage/central.sqlite?mode=memory&cache=shared",
+            "sqlite://storage/central.sqlite?mode=memory",
+            "sqlite://storage/central.sqlite?%6Dode=%6Demory",
+        ] {
+            assert!(tenant_url(url, "tenant_acme").is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_tenant_url_cant_name_another_database_or_user_in_its_options() {
+        for url in [
+            "postgres://app@db/laravel?dbname=central",
+            "postgres://app@db/laravel?sslmode=require&dbname=central",
+            "postgres://app@db/laravel?db%6Eame=central",
+            "postgres://app@db/laravel?user=postgres",
+            "postgres://app@db/laravel?password=secret",
+            "mysql://root@db/laravel?user=admin",
+        ] {
+            assert!(tenant_url(url, "tenant_acme").is_err(), "{url}");
+        }
+        // Other options are kept.
+        assert!(
+            tenant_url(
+                "postgres://app@db/laravel?sslmode=require&application_name=app",
+                "tenant_acme"
+            )
+            .is_ok()
+        );
+        assert!(
+            tenant_url(
+                "sqlite://storage/central.sqlite?mode=rwc&cache=shared",
+                "tenant_acme"
+            )
+            .is_ok()
+        );
     }
 
     #[test]

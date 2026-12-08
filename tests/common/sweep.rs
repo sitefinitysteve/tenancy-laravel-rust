@@ -8,7 +8,7 @@
 use std::sync::Once;
 
 use laravel::config::database::{ConnectionConfig, Database};
-use laravel::db::sqlx::AssertSqlSafe;
+use laravel::db::AssertSqlSafe;
 use laravel::db::{DatabaseManager, Driver};
 
 /// Drops the databases on `server` named `<prefix>_<process>_...` whose process has finished,

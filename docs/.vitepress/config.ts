@@ -27,6 +27,7 @@ export default defineConfig({
           { text: 'Introduction', link: '/' },
           { text: 'Installation', link: '/guide/installation' },
           { text: 'Upgrading', link: '/guide/upgrade' },
+          { text: 'Upgrading with an agent', link: '/guide/upgrade-with-an-agent' },
         ],
       },
       {

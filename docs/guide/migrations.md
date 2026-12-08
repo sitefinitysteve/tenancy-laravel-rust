@@ -11,9 +11,9 @@ Both sets are written the same way, following Laravel's [migrations guide](https
 
 ```rust
 // database/migrations/tenant/2026_12_01_000000_create_projects_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("projects", |table| {
             table.id();

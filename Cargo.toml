@@ -15,10 +15,10 @@ include = ["/src/**", "/Cargo.toml", "/README.md", "/LICENSE"]
 name = "tenancy"
 
 [dependencies]
-# Any 0.2 release. `src/framework.rs` uses internals that a patch release could change,
+# Any 0.3 release. `src/framework.rs` uses internals that a patch release could change,
 # so CI runs every job on the oldest version and on the newest, and checks the newest every day.
-laravel-rust = { version = ">=0.2.0, <0.3", default-features = false, features = ["database"] }
-laravel-internals = { package = "laravel-rust-database", version = ">=0.2.0, <0.3", default-features = false, features = ["database"] }
+laravel-rust = { version = ">=0.3.0, <0.4", default-features = false, features = ["database"] }
+laravel-internals = { package = "laravel-rust-database", version = ">=0.3.0, <0.4", default-features = false, features = ["database"] }
 hmac = "0.13"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -35,7 +35,7 @@ tracing = "0.1"
 features = ["laravel-rust/database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = ">=0.2.0, <0.3", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql", "search"] }
+laravel-rust = { version = ">=0.3.0, <0.4", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql", "search"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
 tempfile = "3"

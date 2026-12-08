@@ -3,7 +3,7 @@
 This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-This package supports every Laravel Rust `0.2` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.3` will need a new release of this package.
+This package supports every Laravel Rust `0.3` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.4` will need a new release of this package.
 :::
 
 ## Add the package
@@ -22,9 +22,9 @@ Tenants are stored as rows of a model you own, just like users. Start with a mig
 
 ```rust
 // database/migrations/2026_12_01_000000_create_tenants_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("tenants", |table| {
             table.id();

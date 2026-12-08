@@ -131,9 +131,9 @@ Create the copy table in `database/migrations/tenant`. Include a link column wit
 
 ```rust
 // database/migrations/tenant/2026_12_02_000000_create_members_table.rs
-use laravel::db::AnyTransaction;
+use laravel::db::Transaction;
 
-pub async fn migrate(tx: &mut AnyTransaction<'_>) -> laravel::Result<()> {
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
     tx.schema()
         .create("members", |table| {
             table.id();

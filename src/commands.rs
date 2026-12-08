@@ -116,7 +116,7 @@ pub async fn migrate(
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let seeder = (seed || seeder.is_some())
-        .then(|| seeders.find(seeder.as_deref()))
+        .then(|| crate::framework::find_seeder(&seeders, seeder.as_deref()))
         .transpose()?;
     if !confirmed(force, console).await? {
         return Ok(1);
@@ -164,7 +164,7 @@ pub async fn fresh(
     console: &mut Console,
 ) -> laravel::Result<u8> {
     let seeder = (seed || seeder.is_some())
-        .then(|| seeders.find(seeder.as_deref()))
+        .then(|| crate::framework::find_seeder(&seeders, seeder.as_deref()))
         .transpose()?;
     if !confirmed(force, console).await? {
         return Ok(1);
@@ -288,7 +288,7 @@ pub async fn seed(
     seeders: Inject<Seeders>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let seeder = seeders.find(seeder.as_deref())?;
+    let seeder = crate::framework::find_seeder(&seeders, seeder.as_deref())?;
     if !confirmed(force, console).await? {
         return Ok(1);
     }
@@ -582,9 +582,9 @@ impl Stub {
         };
 
         format!(
-            "use laravel::db::AnyTransaction;
+            "use laravel::db::Transaction;
 
-pub async fn migrate({parameter}: &mut AnyTransaction<'_>) -> laravel::Result<()> {{
+pub async fn migrate({parameter}: &mut Transaction<'_>) -> laravel::Result<()> {{
 {body}
 }}
 "

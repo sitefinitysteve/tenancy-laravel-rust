@@ -42,7 +42,7 @@ In schema-per-tenant mode, a tenant's search path cannot include the schema hold
 
 ## Sessions belong to where they began
 
-Browsers send session cookies to whatever matching host receives them, and shared session stores hold every tenant's sessions together. To keep them apart, each session stores the tenant key where it was created. If a request presents that session to a different tenant or to a central domain, the package replaces it with a fresh empty session. State-changing requests fail with `419`, because they were built for the original session.
+Browsers send session cookies to whatever matching host receives them, and shared session stores hold every tenant's sessions together. To keep them apart, each session stores the tenant key where it was created. If a request presents that session to a different tenant or to a central domain, the package replaces it with a fresh empty session. State-changing requests are refused the way a stale CSRF token is (`403`, with an `X-CSRF-Error: token-mismatch` header), because they were built for the original session.
 
 ## Names follow Laravel, then Tenancy for Laravel
 

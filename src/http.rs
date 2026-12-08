@@ -416,7 +416,11 @@ fn replace_session(request: &Request) -> laravel::Result<()> {
     request.session()?.invalidate()?;
     let reads = matches!(request.method().as_str(), "GET" | "HEAD" | "OPTIONS");
 
-    laravel::abort_unless(reads, 419)
+    if reads {
+        return Ok(());
+    }
+
+    Err(laravel::http::middleware::TokenMismatch.into())
 }
 
 /// Starts a new, empty session when the request's session belongs to another tenant than `owner`
@@ -634,14 +638,12 @@ impl Throttle {
         // none. A tenant's counts take the tenant's name as well, so the bucket is always given.
         if let Some(tenant) = scope::current() {
             let bucket = self.bucket.clone().unwrap_or_else(|| {
-                // In the order Laravel keeps them, so the same limits given in another order
-                // count together.
-                let mut limits: Vec<_> = std::iter::once(&self.limit).chain(&self.more).collect();
-                limits.sort_by_key(|limit| (limit.millis(), limit.max()));
-                let limits: Vec<_> = limits
-                    .iter()
-                    .map(|limit| format!("{}/{}", limit.max(), limit.millis()))
+                // Sorted, so the same limits given in another order count together.
+                let mut limits: Vec<_> = std::iter::once(&self.limit)
+                    .chain(&self.more)
+                    .map(fingerprint)
                     .collect();
+                limits.sort();
 
                 limits.join(":")
             });
@@ -657,6 +659,60 @@ impl Throttle {
             ThrottleKey::Custom(key) => throttle.by(key.clone()),
         }
     }
+}
+
+/// A name for `limit` that's the same in every process and build, and differs for different
+/// limits. Laravel keeps a limit's count and span to itself, so the name is a digest of what its
+/// `Hash` writes.
+fn fingerprint(limit: &Limit) -> String {
+    use std::hash::{Hash as _, Hasher};
+
+    use sha2::{Digest as _, Sha256};
+
+    /// Feeds what's hashed into SHA-256, with numbers in one byte order on every machine.
+    struct Stable(Sha256);
+
+    impl Hasher for Stable {
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.update(bytes);
+        }
+
+        fn write_u8(&mut self, number: u8) {
+            self.0.update([number]);
+        }
+
+        fn write_u16(&mut self, number: u16) {
+            self.0.update(number.to_le_bytes());
+        }
+
+        fn write_u32(&mut self, number: u32) {
+            self.0.update(number.to_le_bytes());
+        }
+
+        fn write_u64(&mut self, number: u64) {
+            self.0.update(number.to_le_bytes());
+        }
+
+        fn write_u128(&mut self, number: u128) {
+            self.0.update(number.to_le_bytes());
+        }
+
+        fn write_usize(&mut self, number: usize) {
+            self.0.update((number as u64).to_le_bytes());
+        }
+
+        fn finish(&self) -> u64 {
+            unreachable!("only the digest is read")
+        }
+    }
+
+    let mut hasher = Stable(Sha256::new());
+    limit.hash(&mut hasher);
+
+    hasher.0.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 impl Middleware for Throttle {
@@ -682,7 +738,9 @@ mod tests {
     use laravel::axum::http::HeaderMap;
     use laravel::axum::http::header::HeaderValue;
 
-    use super::single;
+    use laravel::rate_limit::Limit;
+
+    use super::{fingerprint, single};
 
     #[test]
     fn a_header_that_could_name_two_tenants_names_none() {
@@ -703,5 +761,22 @@ mod tests {
             HeaderValue::from_bytes(b"acm\xe9").expect("a header value"),
         );
         assert!(single(&headers, "x-tenant").is_err());
+    }
+
+    #[test]
+    fn a_limit_has_one_name_everywhere() {
+        // The same in every process and build, so servers count together.
+        assert_eq!(fingerprint(&Limit::per_minute(60)), "a434a7c88267bbe7");
+
+        // Other limits count apart.
+        let names = [
+            Limit::per_minute(60),
+            Limit::per_minute(61),
+            Limit::per_second(60),
+            Limit::per_hour(60),
+        ]
+        .map(|limit| fingerprint(&limit));
+        let distinct: std::collections::BTreeSet<_> = names.iter().collect();
+        assert_eq!(distinct.len(), names.len());
     }
 }

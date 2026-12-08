@@ -125,7 +125,7 @@ Sessions stay bound to the tenant they started in, regardless of which session d
 
 The provider registers this check in the `web` middleware group automatically.
 
-Read requests continue as a guest with the fresh empty session. State-changing requests like `POST` fail with `419` (the same response as a stale CSRF token), because the request was built for a different session.
+Read requests continue as a guest with the fresh empty session. State-changing requests like `POST` are refused with Laravel's `TokenMismatch` error, the same `403` response, with an `X-CSRF-Error: token-mismatch` header, that a stale CSRF token gets. They were built for a different session. If you redirect expired Inertia forms back with `errors.render(|_: &TokenMismatch, ..|)`, these requests get the same redirect.
 
 ## Tenant routes and central routes
 

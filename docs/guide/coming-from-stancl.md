@@ -117,5 +117,5 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
 - `tenants:run`: Laravel Rust starts every console command in its own central context, so one command cannot re-dispatch another command inside a tenant scope. [Write a custom command](/guide/commands#writing-a-command-of-your-own) that flattens `tenancy::console::Tenants` for `--tenant` / `--skip-tenant` and calls `tenant.run(..)` instead.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
-- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust does not yet dispatch database refresh events before dropping tables (see [laravel/rust-framework#795](https://github.com/laravel/rust-framework/issues/795) and [PR #816](https://github.com/laravel/rust-framework/pull/816)), so run `tenants:drop` first.
+- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.3 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.
