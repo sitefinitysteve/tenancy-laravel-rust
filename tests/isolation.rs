@@ -269,17 +269,21 @@ async fn a_panic_or_a_cancelled_future_leaves_no_tenant_behind(
     assert!(panicked.is_err());
     assert_eq!(here(), central());
 
-    let cancelled = tokio::time::timeout(
-        Duration::from_millis(20),
-        acme.run(async {
+    // Cancel only once the work has written to the tenant's database, so the
+    // future is always dropped partway through, however long the pool takes
+    // to open.
+    let (wrote, written) = tokio::sync::oneshot::channel::<()>();
+    let cancelled = tokio::select! {
+        finished = acme.run(async move {
             create!(Project { name: "Before" }).await?;
+            let _ = wrote.send(());
             tokio::time::sleep(Duration::from_secs(5)).await;
 
             create!(Project { name: "Never" }).await
-        }),
-    )
-    .await;
-    assert!(cancelled.is_err());
+        }) => Some(finished),
+        _ = written => None,
+    };
+    assert!(cancelled.is_none());
     assert_eq!(here(), central());
     assert!(names().await?.is_empty());
     assert_eq!(acme.run(names()).await?, ["Before"]);
