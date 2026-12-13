@@ -49,6 +49,47 @@ If a tenant needs to dispatch a job that should run centrally (such as recording
 tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
 ```
 
+## Notifications and mail
+
+Laravel queues each email, text message, and notification delivery as a job of its own. A tenant can't add `TenantAware` to them, so they run in the central context.
+
+Laravel's mail and SMS deliveries send what was rendered when the tenant queued them, so running centrally is what you want. Workers don't warn about them. An attachment added with `from_storage` or `from_storage_disk` is read when the email is sent, from the path it was given when queued, so build that path with [`tenancy::storage::path`](/guide/files-and-urls) and keep the file until the email has gone. A mail transport of your own also runs centrally: give it everything it needs in the email itself.
+
+A [notification channel](https://laravel.com/rust/docs/notifications#writing-a-channel) of your own runs its `send` in the central context too. If it touches tenant data, as an in-app inbox that inserts into the tenant's `notifications` table does, wrap that work in `tenancy::queue::as_tenant`, which finds the tenant from the delivery job:
+
+```rust
+use laravel::model::create;
+use laravel::notification;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy)]
+pub struct Inbox;
+
+#[derive(Serialize, Deserialize)]
+pub struct InboxMessage {
+    pub text: String,
+}
+
+#[notification::channel(name = "inbox")]
+impl Inbox {
+    async fn send(user_id: i64, message: InboxMessage) -> laravel::Result<()> {
+        tenancy::queue::as_tenant(async {
+            // `Notification` is your application's model of the tenant's table.
+            create!(Notification { user_id: user_id, text: message.text }).await.map(drop)
+        })
+        .await
+    }
+}
+```
+
+Workers can't tell that `send` used `as_tenant`, so they warn that the delivery ran centrally. A channel's deliveries run under the channel's `name`, so add it to `TENANCY_CENTRAL_JOBS` to quiet that warning, once its work is wrapped:
+
+```ini
+TENANCY_CENTRAL_JOBS=inbox
+```
+
+`TENANCY_CENTRAL_JOBS` lists the jobs, by the name `#[job]` registers them under, that a tenant may dispatch and that run centrally on purpose. It adds to the built-in `laravel.mail.deliver.v1` and `laravel.sms.deliver.v1`. To take those off, change `central_jobs` in `with_config`.
+
 ## Give jobs IDs, not models
 
 Laravel allows jobs to store model instances and automatically reloads them before running `handle`. However, that reload happens *before* job middleware runs, meaning it runs before `TenantAware` switches to the tenant's database. Any tenant model stored directly on a job struct is therefore loaded from the central database.

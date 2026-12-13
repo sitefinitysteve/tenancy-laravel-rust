@@ -2,6 +2,9 @@ mod common;
 
 use common::{Project, RecordTenant, tenant};
 use futures_util::FutureExt;
+use laravel::model::create;
+use laravel::queue::{Queueable, job};
+use tenancy::queue::TenantAware;
 use tenancy::testing::prelude::*;
 
 async fn names() -> laravel::Result<Vec<String>> {
@@ -184,4 +187,206 @@ async fn a_job_that_names_a_tenant_without_its_primary_key_doesnt_run(
     assert!(common::names().await?.is_empty());
 
     Ok(())
+}
+
+/// The warnings logged on this thread while it's set: each one's message and its `job`.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>);
+
+impl Warnings {
+    fn taken(&self) -> Vec<(String, String)> {
+        std::mem::take(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        )
+    }
+}
+
+#[derive(Default)]
+struct Fields {
+    message: String,
+    job: String,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "job" => self.job = format!("{value:?}"),
+            _ => {}
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.is_event() && *metadata.level() == tracing::Level::WARN
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((fields.message, fields.job));
+    }
+
+    fn enter(&self, _: &tracing::span::Id) {}
+
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// The jobs a worker warned ran in the central context though a tenant dispatched them.
+fn run_centrally(warnings: &Warnings) -> Vec<String> {
+    warnings
+        .taken()
+        .into_iter()
+        .filter(|(message, _)| message.contains("ran in the central context"))
+        .map(|(_, job)| job)
+        .collect()
+}
+
+#[laravel::test]
+async fn a_worker_warns_about_a_tenants_job_that_ran_centrally() -> laravel::Result<()> {
+    let warnings = Warnings::default();
+    let _listening = tracing::subscriber::set_default(warnings.clone());
+    let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        // A tenant's job without `TenantAware` is warned about. One with it isn't, and neither
+        // is Laravel's mail delivery, which sends what was rendered when the tenant queued it.
+        acme.run(async {
+            common::Forgetful.dispatch().await?;
+            RecordTenant.dispatch().await?;
+            laravel::mail::to("someone@example.com")
+                .queue(
+                    laravel::mail::Message::new()
+                        .subject("Hello")
+                        .text("From acme"),
+                )
+                .await?;
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        let warned = run_centrally(&warnings);
+        assert_eq!(warned.len(), 1, "{warned:?}");
+        assert!(
+            warned[0].contains("Forgetful") || warned[0].contains("forgetful"),
+            "{warned:?}"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_job_listed_as_central_isnt_warned_about() -> laravel::Result<()> {
+    let warnings = Warnings::default();
+    let _listening = tracing::subscriber::set_default(warnings.clone());
+
+    // The name a worker gives the job, from a first run.
+    let name = {
+        let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            let acme = tenant("acme").await?;
+            acme.run(async { common::Forgetful.dispatch().await.map(drop) })
+                .await?;
+            app.command("queue:work --stop-when-empty").await;
+
+            Ok::<_, laravel::Error>(run_centrally(&warnings))
+        })
+        .await?
+    };
+    assert_eq!(name.len(), 1, "{name:?}");
+    let name: &'static str = Box::leak(name[0].trim_matches('"').to_owned().into_boxed_str());
+
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("TENANCY_CENTRAL_JOBS", name),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { common::Forgetful.dispatch().await.map(drop) })
+            .await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        let warned = run_centrally(&warnings);
+        assert!(warned.is_empty(), "{warned:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Records the link it builds to `/home`, as the tenant that dispatched it.
+#[derive(Queueable)]
+struct LinkHome;
+
+#[job]
+impl LinkHome {
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let link = tenancy::url::to("/home").await?;
+        create!(Project { name: link }).await?;
+
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn jobs_for_two_tenants_on_one_worker_each_link_to_their_own_tenant() -> laravel::Result<()> {
+    let app = common::configure_with([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        // One worker takes them in turn: acme, globex, acme, globex.
+        for _ in 0..2 {
+            acme.run(async { LinkHome.dispatch().await.map(drop) })
+                .await?;
+            globex
+                .run(async { LinkHome.dispatch().await.map(drop) })
+                .await?;
+        }
+        app.command("queue:work --stop-when-empty").await;
+
+        let (acme_home, globex_home) = (acme.url("/home"), globex.url("/home"));
+        assert_ne!(acme_home, globex_home);
+        assert_eq!(acme.run(names()).await?, [acme_home.clone(), acme_home]);
+        assert_eq!(
+            globex.run(names()).await?,
+            [globex_home.clone(), globex_home]
+        );
+
+        // In the central context, it's a link on the central domain.
+        assert_eq!(tenancy::url::to("/home").await?, laravel::url::to("/home"));
+
+        Ok(())
+    })
+    .await
 }

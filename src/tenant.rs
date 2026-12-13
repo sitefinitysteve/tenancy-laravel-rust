@@ -655,6 +655,9 @@ pub(crate) struct Catalog {
     pub pending: Option<Pending>,
     /// Deletes the row of the tenant with the key.
     pub delete: fn(String) -> Boxed<()>,
+    /// The URL of the path given on the current tenant's domain, or `None` when the tenant the
+    /// current work runs as can't be found.
+    pub url: fn(String) -> Boxed<Option<String>>,
     /// The [`Load`] of the application's model that loads the relations named by `find_with`.
     pub find_with: Option<Arc<dyn Any + Send + Sync>>,
     /// The tenants whose database column holds the name given, when the tenants keep their
@@ -854,6 +857,9 @@ impl Catalog {
 
                     scope::central(framework::delete(tenant)).await
                 })
+            },
+            url: |path| {
+                Box::pin(async move { Ok(T::current().await?.map(|tenant| tenant.url(&path))) })
             },
             named: T::database().column_name().map(|column| {
                 Arc::new(move |name: String| -> Boxed<Vec<Entry>> {

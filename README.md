@@ -150,7 +150,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | --- | :---: | :---: | --- |
 | **Only here** | | | |
 | Strict unscoped-query mode | ❌ | ✅ | [`TENANCY_STRICT`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/central#strict-mode) rejects queries outside a tenant scope or `tenancy::central(..)` instead of falling back to central |
-| Cap on open tenant pools | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#connections) closes the least recently used idle pool once the cap is reached |
+| Cap on open tenant pools | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#connections) closes the least recently used idle pool once the cap is reached; with [`TENANCY_OPEN_TENANT_WAIT`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#a-limit-that-holds-under-load), work waits for room instead of going over |
 | Reserved tenant keys | ❌ | ✅ | Built-in list (`www`, `api`, `admin`, …), nested central domains, [`TENANCY_RESERVED_KEYS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#validating-keys-at-sign-up) |
 | Durable workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; scoped with [`tenancy::workflow`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues#workflows) and `tenancy::queue::as_tenant` |
 | `make:tenant-migration` | ❌ | ✅ | Scaffolds a migration under `database/migrations/tenant` |
@@ -174,7 +174,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | **Keeping tenants apart** | | | |
 | Database per tenant | ✅ | ✅ | Default mode; supports PostgreSQL, MySQL, and SQLite |
 | PostgreSQL schema per tenant | ✅ | ✅ | [`TENANCY_ISOLATION=schema`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#a-schema-for-each-tenant) |
-| PostgreSQL role per tenant schema | ✅ | ✅ | `TENANCY_SCHEMA_ROLES=true` |
+| PostgreSQL role per tenant schema | ✅ | ✅ | `TENANCY_SCHEMA_ROLES=true`; with [`TENANCY_SCHEMA_USERS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#a-user-for-each-tenant), each tenant's connection signs in as its role, so it can't reset its way out |
 | PostgreSQL row-level security | ✅ | ✅ | [`TENANCY_ISOLATION=rows`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#shared-tables) |
 | Single-DB tenancy (MySQL, SQLite) | ✅ | ❌ | Laravel Rust does not have global model scopes |
 | MySQL user per tenant database | ✅ | ✅ | [`TENANCY_DATABASE_USERS`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql), with passwords derived from `APP_KEY` |
@@ -207,13 +207,13 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Asset controller & `Storage::url()` | ✅ | 🟡 | [`tenancy::storage::asset`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#serving-a-tenants-files) serves public tenant files; no symlinks or `Storage::url()` |
 | Queue | ✅ | 🟡 | Jobs opt in with [`TenantAware`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues) |
 | Root URL | ✅ | ✅ | [`tenant.url(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#urls) |
-| URL generator (`{tenant}` defaults) | ✅ | ❌ | |
+| URL generator (`{tenant}` defaults) | ✅ | 🟡 | [`tenancy::url::to`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#urls) links to the current tenant in any job or `run` block; Laravel's own URL helpers use `APP_URL` outside a request |
 | Log channel | ✅ | 🟡 | Log lines include the tenant key; no separate log files per tenant |
 | Tenant config | ✅ | ➖ | App config is process-wide; read per-tenant settings from [`Current<Tenant>`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#the-current-tenant) |
-| Mail | ✅ | ❌ | |
+| Mail | ✅ | ❌ | No mail settings per tenant. Queued mail sends what the tenant rendered; see [Notifications and mail](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues#notifications-and-mail) |
 | Broadcasting | ✅ | 🟡 | [`tenancy::broadcast::channel`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting) prefixes channel names and [`TenantChannel`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting#authorizing-a-tenants-channel) authorizes them; no per-tenant Reverb credentials |
 | Redis | ✅ | 🟡 | Prefix keys with [`tenancy::redis::key`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#redis); no automatic command prefix |
-| Scout | ✅ | 🟡 | Default `database` engine [searches only tenant rows](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search); external engines share one index |
+| Scout | ✅ | 🟡 | Default `database` engine [searches only tenant rows](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search); semantic search needs [`SEARCH_QUEUE` off](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search#semantic-search); external engines share one index |
 | **Migrations and commands** | | | |
 | Tenant migrations | ✅ | ✅ | `database/migrations/tenant` |
 | `tenants:list` | ✅ | ✅ | |
@@ -228,7 +228,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `tenant:tinker` | ✅ | ➖ | Laravel Rust has no `tinker` |
 | Tenant schema dumps | ✅ | ✅ | [`tenants:dump`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations#schema-dumps) |
 | **Features and integrations** | | | |
-| User impersonation | ✅ | ✅ | [`tenancy::impersonation`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation) |
+| User impersonation | ✅ | ✅ | [`tenancy::impersonation`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation), which can also [record who's impersonating](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/impersonation#who-s-impersonating) |
 | Testing helpers | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing) |
 | Resource syncing | ✅ | 🟡 | [One-way syncing](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | Route [`tenancy::storage::asset`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |

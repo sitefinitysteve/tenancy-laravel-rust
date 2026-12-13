@@ -1,5 +1,23 @@
 # Upgrading
 
+## To 0.16 from 0.15
+
+0.16 adds settings you turn on when you want them, and needs no changes to most applications.
+
+### Sessions from before 0.8
+
+**Impact:** Low.
+
+A tenant's session that names only the tenant's key, as sessions made before 0.8 did, is no longer taken as the tenant's. It's replaced with a new one, so anyone still signed in with a session that old signs in once more. Sessions made since 0.8 also name the tenant's primary key, and are unaffected.
+
+### Impersonation tokens
+
+**Impact:** Low.
+
+`tenancy::impersonation::token` now returns a `PendingToken` that makes the token when you await it, so you can name who's impersonating with `.impersonator(admin.id)`. `token(..).await?` works as before.
+
+To name impersonators, a tokens table made with `table!` before 0.16 needs an `impersonator_id` column. See [Who's impersonating](/guide/impersonation#who-s-impersonating) for the migration. Without it, tokens that name nobody keep working.
+
 ## To 0.15 from 0.14
 
 Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent) for a prompt you can paste into it.

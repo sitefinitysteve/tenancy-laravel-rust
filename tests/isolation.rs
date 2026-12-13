@@ -1350,10 +1350,19 @@ async fn a_test_can_seed_a_tenants_session(app: Application) -> laravel::Result<
     // A seeded session says which tenant it belongs to, as a real one does.
     let recalled = app
         .get("/recall")
-        .with_session(serde_json::json!({ "_tenant": "acme", "secret": "seeded" }))
+        .with_tenant_session(&acme, serde_json::json!({ "secret": "seeded" }))
         .for_tenant(&acme)
         .await;
     assert_eq!(recalled.text(), "seeded");
+
+    // One that names the tenant's key without its primary key, as a session from before the
+    // package recorded primary keys does, could be a deleted tenant's that had the key.
+    let replaced = app
+        .get("/recall")
+        .with_session(serde_json::json!({ "_tenant": "acme", "secret": "seeded" }))
+        .for_tenant(&acme)
+        .await;
+    assert_eq!(replaced.text(), "");
 
     // One that doesn't say is taken for a session from somewhere else.
     let replaced = app
@@ -1579,6 +1588,241 @@ async fn a_tenants_own_role_cant_reach_another_schema() -> laravel::Result<()> {
         assert_eq!(roles, "0");
 
         Ok(())
+    })
+    .await
+}
+
+/// What a tenant's connection reaches after each statement that resets a PostgreSQL session,
+/// run on the one connection its pool has: another tenant's schema, and the central tenants table.
+async fn reached_after_resets(acme: &Tenant, theirs: &str) -> laravel::Result<Vec<String>> {
+    let mut reached = Vec::new();
+    for reset in [
+        "RESET ROLE",
+        "RESET ALL",
+        "DISCARD ALL",
+        "RESET SESSION AUTHORIZATION",
+        "SET ROLE NONE",
+    ] {
+        let theirs = theirs.to_owned();
+        let found = acme
+            .run(async move {
+                // Refused or not, the reset is tried first.
+                let _ = execute(reset).await;
+                let other =
+                    value(format!("select count(*)::text from \"{theirs}\".projects")).await;
+                let central = value("select count(*)::text from public.tenants".to_owned()).await;
+
+                (other.is_ok(), central.is_ok())
+            })
+            .await;
+        if found.0 {
+            reached.push(format!("{reset}: another tenant's schema"));
+        }
+        if found.1 {
+            reached.push(format!("{reset}: the central tenants table"));
+        }
+    }
+
+    Ok(reached)
+}
+
+#[laravel::test]
+async fn a_tenants_shared_login_can_reset_its_role_without_login_roles() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    // The documented limit of `TENANCY_SCHEMA_ROLES` on its own: the connection signs in as your
+    // application's role, which can become every tenant's, and can go back to itself.
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_MAX_CONNECTIONS", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let theirs = globex
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+
+        let reached = reached_after_resets(&acme, &theirs).await?;
+        assert!(!reached.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn with_login_roles_a_tenant_cant_reset_its_way_out_of_its_schema() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+        ("TENANCY_MAX_CONNECTIONS", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let theirs = globex
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+
+        // The connection signs in as the tenant's own role, so there's no other role to go
+        // back to.
+        let users = acme
+            .run(value(
+                "select session_user || ',' || current_user".to_owned(),
+            ))
+            .await?;
+        assert_eq!(users, format!("{ours},{ours}"));
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+        let reached = reached_after_resets(&acme, &theirs).await?;
+        assert!(reached.is_empty(), "{reached:?}");
+        // After all of that, the tenant still works, and sees its own data and no one else's.
+        let seen = acme.run(names()).await?;
+        assert!(!seen.contains(&"Reactor".to_owned()), "{seen:?}");
+
+        // The role can't sign in once the tenant is gone.
+        acme.drop_database().await?;
+        let roles = value(format!(
+            "select count(*)::text from pg_roles where rolname = '{ours}'"
+        ))
+        .await?;
+        assert_eq!(roles, "0");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn with_login_roles_a_tenant_never_takes_over_a_role_it_didnt_make() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let prefix = ours.strip_suffix("acme").expect("the prefix").to_owned();
+        let password = |role: String| async move {
+            value(format!(
+                "select coalesce(rolpassword, '') from pg_authid where rolname = '{role}'"
+            ))
+            .await
+        };
+
+        // A role that signs in, in the package's namespace, that the package didn't make.
+        let theirs = format!("{prefix}reporting");
+        execute(format!("create role \"{theirs}\" login password 'theirs'")).await?;
+        let before = password(theirs.clone()).await?;
+        let insider = create!(Tenant {
+            slug: "insider",
+            name: theirs.to_string(),
+            database: Some("tenant_reporting".to_owned())
+        })
+        .await?;
+        let created = insider.create_database().await;
+        let ran = insider.try_run(async {}).await;
+        let dropped = insider.drop_database().await;
+        let after = password(theirs.clone()).await?;
+        let kept = value(format!(
+            "select count(*)::text from pg_roles where rolname = '{theirs}'"
+        ))
+        .await?;
+        execute(format!("drop role \"{theirs}\"")).await?;
+        assert!(created.is_err());
+        assert!(ran.is_err());
+        assert!(dropped.is_err());
+        // Its password wasn't touched, and it's still there.
+        assert_eq!(before, after);
+        assert_eq!(kept, "1");
+
+        // The role of a deleted tenant, left behind, isn't a later tenant's with the same key.
+        let left = format!("{prefix}leftover");
+        execute(format!("create role \"{left}\" nologin")).await?;
+        execute(format!(
+            "comment on role \"{left}\" is 'tenancy: the role of the tenant 999999'"
+        ))
+        .await?;
+        execute(format!("alter role \"{left}\" login")).await?;
+        let later = create!(Tenant {
+            slug: "leftover",
+            name: "Later",
+        })
+        .await?;
+        let created = later.create_database().await;
+        execute(format!("drop role \"{left}\"")).await?;
+        assert!(created.is_err());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn with_login_roles_the_server_never_sees_a_password_and_migrate_sets_it_again()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+
+        // The role's password, as PostgreSQL stores it, is a SCRAM verifier: the password the
+        // package worked out never reached the server.
+        let stored = value(format!(
+            "select rolpassword from pg_authid where rolname = '{ours}'"
+        ))
+        .await?;
+        assert!(stored.starts_with("SCRAM-SHA-256$4096:"), "{stored}");
+
+        // `tenants:migrate` sets it again, so a role whose password has drifted signs in again.
+        execute(format!("alter role \"{ours}\" password 'drifted'")).await?;
+        app.command("tenants:migrate").await.assert_successful();
+        assert_ne!(
+            value(format!(
+                "select rolpassword from pg_authid where rolname = '{ours}'"
+            ))
+            .await?,
+            stored
+        );
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+        Ok::<_, laravel::Error>(())
     })
     .await
 }

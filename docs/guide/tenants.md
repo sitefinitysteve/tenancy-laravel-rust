@@ -130,7 +130,7 @@ Deleting a tenant row does not drop its database either, and neither does `migra
 
 Each tenant gets its own connection pool, opened lazily the first time it is needed. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (default: `3`), and idle connections close after the same idle timeout as your central connection, so inactive tenants hold zero connections.
 
-Up to `TENANCY_MAX_OPEN_TENANTS` tenants (default: `20`) keep an open pool at once. When another tenant becomes active, the least recently used idle pool is closed and reopened the next time that tenant is needed. Pools with an active request, job, or spawned task are never evicted, so the count can temporarily exceed the limit under heavy load. Set `TENANCY_MAX_OPEN_TENANTS=0` to disable the limit.
+Up to `TENANCY_MAX_OPEN_TENANTS` tenants (default: `20`) keep an open pool at once. When another tenant becomes active, the least recently used idle pool is closed and reopened the next time that tenant is needed. Pools with an active request, job, or spawned task are never evicted, so by default the count can temporarily exceed the limit under heavy load. Set `TENANCY_OPEN_TENANT_WAIT` to make the limit hold under load too: see [Connections](/guide/isolation-modes#connections). Set `TENANCY_MAX_OPEN_TENANTS=0` to disable the limit.
 
 ## The current tenant
 

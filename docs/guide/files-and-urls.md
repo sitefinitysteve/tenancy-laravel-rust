@@ -47,7 +47,17 @@ Always compute `tenancy::storage::path` *inside* the `async` block passed to `ru
 
 During a tenant HTTP request, Laravel's URL helpers already generate links on the tenant's domain because they use the current request's host.
 
-In jobs and console commands, there is no incoming request, so Laravel's URL helpers fall back to `APP_URL` (your central domain). To build a link to a tenant from background code (such as in an email), call `tenant.url(...)` (with `use tenancy::prelude::*;`):
+In jobs, console commands, and `run` blocks, there is no incoming request, so Laravel's URL helpers (`laravel::url::to`, `route`, `signed_route`) fall back to `APP_URL`, your central domain. Laravel doesn't yet let a package change that for the work of one tenant.
+
+To link to the tenant the current work runs as, such as in an email a `TenantAware` job sends, call `tenancy::url::to(..)`:
+
+```rust
+let link = tenancy::url::to("/invoices/42").await?;   // https://acme.example.com/invoices/42
+```
+
+It finds the tenant by its primary key once for each job or request, so two tenants' jobs that run one after the other on the same worker each link to their own domain. In the central context it returns `laravel::url::to(..)`'s link. Signed URLs still sign on `APP_URL`, so build a tenant's signed links during a request to its domain.
+
+To link to any tenant, call `tenant.url(...)` (with `use tenancy::prelude::*;`):
 
 ```rust
 use tenancy::prelude::*;

@@ -11,6 +11,7 @@ use std::collections::BTreeMap;
 use std::future::IntoFuture;
 
 use common::{Project, RecordTenant, Tenant, User, names, tenant};
+use futures_util::FutureExt;
 use futures_util::future::join_all;
 use laravel::db;
 use laravel::model::{create, update};
@@ -608,4 +609,411 @@ async fn a_burst_on_a_tenant_whose_check_is_due_checks_it_once() -> laravel::Res
         Ok(())
     })
     .await
+}
+
+/// The connections open to the test's databases right now, on PostgreSQL: the central database,
+/// which the tenants share with `schema` and `rows` isolation, and each of `databases`.
+async fn backends(databases: &[String]) -> laravel::Result<i64> {
+    let rows = db::manager()
+        .default_connection()?
+        .query(db::AssertSqlSafe(format!(
+            "select count(*) from pg_stat_activity where datname = current_database() or datname in ({})",
+            databases
+                .iter()
+                .map(|database| format!("'{database}'"))
+                .chain(std::iter::once("''".to_owned()))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )))
+        .select()
+        .await?;
+
+    rows.first()
+        .ok_or_else(|| laravel::Error::msg("no count"))?
+        .try_get::<i64>(0)
+}
+
+#[laravel::test]
+async fn with_a_wait_the_open_tenant_limit_holds_while_every_tenant_is_busy() -> laravel::Result<()>
+{
+    // Twenty tenants at work at once, and room for five pools of one connection each. Each run
+    // holds its pool for a while, so without the wait every one of them would open a pool.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "5"),
+        ("TENANCY_MAX_CONNECTIONS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "60"),
+    ]);
+    let postgres =
+        std::env::var("TENANCY_TEST_SERVER").is_ok_and(|url| url.starts_with("postgres"));
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = tenants(20).await?;
+        let mut databases = Vec::new();
+        if postgres {
+            for tenant in &tenants {
+                databases.push(
+                    tenant
+                        .run(async {
+                            let rows = db::manager()
+                                .default_connection()?
+                                .query("select current_database()::text")
+                                .select()
+                                .await?;
+                            rows.first()
+                                .ok_or_else(|| laravel::Error::msg("no database"))?
+                                .try_get::<String>(0)
+                        })
+                        .await?,
+                );
+            }
+        }
+        // Idle pools from the setup above are closed as the work below needs room.
+        let central = laravel::config().database.connections["central"].max_connections;
+        // Five pools of one connection each, and the central pool.
+        let budget = i64::from(5 + central);
+
+        let peak_pools = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak_backends = std::sync::Arc::new(std::sync::atomic::AtomicI64::new(0));
+        let (done, finished) = tokio::sync::watch::channel(false);
+        let sampler = {
+            let (peak_backends, databases) =
+                (std::sync::Arc::clone(&peak_backends), databases.clone());
+            let mut finished = finished.clone();
+            laravel::task::spawn(async move {
+                while !*finished.borrow() {
+                    if postgres {
+                        let seen = backends(&databases).await?;
+                        peak_backends.fetch_max(seen, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    let _ = tokio::time::timeout(
+                        std::time::Duration::from_millis(5),
+                        finished.changed(),
+                    )
+                    .await;
+                }
+
+                Ok::<_, laravel::Error>(())
+            })
+        };
+
+        let work = {
+            let peak_pools = std::sync::Arc::clone(&peak_pools);
+            move |tenant: Tenant| {
+                let peak_pools = std::sync::Arc::clone(&peak_pools);
+                async move {
+                    let slug = tenant.slug.clone();
+                    tenant
+                        .try_run(async move {
+                            for round in 0..3 {
+                                create!(Project {
+                                    name: format!("{slug}-{round}")
+                                })
+                                .await?;
+                                peak_pools
+                                    .fetch_max(open().len(), std::sync::atomic::Ordering::SeqCst);
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                                let seen = names().await?;
+                                assert!(
+                                    seen.iter().all(|name| name.starts_with(&format!("{slug}-"))
+                                        || name == "Welcome"),
+                                    "{seen:?}"
+                                );
+                            }
+
+                            Ok::<_, laravel::Error>(())
+                        })
+                        .await?
+                }
+            }
+        };
+        let ran = laravel::task::map(tenants.clone(), 20, work).await;
+        let _ = done.send(true);
+        sampler.await.expect("no panic")?;
+        ran?;
+
+        let pools = peak_pools.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(pools <= 5, "{pools} tenant pools were open at once");
+        if postgres {
+            let seen = peak_backends.load(std::sync::atomic::Ordering::SeqCst);
+            assert!(
+                seen <= budget,
+                "{seen} connections were open at once, past {budget}"
+            );
+        }
+        for tenant in &tenants {
+            let slug = tenant.slug.clone();
+            let mut seen = tenant.run(names()).await?;
+            seen.retain(|name| name != "Welcome");
+            seen.sort();
+            assert_eq!(
+                seen,
+                (0..3)
+                    .map(|round| format!("{slug}-{round}"))
+                    .collect::<Vec<_>>()
+            );
+        }
+        assert!(names().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn work_that_waits_too_long_for_room_fails_and_the_busy_tenant_finishes()
+-> laravel::Result<()> {
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let busy = {
+            let acme = acme.clone();
+            laravel::task::spawn(async move {
+                acme.run(async {
+                    create!(Project { name: "Rocket" }).await?;
+                    let _ = held.send(());
+                    let _ = released.await;
+
+                    names().await
+                })
+                .await
+            })
+        };
+        holding.await.expect("acme is at work");
+
+        // Every pool is in use, so globex waits for room, then gives up with a clear error.
+        let started = std::time::Instant::now();
+        let error = globex
+            .try_run(names())
+            .await
+            .expect_err("globex couldn't get a pool");
+        assert!(started.elapsed() >= std::time::Duration::from_millis(900));
+        assert!(
+            format!("{error:#}").contains("TENANCY_OPEN_TENANT_WAIT"),
+            "{error:#}"
+        );
+        assert_eq!(
+            error.status(),
+            laravel::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        // The busy tenant's connection was never taken from it.
+        let _ = release.send(());
+        let mut seen = busy.await.expect("no panic")?;
+        seen.retain(|name| name != "Welcome");
+        assert_eq!(seen, ["Rocket"]);
+
+        // Once there's room, globex runs.
+        let mut seen = globex.run(names()).await?;
+        seen.retain(|name| name != "Welcome");
+        assert!(seen.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_request_that_gets_no_room_says_only_to_try_again() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("APP_DEBUG", "false"),
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel::<()>();
+        let busy = {
+            let acme = acme.clone();
+            laravel::task::spawn(async move {
+                acme.run(async {
+                    let _ = held.send(());
+                    let _ = released.await;
+
+                    names().await
+                })
+                .await
+            })
+        };
+        holding.await.expect("acme is at work");
+
+        // The client is told to come back, and nothing about the pools or which tenant was
+        // waiting: that key could be another tenant's.
+        let response = app.get("/projects").for_tenant(&globex).await;
+        response
+            .assert_status(503)
+            .assert_header("retry-after", "1");
+        for detail in ["globex", "acme", "TENANCY_", "pools"] {
+            assert!(!response.text().contains(detail), "{}", response.text());
+        }
+
+        let _ = release.send(());
+        busy.await.expect("no panic")?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn work_waiting_for_room_starts_once_a_pool_is_free() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "30"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let busy = {
+            let acme = acme.clone();
+            laravel::task::spawn(async move {
+                acme.run(async {
+                    let _ = held.send(());
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                    create!(Project { name: "Rocket" }).await
+                })
+                .await
+            })
+        };
+        holding.await.expect("acme is at work");
+
+        let started = std::time::Instant::now();
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+        assert!(started.elapsed() >= std::time::Duration::from_millis(150));
+        busy.await.expect("no panic")?;
+        assert!(open().len() <= 1, "{:?}", open());
+
+        let mut seen = globex.run(names()).await?;
+        seen.retain(|name| name != "Welcome");
+        assert_eq!(seen, ["Reactor"]);
+        let mut seen = acme.run(names()).await?;
+        seen.retain(|name| name != "Welcome");
+        assert_eq!(seen, ["Rocket"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_run_inside_another_tenants_work_never_waits_for_room() -> laravel::Result<()> {
+    // The outer tenant's pool is the only one there's room for, and it's in use by the very work
+    // that asks for the inner tenant. Waiting would wait for itself.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "30"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        let started = std::time::Instant::now();
+        let (outer, inner) = Box::pin(acme.run(async {
+            let inner = Box::pin(globex.run(names())).await;
+            let central = Box::pin(tenancy::central(Box::pin(globex.run(names())))).await;
+            (
+                names().await,
+                inner.and_then(|inner| central.map(|central| (inner, central))),
+            )
+        }))
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let (inner, central) = inner?;
+        assert!(inner.contains(&"Reactor".to_owned()), "{inner:?}");
+        assert_eq!(inner, central);
+        assert!(!outer?.contains(&"Reactor".to_owned()));
+
+        Ok(())
+    })
+    .await
+}
+
+#[test]
+fn with_a_wait_the_limit_holds_for_tenants_on_many_threads() {
+    // Work truly at once, on several threads, races for room. However it lands, no more pools
+    // than the limit are ever open, and every tenant keeps to its own data.
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("a runtime");
+
+    runtime
+        .block_on(async {
+            let app = common::configure_with([
+                ("TENANCY_MAX_OPEN_TENANTS", "3"),
+                ("TENANCY_OPEN_TENANT_WAIT", "60"),
+            ]);
+            app.scope(async || {
+                app.command("migrate --force").await.assert_successful();
+                let tenants = tenants(12).await?;
+                let (done, finished) = tokio::sync::watch::channel(false);
+                let sampler = laravel::task::spawn(async move {
+                    let mut peak = 0;
+                    while !*finished.borrow() {
+                        peak = peak.max(open().len());
+                        tokio::task::yield_now().await;
+                    }
+
+                    peak
+                });
+
+                let handles: Vec<_> = tenants
+                    .iter()
+                    .cloned()
+                    .map(|tenant| laravel::task::spawn(busy(tenant)))
+                    .collect();
+                for handle in handles {
+                    handle.await.expect("no panic")?;
+                }
+                let _ = done.send(true);
+                let peak = sampler.await.expect("no panic");
+
+                assert!(peak <= 3, "{peak} pools were open at once");
+                assert!(open().len() <= 3, "{:?}", open());
+                each_kept_its_own(&tenants).await
+            })
+            .await
+        })
+        .expect("the tenants kept apart, under the limit");
+}
+
+#[laravel::test]
+async fn a_wait_for_room_without_a_limit_stops_the_application() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "0"),
+        ("TENANCY_OPEN_TENANT_WAIT", "5"),
+    ]);
+
+    let booted = std::panic::AssertUnwindSafe(app.scope(async || {}))
+        .catch_unwind()
+        .await;
+    assert!(booted.is_err());
+
+    Ok(())
 }

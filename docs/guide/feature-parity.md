@@ -8,7 +8,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | --- | :---: | :---: | --- |
 | **Only here** | | | |
 | Strict unscoped-query mode | ❌ | ✅ | [`TENANCY_STRICT`](/guide/central#strict-mode) rejects queries outside a tenant scope or `tenancy::central(..)` instead of falling back to central |
-| Cap on open tenant pools | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](/guide/isolation-modes#connections) closes the least recently used idle pool once the cap is reached |
+| Cap on open tenant pools | ❌ | ✅ | [`TENANCY_MAX_OPEN_TENANTS`](/guide/isolation-modes#connections) closes the least recently used idle pool once the cap is reached; with [`TENANCY_OPEN_TENANT_WAIT`](/guide/isolation-modes#a-limit-that-holds-under-load), work waits for room instead of going over |
 | Reserved tenant keys | ❌ | ✅ | Built-in list (`www`, `api`, `admin`, …), nested central domains, [`TENANCY_RESERVED_KEYS`](/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) |
 | Durable workflows | ➖ | 🟡 | Laravel Rust only. Runs wait in the central database; scoped with [`tenancy::workflow`](/guide/queues#workflows) and `tenancy::queue::as_tenant` |
 | `make:tenant-migration` | ❌ | ✅ | Scaffolds a migration under `database/migrations/tenant` |
@@ -32,7 +32,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | **Keeping tenants apart** | | | |
 | Database per tenant | ✅ | ✅ | Default mode; supports PostgreSQL, MySQL, and SQLite |
 | PostgreSQL schema per tenant | ✅ | ✅ | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
-| PostgreSQL role per tenant schema | ✅ | ✅ | `TENANCY_SCHEMA_ROLES=true` |
+| PostgreSQL role per tenant schema | ✅ | ✅ | `TENANCY_SCHEMA_ROLES=true`; with [`TENANCY_SCHEMA_USERS`](/guide/isolation-modes#a-user-for-each-tenant), each tenant's connection signs in as its role, so it can't reset its way out |
 | PostgreSQL row-level security | ✅ | ✅ | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) |
 | Single-DB tenancy (MySQL, SQLite) | ✅ | ❌ | Laravel Rust does not have global model scopes |
 | MySQL user per tenant database | ✅ | ✅ | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql), with passwords derived from `APP_KEY` |
@@ -65,13 +65,13 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Asset controller & `Storage::url()` | ✅ | 🟡 | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) serves public tenant files; no symlinks or `Storage::url()` |
 | Queue | ✅ | 🟡 | Jobs opt in with [`TenantAware`](/guide/queues) |
 | Root URL | ✅ | ✅ | [`tenant.url(..)`](/guide/files-and-urls#urls) |
-| URL generator (`{tenant}` defaults) | ✅ | ❌ | |
+| URL generator (`{tenant}` defaults) | ✅ | 🟡 | [`tenancy::url::to`](/guide/files-and-urls#urls) links to the current tenant in any job or `run` block; Laravel's own URL helpers use `APP_URL` outside a request |
 | Log channel | ✅ | 🟡 | Log lines include the tenant key; no separate log files per tenant |
 | Tenant config | ✅ | ➖ | App config is process-wide; read per-tenant settings from [`Current<Tenant>`](/guide/tenants#the-current-tenant) |
-| Mail | ✅ | ❌ | |
+| Mail | ✅ | ❌ | No mail settings per tenant. Queued mail sends what the tenant rendered; see [Notifications and mail](/guide/queues#notifications-and-mail) |
 | Broadcasting | ✅ | 🟡 | [`tenancy::broadcast::channel`](/guide/broadcasting) prefixes channel names and [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) authorizes them; no per-tenant Reverb credentials |
 | Redis | ✅ | 🟡 | Prefix keys with [`tenancy::redis::key`](/guide/cache#redis); no automatic command prefix |
-| Scout | ✅ | 🟡 | Default `database` engine [searches only tenant rows](/guide/search); external engines share one index |
+| Scout | ✅ | 🟡 | Default `database` engine [searches only tenant rows](/guide/search); semantic search needs [`SEARCH_QUEUE` off](/guide/search#semantic-search); external engines share one index |
 | **Migrations and commands** | | | |
 | Tenant migrations | ✅ | ✅ | `database/migrations/tenant` |
 | `tenants:list` | ✅ | ✅ | |
@@ -86,7 +86,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `tenant:tinker` | ✅ | ➖ | Laravel Rust has no `tinker` |
 | Tenant schema dumps | ✅ | ✅ | [`tenants:dump`](/guide/migrations#schema-dumps) |
 | **Features and integrations** | | | |
-| User impersonation | ✅ | ✅ | [`tenancy::impersonation`](/guide/impersonation) |
+| User impersonation | ✅ | ✅ | [`tenancy::impersonation`](/guide/impersonation), which can also [record who's impersonating](/guide/impersonation#who-s-impersonating) |
 | Testing helpers | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](/guide/testing) |
 | Resource syncing | ✅ | 🟡 | [One-way syncing](/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | Route [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |

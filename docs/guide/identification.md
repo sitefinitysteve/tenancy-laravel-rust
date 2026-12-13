@@ -125,6 +125,8 @@ Sessions stay bound to the tenant they started in, regardless of which session d
 
 The provider registers this check in the `web` middleware group automatically.
 
+The session that was replaced is ended, the way Laravel ends a session when its user logs out: its data is deleted from the store, so it can't be used anywhere again. That's normally the visitor's own session from elsewhere, which their browser would lose anyway when the new session's cookie replaces it. With path identification, or a session cookie shared across subdomains, a page on one tenant that links to another tenant's path signs the visitor out of the first.
+
 Read requests continue as a guest with the fresh empty session. State-changing requests like `POST` are refused with Laravel's `TokenMismatch` error, the same `403` response, with an `X-CSRF-Error: token-mismatch` header, that a stale CSRF token gets. They were built for a different session. If you redirect expired Inertia forms back with `errors.render(|_: &TokenMismatch, ..|)`, these requests get the same redirect.
 
 ## Tenant routes and central routes
@@ -242,5 +244,7 @@ route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).grou
     route.get("/projects", projects::index);
 });
 ```
+
+When a user changes their password, Laravel ends their other sessions, by user ID. With path identification and the `database` session driver, every tenant's sessions share your central `sessions` table, so a password change at `/acme` also ends the sessions of user `1` at `/globex`. It signs those users out, and reveals nothing. Laravel doesn't let a package scope that yet.
 
 Scoped sessions are also rejected on any route whose `{tenant}` parameter does not match the session's tenant, and on any route behind `RequireCentral`. Make sure your central routes use `RequireCentral` when scoping sessions this way: otherwise, a central route that happens to have a `{tenant}` parameter (such as `route.resource("tenants", ..)`) would accept a session belonging to that tenant.

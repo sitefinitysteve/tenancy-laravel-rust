@@ -17,6 +17,8 @@ Inside the `run` block:
 
 When the block finishes, whether it returns, errors, or is cancelled, the tenant scope ends automatically. There is nothing to clean up or revert.
 
+`run` needs to be called inside your application: while it handles a request or runs a command, a job, or a scheduled task, or inside `Application::scope` in a test. It starts the block in a context of its own, bound to the tenant and on the tenant's connection, so you don't need to wrap it in another `Application::scope`. Don't start one inside the block either: a new scope leaves the tenant behind.
+
 ## Reaching the central database
 
 Inside tenant code, wrap central queries in `tenancy::central`:
@@ -43,6 +45,8 @@ let counts = task::map(tenants, 8, async |tenant| {
 ```
 
 Each tenant runs in its own isolated scope, even when multiple tenants run concurrently.
+
+Every tenant a loop runs as opens its pool, and counts toward `TENANCY_MAX_OPEN_TENANTS`. In a web process, a loop over every tenant closes the idle pools your requests were using. Run scheduled loops in a process of their own, such as a separate scheduler or worker, which has its own pools and its own limit. See [Loops over every tenant](/guide/isolation-modes#loops-over-every-tenant).
 
 `run` panics if a tenant cannot be entered (for example, if its key violates [the naming rules](/guide/tenants#the-tenant-key)). When you are looping over all tenants and do not want one bad tenant to abort the rest, use `try_run`, which returns a `Result` instead:
 

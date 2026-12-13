@@ -57,8 +57,33 @@ impl Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        // The last of a tenant's work is done, so its pool may be closed to make room.
+        if self.0.fetch_sub(1, Ordering::SeqCst) == 1 {
+            FREED.notify_waiters();
+        }
     }
+}
+
+/// Woken whenever room may have been made for a tenant's pool: a pool's last work finished, a
+/// pool was closed, or work gave up the room it was holding. Shared by every application in the
+/// process, so a wake may be for another's room: whoever wakes looks again.
+static FREED: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+pub(crate) fn freed() -> &'static tokio::sync::Notify {
+    &FREED
+}
+
+tokio::task_local! {
+    /// Set for as long as a task runs work that's bound to a tenant, including work it runs
+    /// inside `tenancy::central`, whose context no longer shows the tenant.
+    static WORKING: ();
+}
+
+/// Whether the current work holds a tenant's pool already: it runs as a tenant, or inside work
+/// that does. Such work never waits for room, since the room it would wait for may be its own.
+pub(crate) fn holds_tenant() -> bool {
+    WORKING.try_with(|()| ()).is_ok()
+        || Context::current().is_some_and(|context| held(&context).is_some())
 }
 
 #[derive(Default)]
@@ -199,15 +224,19 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
     laravel::context::add_hidden(HIDDEN, &bound.key);
     laravel::context::add_hidden(HIDDEN_ID, &bound.id);
 
-    let response = db::using_connection(bound.connection, async {
-        let response = next.run(request).await;
+    let response = WORKING
+        .scope(
+            (),
+            db::using_connection(bound.connection, async {
+                let response = next.run(request).await;
 
-        // The response's body can be read after this middleware returns, by code that's no longer
-        // on the tenant's connection. Reading it in this context keeps a body that queries as it's
-        // read, such as a streamed export, on the tenant's database.
-        framework::read_body_in_current_context(response)
-    })
-    .await;
+                // The response's body can be read after this middleware returns, by code that's no
+                // longer on the tenant's connection. Reading it in this context keeps a body that
+                // queries as it's read, such as a streamed export, on the tenant's database.
+                framework::read_body_in_current_context(response)
+            }),
+        )
+        .await;
 
     Ok(response)
 }
@@ -239,7 +268,7 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
 
     // On the heap, like every future that starts a context: a few of them nested, each holding
     // the next, would otherwise outgrow a thread's stack.
-    Box::pin(fresh.scope(db::using_connection(connection, future))).await
+    Box::pin(fresh.scope(WORKING.scope((), db::using_connection(connection, future)))).await
 }
 
 /// Runs `future` in the central context: on the application's default connection, as no tenant.

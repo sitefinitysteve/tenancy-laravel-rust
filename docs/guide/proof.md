@@ -141,6 +141,10 @@ These run with `TENANCY_TEST_ISOLATION=schema` on PostgreSQL.
 - [`a_tenants_own_role_cant_reach_another_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenant_cant_become_a_role_it_didnt_make`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_twin_that_names_a_role_it_didnt_make_stops_the_first_tenant_too`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`with_login_roles_a_tenant_cant_reset_its_way_out_of_its_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
+- [`with_login_roles_a_tenant_never_takes_over_a_role_it_didnt_make`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
+- [`with_login_roles_the_server_never_sees_a_password_and_migrate_sets_it_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
+- [`a_tenants_shared_login_can_reset_its_role_without_login_roles`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) shows the limit of `TENANCY_SCHEMA_ROLES` on its own
 
 ## Shared tables with row-level security
 
@@ -176,6 +180,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_session_can_be_kept_in_the_tenant_its_path_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_request_that_writes_is_refused_with_another_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`an_impersonation_token_signs_in_once_at_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_test_can_seed_a_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): a session that names a key without a primary key is replaced
 
 ## Cache, files, channels, search, and throttles
 
@@ -185,6 +190,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_tenants_channel_can_be_joined_only_from_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_search_finds_only_the_tenants_rows`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_throttle_counts_each_tenants_requests_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_rate_limit_keyed_with_the_tenants_cache_key_counts_each_tenant_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_tenant_given_a_deleted_tenants_key_inherits_nothing_left_under_its_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_schema_is_dumped_without_its_data`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`an_internal_error_doesnt_tell_a_client_how_tenants_are_kept`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -193,6 +199,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 - [`a_job_runs_as_the_tenant_that_dispatched_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_worker_runs_a_job_as_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`jobs_for_two_tenants_on_one_worker_each_link_to_their_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_tenants_job_waits_in_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_failed_hook_can_run_as_the_jobs_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_queue_that_would_follow_a_tenants_connection_stops_the_application`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -222,6 +229,11 @@ The tests in [`tests/load.rs`](https://github.com/sitefinitysteve/tenancy-larave
 | [`workers_running_at_once_run_each_job_as_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 3 queue workers at once drain jobs from 5 tenants and central. Each job runs once, as its tenant. |
 | [`tenants_deleted_and_recreated_under_load_never_reach_each_other`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | Tenants are deleted and their keys reused, three times over, while their old work is still running. The old work fails instead of reading the new tenants' data. |
 | [`a_tenant_renamed_under_load_keeps_its_work_to_itself`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant moves to another database while work runs as it and as another tenant. |
+| [`with_a_wait_the_open_tenant_limit_holds_while_every_tenant_is_busy`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 20 tenants at once, with `TENANCY_OPEN_TENANT_WAIT` and room for 5 pools of one connection. No more than 5 pools are ever open, and on PostgreSQL the server never has more connections than the budget. |
+| [`with_a_wait_the_limit_holds_for_tenants_on_many_threads`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 12 tenants on 4 threads race for room for 3 pools. No more than 3 are ever open. |
+| [`work_that_waits_too_long_for_room_fails_and_the_busy_tenant_finishes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant whose wait runs out gets a `503`, and the tenant using the only pool finishes undisturbed. |
+| [`a_request_that_gets_no_room_says_only_to_try_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | That `503` carries a `Retry-After` header and nothing that names a tenant or the limit. |
+| [`a_tenant_run_inside_another_tenants_work_never_waits_for_room`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant's work runs as another tenant, at a limit of one pool, without waiting for itself. |
 
 ## What the tests don't prove
 

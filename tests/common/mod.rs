@@ -547,8 +547,9 @@ fn routes(route: &mut Router) {
                 let impersonation = tenancy::impersonation::redeem(&token).await?;
                 let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
                 auth.login(&user).await?;
+                let by = impersonation.impersonator_id::<i64>()?;
 
-                Ok(impersonation.redirect_url().to_owned())
+                Ok(format!("{} by {by:?}", impersonation.redirect_url()))
             },
         );
         route.get("/visits", async || -> laravel::Result<String> {

@@ -394,7 +394,8 @@ const PATH_OWNER: Owner = Owner {
 ///
 /// A key can be given to a new tenant once its first owner is deleted, so the primary key is
 /// compared too: a session that began at the deleted tenant isn't the new one's. A session that
-/// began before the package recorded primary keys has only the key to go by.
+/// names a key without a primary key, as one from before the package recorded them does, can't be
+/// told from a deleted tenant's, so it isn't the tenant's either.
 fn began_with(session: &Session, owner: Owner, tenant: Option<&Bound>) -> bool {
     let key = session.get::<String>(owner.key);
     let Some(tenant) = tenant else {
@@ -402,9 +403,7 @@ fn began_with(session: &Session, owner: Owner, tenant: Option<&Bound>) -> bool {
     };
 
     key.as_deref() == Some(tenant.key.as_str())
-        && session
-            .get::<String>(owner.id)
-            .is_none_or(|id| id == tenant.id)
+        && session.get::<String>(owner.id).as_deref() == Some(tenant.id.as_str())
 }
 
 /// Replaces the request's session, which began somewhere else, with a new, empty one.

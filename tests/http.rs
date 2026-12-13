@@ -548,6 +548,77 @@ async fn an_impersonation_token_signs_in_once_at_its_own_tenant(
     Ok(())
 }
 
+#[laravel::test(app = common::create)]
+async fn an_impersonation_token_says_who_is_impersonating(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    acme.run(async {
+        create!(common::User {
+            name: "User",
+            email: "alice@acme.test",
+            password: "secret"
+        })
+        .await
+    })
+    .await?;
+
+    let by = tenancy::impersonation::token(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await?;
+    app.get(format!("/impersonate/{by}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("/dashboard by Some(7)");
+    let plain = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    app.get(format!("/impersonate/{plain}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("/dashboard by None");
+
+    // A table of tokens made before it had the impersonator's column still makes and redeems
+    // the tokens it can hold, and says what's missing for the rest.
+    laravel::db::manager()
+        .default_connection()?
+        .query("ALTER TABLE tenant_impersonation_tokens DROP COLUMN impersonator_id")
+        .statement()
+        .await?;
+    let old = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    app.get(format!("/impersonate/{old}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("/dashboard by None");
+    let error = tenancy::impersonation::token(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await
+        .expect_err("there's nowhere to keep the impersonator");
+    assert!(
+        format!("{error:#}").contains("impersonator_id"),
+        "{error:#}"
+    );
+
+    // The migration the upgrade guide gives adds the column back.
+    laravel::db::manager()
+        .default_connection()?
+        .schema()
+        .alter("tenant_impersonation_tokens", |table| {
+            table.string("impersonator_id").length(191).nullable();
+        })
+        .await?;
+    let by = tenancy::impersonation::token(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await?;
+    app.get(format!("/impersonate/{by}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok()
+        .assert_see("/dashboard by Some(7)");
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_requests_tenant_can_be_remembered_for_a_while() -> laravel::Result<()> {
     let app = common::configure_with([("TENANCY_LOOKUP_CACHE", "60")]);
@@ -603,6 +674,38 @@ async fn a_throttle_counts_each_tenants_requests_apart() -> laravel::Result<()> 
             .for_tenant(&globex)
             .await
             .assert_status(429);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_rate_limit_keyed_with_the_tenants_cache_key_counts_each_tenant_apart()
+-> laravel::Result<()> {
+    use laravel::rate_limit::{self, Limit};
+
+    // The store every tenant shares, where a key of the user's ID alone would be one count.
+    let app = common::configure_with([("CACHE_STORE", "memory")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let attempt = || async {
+            let key = tenancy::cache::key("login:1");
+
+            Ok::<_, laravel::Error>(
+                rate_limit::attempt(&key, Limit::per_minute(1))
+                    .await?
+                    .is_ok(),
+            )
+        };
+
+        // User 1 spends `acme`'s only attempt, and `globex`'s user 1 still has theirs.
+        assert!(acme.run(attempt()).await?);
+        assert!(!acme.run(attempt()).await?);
+        assert!(globex.run(attempt()).await?);
 
         Ok(())
     })

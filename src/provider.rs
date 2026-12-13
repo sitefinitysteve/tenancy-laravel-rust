@@ -283,6 +283,24 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             }
             (resource.check)(&tenancy)?;
         }
+        if !std::time::Duration::from(tenancy.config.open_tenant_wait).is_zero()
+            && tenancy.config.max_open_tenants == 0
+        {
+            return Err(laravel::Error::msg(
+                "`TENANCY_OPEN_TENANT_WAIT` is how long work waits for room under `TENANCY_MAX_OPEN_TENANTS`, \
+                 which is `0`, no limit: set a limit, or unset the wait",
+            ));
+        }
+        if tenancy.config.schema_users {
+            if !tenancy.config.schema_roles || tenancy.isolation()? != Isolation::Schema {
+                return Err(laravel::Error::msg(
+                    "`TENANCY_SCHEMA_USERS` has each tenant's connection sign in as the tenant's own \
+                     PostgreSQL role, so it needs `TENANCY_ISOLATION=schema` and `TENANCY_SCHEMA_ROLES=true`",
+                ));
+            }
+            // Working out a password checks that there's an `APP_KEY` to work it out from.
+            tenancy.schema_password("", "")?;
+        }
         if tenancy.config.schema_roles && tenancy.isolation()? == Isolation::Schema {
             // Each tenant's role is named after its schema, so the prefix is all that keeps the
             // package's roles apart from every other.

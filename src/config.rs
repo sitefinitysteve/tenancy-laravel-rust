@@ -43,6 +43,15 @@ pub struct TenancyConfig {
     #[env("TENANCY_SCHEMA_ROLES", default = false)]
     pub schema_roles: bool,
 
+    /// With `TENANCY_SCHEMA_ROLES`, whether each tenant's connection signs in as the tenant's role
+    /// itself, instead of signing in as your application's role and switching to the tenant's.
+    /// A connection that signs in as your application's role can switch back with `RESET ROLE`,
+    /// so a statement injected into one tenant's work could reach every tenant's schema. One that
+    /// signs in as the tenant's role has no other role to go back to. Each role's password is
+    /// worked out from `APP_KEY`, so nothing has to store it.
+    #[env("TENANCY_SCHEMA_USERS", default = false)]
+    pub schema_users: bool,
+
     /// With `database` isolation on MySQL or MariaDB, whether each tenant's connection signs in
     /// as a user of the tenant's own, which can use the tenant's database and no other. Its
     /// password is worked out from `APP_KEY`, so nothing has to store it.
@@ -107,6 +116,25 @@ pub struct TenancyConfig {
     /// time that tenant is used. `0` sets no limit.
     #[env("TENANCY_MAX_OPEN_TENANTS", default = 20)]
     pub max_open_tenants: usize,
+
+    /// How long work waits for room under `TENANCY_MAX_OPEN_TENANTS` when every open pool is in
+    /// use, read from `TENANCY_OPEN_TENANT_WAIT` in seconds. Zero, the default, doesn't wait: a
+    /// new pool opens past the limit, and the limit holds again once the work is done. With a
+    /// wait, the limit holds under load too: work waits for a pool to be free, and fails with a
+    /// `503` when the wait runs out. Work that already runs as a tenant never waits, so a
+    /// tenant's work that runs as another tenant can't end up waiting for itself.
+    #[env("TENANCY_OPEN_TENANT_WAIT", seconds, default = 0)]
+    pub open_tenant_wait: ExactDuration,
+
+    /// Jobs that a tenant may dispatch and that run in the central context on purpose, by the
+    /// name `#[job]` registers them under, so workers don't warn when they do. Laravel's own mail
+    /// and SMS deliveries are listed out of the box: they send what was rendered when the tenant
+    /// queued them. The one thing they read while they run is an email's storage attachments, from
+    /// the path given when it was queued, so build that path with `tenancy::storage::path`.
+    /// `TENANCY_CENTRAL_JOBS`, split at its commas, adds to them. To take one off, change the
+    /// list in `with_config`.
+    #[env(with = central_jobs_from_env, default = central_jobs())]
+    pub central_jobs: Vec<String>,
 
     /// The most connections each tenant's pool may open. A tenant that's idle holds none.
     #[env("TENANCY_MAX_CONNECTIONS", default = 3)]
@@ -181,6 +209,27 @@ fn reserved_keys_from_env(env: &Env) -> Option<Vec<String>> {
     );
 
     Some(keys)
+}
+
+/// Laravel's jobs that deliver mail and text messages rendered when they were queued.
+fn central_jobs() -> Vec<String> {
+    ["laravel.mail.deliver.v1", "laravel.sms.deliver.v1"]
+        .map(str::to_owned)
+        .to_vec()
+}
+
+/// Laravel's delivery jobs, and those in `TENANCY_CENTRAL_JOBS`, split at its commas.
+fn central_jobs_from_env(env: &Env) -> Option<Vec<String>> {
+    let list = env.get::<String>("TENANCY_CENTRAL_JOBS")?;
+    let mut jobs = central_jobs();
+    jobs.extend(
+        list.split(',')
+            .map(str::trim)
+            .filter(|job| !job.is_empty())
+            .map(str::to_owned),
+    );
+
+    Some(jobs)
 }
 
 /// How tenants' data is kept apart, from `TENANCY_ISOLATION`.

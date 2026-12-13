@@ -20,13 +20,13 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `BroadcastChannelPrefixBootstrapper` | [`tenancy::broadcast::channel`](/guide/broadcasting) |
 | `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) parameter |
 | `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
-| `RootUrlBootstrapper` | [`tenant.url(..)`](/guide/files-and-urls#urls) |
+| `RootUrlBootstrapper` | [`tenancy::url::to(..)`](/guide/files-and-urls#urls) for the current tenant, or `tenant.url(..)` for any tenant |
 | `CacheTenancyBootstrapper` | [Database cache store](/guide/cache) or `tenancy::cache::key` |
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | Same directory |
 | Multi-database tenancy | `TENANCY_ISOLATION=database` (default) |
 | Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::rows::belongs_to_tenant` |
-| `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` |
+| `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` with [`TENANCY_SCHEMA_USERS=true`](/guide/isolation-modes#a-user-for-each-tenant) |
 | `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
 | Maintenance mode | [`impl MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()` on `TenancyServiceProvider` |
@@ -83,10 +83,10 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` | Uses "drop", matching SQL and `tenants:migrate-fresh` |
 | `QueueTenancyBootstrapper` | `TenantAware` | Job middleware named alongside `Queueable` |
 | `BelongsToTenant` | `tenancy::rows::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
-| `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` | Environment variable instead of a manager class |
+| `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` and `TENANCY_SCHEMA_USERS` | Environment variables instead of a manager class. With roles alone, connections switch to the tenant's role with `SET ROLE`; add users to sign in as it, as stancl does |
 | `PermissionControlledMySQLDatabaseManager` | `TENANCY_DATABASE_USERS` | Same pattern for MySQL |
 | `putDownForMaintenance()`, `createPending()` | `MaintenanceMode`, `HasPending` | Opt-in traits on your model, enabled on `TenancyServiceProvider`, matching Laravel Rust's opt-in model traits |
-| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns an `Impersonation` with `user_id::<K>()?` and `redirect()` so you perform the login yourself |
+| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
 | `--tenants=` | `--tenant` (repeatable) | One tenant per flag, matching Laravel Rust CLI conventions |
 | `$centralUser->tenants()` | `user.attached_tenants()` | An app-declared `#[belongs_to_many] tenants` would shadow a trait method named `tenants` |

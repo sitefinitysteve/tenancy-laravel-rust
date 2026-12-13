@@ -54,4 +54,46 @@ route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Au
 
 `impersonation.user_id::<K>()?` parses the stored user ID and returns `403` if it cannot be parsed as `K`. Use `impersonation.redirect()` to build the `Redirect`, or `impersonation.redirect_url()` if you need the path string directly.
 
+## Who's impersonating
+
+To keep track of who's acting as the user, for an audit log or to hide what only the user themselves should see, name your admin as you make the token:
+
+```rust
+let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard")
+    .impersonator(admin.id)
+    .await?;
+```
+
+Redeeming it gives the key back. Keep it in the session as you sign the user in:
+
+```rust
+let impersonation = tenancy::impersonation::redeem(&token).await?;
+let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
+auth.login(&user).await?;
+if let Some(admin) = impersonation.impersonator_id::<i64>()? {
+    session.put("impersonator_id", admin);
+}
+```
+
+`impersonator_id::<K>()` returns `None` for a token that named nobody, and `403` if the key can't be parsed as `K`.
+
+A tokens table made with `table!` before 0.16 has no `impersonator_id` column. Add it with a new migration:
+
+```rust
+// database/migrations/2026_12_14_000000_add_impersonator_id_to_tenant_impersonation_tokens.rs
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.schema()
+        .alter("tenant_impersonation_tokens", |table| {
+            table.string("impersonator_id").length(191).nullable();
+        })
+        .await
+}
+```
+
+Until you do, tokens that name nobody keep working, and naming an impersonator returns an error that says the column is missing.
+
+## Expiry and reuse
+
 Tokens are single-use, expire after `TENANCY_IMPERSONATION_LIFETIME` seconds (default `60`), and follow Laravel's clock (`laravel::now()`), so `app.travel(..)` expires them in tests. Each token records the tenant's primary key (`tenant_id`) as well as its key, so a token made for a deleted tenant is refused at a newer tenant given the same key. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.

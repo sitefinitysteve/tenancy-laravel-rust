@@ -117,7 +117,7 @@ const RAN: &str = "tenancy.ran";
 
 /// Warns about a job that a tenant dispatched and that then ran in the central context, which is
 /// what a job without [`TenantAware`] does. A job that's meant to do central work is dispatched
-/// inside `tenancy::central`, and carries no tenant.
+/// inside `tenancy::central`, and carries no tenant, or is listed in `TENANCY_CENTRAL_JOBS`.
 #[listener]
 pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcessed>) {
     let Some(tenant) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
@@ -127,6 +127,12 @@ pub(crate) async fn warn_about_tenant_jobs_run_centrally(event: Event<JobProcess
     // run in a context of their own, where `as_tenant` binds them, so whether they ran as
     // the tenant can't be told from here.
     if event.job.name == crate::framework::WORKFLOW_ADVANCE {
+        return;
+    }
+    // A job the application says runs centrally on purpose, such as Laravel's mail delivery.
+    let config = laravel::config();
+    let central = &config.section::<crate::TenancyConfig>().central_jobs;
+    if central.iter().any(|job| job.trim() == event.job.name) {
         return;
     }
     // A job the worker set aside without running, such as a debounced one, did nothing anywhere.

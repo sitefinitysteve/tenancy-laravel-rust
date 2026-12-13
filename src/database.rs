@@ -7,6 +7,9 @@ use laravel::config::database::{ConnectionConfig, Database, Source};
 use laravel::db::AssertSqlSafe;
 use laravel::db::{self, Connection, DatabaseManager, Driver};
 
+use hmac::{Hmac, KeyInit, Mac};
+use sha2::{Digest, Sha256};
+
 use crate::framework::Seeder;
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
 use crate::tenant::Entry;
@@ -42,6 +45,54 @@ impl Tenancy {
         let connection = manager.connect(server)?;
 
         Ok((manager, connection))
+    }
+
+    /// With `TENANCY_SCHEMA_USERS`, lets the tenant's role sign in with its password, and makes
+    /// its own search path the tenant's, so a connection that resets its settings is still in the
+    /// tenant's schema.
+    ///
+    /// The password is set every time, so it follows a new `APP_KEY`. PostgreSQL is sent a SCRAM
+    /// verifier of it, never the password itself, on a connection the application's query
+    /// listeners don't hear: a server that logs statements logs nothing anyone can sign in with.
+    async fn let_role_sign_in(&self, tenant: &Entry, role: &str) -> Result<()> {
+        let schema = quote(role, '"');
+        let password = self.schema_password(role, &tenant.id)?;
+        let verifier = scram_verifier(&password, laravel::str::random(16).as_bytes())?;
+        let mut config = self.shared_database()?;
+        config.max_connections = 1;
+        config.read = None;
+        config.write = None;
+        let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
+        let unheard = manager.connect(config)?;
+        let set = async {
+            for sql in [
+                format!(
+                    "ALTER ROLE {schema} LOGIN PASSWORD {}",
+                    quote(&verifier, '\'')
+                ),
+                format!(
+                    "ALTER ROLE {schema} SET search_path TO {}",
+                    self.schema_path(role)?
+                ),
+            ] {
+                unheard
+                    .query(AssertSqlSafe(sql))
+                    .statement()
+                    .await
+                    .map_err(|_| {
+                        laravel::Error::msg(format!(
+                            "the PostgreSQL role `{role}` couldn't be let sign in: your application's role \
+                             needs `CREATEROLE`"
+                        ))
+                    })?;
+            }
+
+            Ok(())
+        }
+        .await;
+        unheard.close().await;
+
+        set
     }
 
     /// In tests, drops the databases that finished test runs left behind, once.
@@ -108,12 +159,21 @@ impl Tenancy {
                 let schema = quote(&database, '"');
                 let mut statements = Vec::new();
                 if self.config.schema_roles {
-                    // A role of the tenant's own, which owns its schema. The application's role
-                    // is made a member, so its connections can become the tenant's role.
-                    if !tenant_role(&central, &database).await? {
+                    // A role of the tenant's own, which owns its schema, marked as the tenant's.
+                    // The application's role is made a member, so it can make the role the
+                    // schema's owner, and its connections can become the role.
+                    if !tenant_role(&central, &database, &tenant.id).await? {
                         statements.push(format!("CREATE ROLE {schema} NOLOGIN"));
                     }
+                    statements.push(format!(
+                        "COMMENT ON ROLE {schema} IS {}",
+                        quote(&role_mark(&tenant.id), '\'')
+                    ));
                     statements.push(format!("GRANT {schema} TO CURRENT_USER"));
+                    if !self.config.schema_users {
+                        // A role that signed in before the setting was turned off doesn't any more.
+                        statements.push(format!("ALTER ROLE {schema} NOLOGIN PASSWORD NULL"));
+                    }
                     statements.push(format!(
                         "CREATE SCHEMA IF NOT EXISTS {schema} AUTHORIZATION {schema}"
                     ));
@@ -137,6 +197,9 @@ impl Tenancy {
                                 ))
                             })?;
                     }
+                }
+                if self.config.schema_roles && self.config.schema_users {
+                    self.let_role_sign_in(tenant, &database).await?;
                 }
 
                 Ok(())
@@ -248,7 +311,7 @@ impl Tenancy {
             let central = self.schemas()?;
             let schema = quote(&database, '"');
             let has_role = if self.config.schema_roles {
-                tenant_role(&central, &database).await
+                tenant_role(&central, &database, &tenant.id).await
             } else {
                 Ok(false)
             };
@@ -263,6 +326,14 @@ impl Tenancy {
                 // As the tenant's own role, which owns the schema and everything in it, so this
                 // works whether or not the application's role inherits what its roles may do.
                 vec![
+                    // No connection signs in as the role from here on, and those that did, in
+                    // other processes too, are ended before its schema goes.
+                    format!("ALTER ROLE {schema} NOLOGIN"),
+                    format!(
+                        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+                         WHERE usename = {} AND pid <> pg_backend_pid()",
+                        quote(&database, '\'')
+                    ),
                     format!("SET ROLE {schema}"),
                     format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
                     // What the role was granted elsewhere goes too, or PostgreSQL keeps the role.
@@ -462,15 +533,25 @@ impl Tenancy {
     }
 }
 
-/// Whether the tenant's PostgreSQL role `name` exists. One that does must be a role the package
-/// could have made: one that can't sign in, has no powers of its own, and was granted no other
-/// role. A tenant's connection becomes its role, and dropping the tenant drops all the role owns,
-/// so a role that's anyone else's is refused.
-pub(crate) async fn tenant_role(central: &Connection, name: &str) -> Result<bool> {
+/// What the package writes in the comment of the PostgreSQL role it makes for the tenant whose
+/// primary key is `id`, to know the role for its own later.
+pub(crate) fn role_mark(id: &str) -> String {
+    format!("tenancy: the role of the tenant {id}")
+}
+
+/// Whether the PostgreSQL role `name` of the tenant whose primary key is `id` exists. One that
+/// does must be a role the package could have made: one that has no powers of its own and was
+/// granted no other role, and that either can't sign in or is marked as this tenant's, as the
+/// roles of `TENANCY_SCHEMA_USERS` are. A tenant's connection becomes its role, its password is
+/// set, and dropping the tenant drops all the role owns, so a role that's anyone else's is
+/// refused.
+pub(crate) async fn tenant_role(central: &Connection, name: &str, id: &str) -> Result<bool> {
     let sql = format!(
-        "SELECT (rolcanlogin OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication \
+        "SELECT ((rolcanlogin AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM {}) \
+         OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication \
          OR rolbypassrls OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid))::text \
          FROM pg_roles WHERE rolname = {}",
+        quote(&role_mark(id), '\''),
         quote(name, '\'')
     );
     let rows = central.query(AssertSqlSafe(sql)).select().await?;
@@ -485,6 +566,66 @@ pub(crate) async fn tenant_role(central: &Connection, name: &str) -> Result<bool
     }
 
     Ok(true)
+}
+
+/// A SCRAM-SHA-256 verifier of `password` with `salt`, which PostgreSQL stores as the role's
+/// password as it is. It can check a password, but no one can sign in with it.
+fn scram_verifier(password: &str, salt: &[u8]) -> Result<String> {
+    const ITERATIONS: u32 = 4096;
+    let hmac = |key: &[u8], parts: &[&[u8]]| -> Result<Vec<u8>> {
+        let mut mac = Hmac::<Sha256>::new_from_slice(key)
+            .map_err(|error| laravel::Error::msg(error.to_string()))?;
+        for part in parts {
+            mac.update(part);
+        }
+
+        Ok(mac.finalize().into_bytes().to_vec())
+    };
+
+    // PBKDF2 with HMAC-SHA-256, as RFC 5802 has it.
+    let mut block = hmac(password.as_bytes(), &[salt, &1u32.to_be_bytes()])?;
+    let mut salted = block.clone();
+    for _ in 1..ITERATIONS {
+        block = hmac(password.as_bytes(), &[&block])?;
+        for (byte, next) in salted.iter_mut().zip(&block) {
+            *byte ^= next;
+        }
+    }
+    let client = hmac(&salted, &[b"Client Key"])?;
+    let stored = Sha256::digest(&client);
+    let server = hmac(&salted, &[b"Server Key"])?;
+
+    Ok(format!(
+        "SCRAM-SHA-256${ITERATIONS}:{}${}:{}",
+        base64(salt),
+        base64(&stored),
+        base64(&server)
+    ))
+}
+
+/// `bytes` in standard base64, with padding.
+fn base64(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut encoded = String::new();
+    for chunk in bytes.chunks(3) {
+        let triple = chunk
+            .iter()
+            .enumerate()
+            .fold(0u32, |triple, (index, byte)| {
+                triple | u32::from(*byte) << (16 - 8 * index)
+            });
+        for index in 0..4 {
+            if index <= chunk.len() {
+                encoded.push(char::from(
+                    ALPHABET[(triple >> (18 - 6 * index)) as usize & 63],
+                ));
+            } else {
+                encoded.push('=');
+            }
+        }
+    }
+
+    encoded
 }
 
 /// The driver a database URL names.
@@ -578,7 +719,26 @@ async fn exists(server: &Connection, database: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::without_password;
+    use super::{base64, scram_verifier, without_password};
+
+    #[test]
+    fn a_scram_verifier_is_the_one_postgresql_would_make() {
+        // Worked out with Python's `hashlib.pbkdf2_hmac`, `hmac`, and `base64`.
+        assert_eq!(
+            scram_verifier("pencil", b"0123456789abcdef").unwrap(),
+            "SCRAM-SHA-256$4096:MDEyMzQ1Njc4OWFiY2RlZg==$nQpbZ77WudtqufPwikHXGRt6g2QJ4zns8bZLw273DRM=:\
+             jn2amWP1q1h+jgjy0YTO14S6/F02SV7taipOeB7ef20="
+        );
+        for (bytes, encoded) in [
+            ("", ""),
+            ("f", "Zg=="),
+            ("fo", "Zm8="),
+            ("foo", "Zm9v"),
+            ("foob", "Zm9vYg=="),
+        ] {
+            assert_eq!(base64(bytes.as_bytes()), encoded);
+        }
+    }
 
     #[test]
     fn a_failed_password_statement_doesnt_show_the_password() {

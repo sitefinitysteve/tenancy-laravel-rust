@@ -153,7 +153,28 @@ A few requirements and limits to know:
 - By default, PostgreSQL lets all roles use `public` and call its functions. Run `REVOKE ALL ON SCHEMA public FROM PUBLIC` if you want to lock that down too.
 - Enable `TENANCY_SCHEMA_ROLES` before creating tenants; existing schemas stay owned by your application's role.
 - Because a tenant's connection switches to its role and dropping the tenant drops everything that role owns, the package strictly scopes which role names it touches: `TENANCY_DATABASE_PREFIX` cannot be empty, every tenant's schema must start with that prefix, and the schema name cannot match the role your application signs in as. When creating, connecting to, or dropping a tenant, any existing role of that name that can sign in, has privileges of its own (such as `SUPERUSER` or `CREATEROLE`), or belongs to another role is refused. Choose a prefix that does not collide with any other PostgreSQL role on the server.
-- Per-tenant roles stop accidental cross-schema queries and read/write SQL injection, but arbitrary statement injection can still run `RESET ROLE`. For complete SQL isolation, use `database` mode.
+- Each tenant's connection still signs in as your application's role and switches to the tenant's role with `SET ROLE`. Your application's role is a member of every tenant's role, so a connection can switch back: `RESET ROLE`, `SET ROLE NONE`, `RESET SESSION AUTHORIZATION`, or `DISCARD ALL` gives it your application's access to every schema again. Per-tenant roles stop accidental cross-schema queries and SQL injection that can only read or write, but not injection that can run any statement. Turn on [schema users](#a-user-for-each-tenant) to close that.
+
+### A user for each tenant
+
+To make each tenant's connection sign in as the tenant's own role, like `TENANCY_DATABASE_USERS` does on MySQL, turn on schema users as well:
+
+```ini
+TENANCY_SCHEMA_ROLES=true
+TENANCY_SCHEMA_USERS=true
+```
+
+The connection then has no other role to switch back to. `RESET ROLE` and `SET SESSION AUTHORIZATION` leave it as the tenant's role, and `RESET ALL` and `DISCARD ALL` reset its search path to the tenant's schema, because the package sets that as the role's own default too. Every new connection checks that it signed in as the tenant's role before it runs anything.
+
+Details to keep in mind:
+
+- Each role's password is worked out from `APP_KEY` and the tenant's primary key, so nothing needs to be stored and a later tenant given the same key gets a different password. PostgreSQL is sent a SCRAM verifier, never the password, so a server that logs statements logs nothing anyone can sign in with. If you rotate `APP_KEY`, run `tenants:migrate` in the same deployment to set every role's password again.
+- `tenant.create_database()` makes the role able to sign in. Enable the setting before creating tenants, or run `tenants:migrate` afterward to update existing tenants. Turning it off and running `tenants:migrate` makes the roles unable to sign in again.
+- The package marks each role it makes with a comment naming the tenant's primary key. A role in your prefix that can sign in and doesn't carry the tenant's mark, such as one a DBA made or one a deleted tenant left behind, is refused: the package never sets its password or drops it.
+- `tenant.drop_database()` stops the role signing in and ends its connections, in every process, before it drops the schema and the role.
+- Your server's `pg_hba.conf` must let the tenants' roles sign in with a password (`scram-sha-256`) from where your application runs.
+- Requires `TENANCY_ISOLATION=schema` and `TENANCY_SCHEMA_ROLES=true`. The application refuses to start without them, or without `APP_KEY`.
+- By default PostgreSQL lets every role use `public` and run the functions in it. Your central tables there aren't granted to tenants' roles, but run `REVOKE ALL ON SCHEMA public FROM PUBLIC` if you want to lock that down too.
 
 ## A database for each tenant
 
@@ -191,12 +212,34 @@ Two settings cap how many connections a single process can open:
 | --- | --- | --- |
 | `TENANCY_MAX_CONNECTIONS` | `3` | Maximum connections per tenant pool |
 | `TENANCY_MAX_OPEN_TENANTS` | `20` | Maximum tenant pools kept open at once |
+| `TENANCY_OPEN_TENANT_WAIT` | `0` | Seconds work waits for a free pool when every open pool is in use. `0` opens one past the limit instead |
 
 `TENANCY_DROP_WAIT` (default: `30` seconds) is how long `drop_database()` waits for work that's still using a tenant's connections before it gives up. See [Tenants](/guide/tenants).
 
 With the defaults, one process can open up to 60 tenant connections plus its central pool. PostgreSQL defaults to 100 total connections across *all* processes (web servers, queue workers, and schedulers). Multiply `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` by your process count and keep it below your database server's `max_connections`. On the first tenant query, the package checks one process's budget against the server limit and logs a warning if it exceeds it.
 
-Active tenants with queries in flight are never evicted from the pool cache, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load. If you run many active tenants at once, put a connection pooler like PgBouncer in session mode in front of PostgreSQL.
+Active tenants with queries in flight are never evicted from the pool cache. By default, when every open pool is in use, a new tenant's pool opens anyway, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load.
+
+### A limit that holds under load
+
+Set `TENANCY_OPEN_TENANT_WAIT` to make `TENANCY_MAX_OPEN_TENANTS` a hard limit:
+
+```ini
+TENANCY_MAX_OPEN_TENANTS=20
+TENANCY_OPEN_TENANT_WAIT=5
+```
+
+When every open pool is in use, work for another tenant waits up to `TENANCY_OPEN_TENANT_WAIT` seconds for one to become idle, then the idle pool is closed and the new tenant's pool opens in its place. A request whose wait runs out gets a `503` with a `Retry-After` header and nothing else: which tenant waited, and why, goes to your log. A queued job whose wait runs out fails, and is retried under its own tries and backoff. `try_run` returns the error, and `run` panics with it, so use `try_run` in loops over many tenants. A pool that work is using is never closed to make room.
+
+Work that already runs as a tenant never waits. A tenant's request or job that runs as another tenant (with `run`, or inside `tenancy::central`) could otherwise wait for its own pool to close, so it opens the pool past the limit instead. The limit is exceeded only by that nested work.
+
+The application refuses to start with `TENANCY_OPEN_TENANT_WAIT` set and `TENANCY_MAX_OPEN_TENANTS=0`.
+
+If you run many active tenants at once, you can also put a connection pooler like PgBouncer in session mode in front of PostgreSQL.
+
+### Loops over every tenant
+
+A tenant's pool counts toward the limit whether a request, a job, or a scheduled loop opened it. A loop over every tenant in your web process closes the idle pools your web requests were using, and they reopen, and are checked again, the next time they're needed. Run scheduled loops and queue workers in processes of their own: each process has its own pools and its own limit. Count every process when you compare `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` with your server's `max_connections`.
 
 ::: danger Never use a pooler in transaction mode with `rows` or `schema`
 In `rows` and `schema` modes, each connection in a tenant's pool configures its tenant once when it opens: `rows` sets the tenant for row-level security, `schema` sets the search path, and `TENANCY_SCHEMA_ROLES` sets the role. A pooler in transaction mode (PgBouncer's `pool_mode = transaction`, and many hosted "pooled" endpoints) hands that server connection to other clients between transactions, so another tenant's queries can run with this tenant's settings, and this tenant's next transaction can land on another tenant's connection. Connect directly or through a pooler in session mode. `database` mode names the database in the connection itself, so it is unaffected.
