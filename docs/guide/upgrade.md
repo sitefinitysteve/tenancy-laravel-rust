@@ -10,11 +10,19 @@
 
 A tenant's session that names only the tenant's key, as sessions made before 0.8 did, is no longer taken as the tenant's. It's replaced with a new one, so anyone still signed in with a session that old signs in once more. Sessions made since 0.8 also name the tenant's primary key, and are unaffected.
 
+### New settings in `TenancyConfig`
+
+**Impact:** Low.
+
+`TenancyConfig` has three new fields: `open_tenant_wait`, `schema_users`, and `central_jobs`. Code that builds a `TenancyConfig` with every field named, or takes one apart field by field, must name them too. Changing fields of the config Laravel gives you, in `with_config`, needs no change.
+
 ### Impersonation tokens
 
 **Impact:** Low.
 
 `tenancy::impersonation::token` now returns a `PendingToken` that makes the token when you await it, so you can name who's impersonating with `.impersonator(admin.id)`. `token(..).await?` works as before.
+
+A `PendingToken` can be awaited (`IntoFuture`), but isn't a `Future` itself. Where you pass `token(..)` to something that wants a `Future` without awaiting it, such as `join!`, `try_join!`, or `join_all`, call `.into_future()` on it (with `use std::future::IntoFuture;`).
 
 To name impersonators, a tokens table made with `table!` before 0.16 needs an `impersonator_id` column. See [Who's impersonating](/guide/impersonation#who-s-impersonating) for the migration. Without it, tokens that name nobody keep working.
 

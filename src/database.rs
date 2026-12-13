@@ -1,6 +1,7 @@
 //! Creating, migrating, and dropping a tenant's database.
 
 use std::sync::PoisonError;
+use std::time::Duration;
 
 use laravel::Result;
 use laravel::config::database::{ConnectionConfig, Database, Source};
@@ -79,10 +80,13 @@ impl Tenancy {
                     .query(AssertSqlSafe(sql))
                     .statement()
                     .await
+                    // The database's own error is left out: the statement carries the role's
+                    // password verifier, which no log should hold.
                     .map_err(|_| {
                         laravel::Error::msg(format!(
                             "the PostgreSQL role `{role}` couldn't be let sign in: your application's role \
-                             needs `CREATEROLE`"
+                             needs the right to change it, such as `CREATEROLE`. The server's error is left out because the statement carries the \
+                             role's password verifier"
                         ))
                     })?;
             }
@@ -161,7 +165,10 @@ impl Tenancy {
                 if self.config.schema_roles {
                     // A role of the tenant's own, which owns its schema, marked as the tenant's.
                     // The application's role is made a member, so it can make the role the
-                    // schema's owner, and its connections can become the role.
+                    // schema's owner, and its connections can become the role. Made and checked
+                    // under the role's lock, held until the connection closes, so another
+                    // process can't drop or replace it in between.
+                    lock_role(&central, &database).await?;
                     if !tenant_role(&central, &database, &tenant.id).await? {
                         statements.push(format!("CREATE ROLE {schema} NOLOGIN"));
                     }
@@ -311,7 +318,10 @@ impl Tenancy {
             let central = self.schemas()?;
             let schema = quote(&database, '"');
             let has_role = if self.config.schema_roles {
-                tenant_role(&central, &database, &tenant.id).await
+                match lock_role(&central, &database).await {
+                    Ok(()) => tenant_role(&central, &database, &tenant.id).await,
+                    Err(error) => Err(error),
+                }
             } else {
                 Ok(false)
             };
@@ -346,12 +356,17 @@ impl Tenancy {
             };
             let dropped = async {
                 for sql in statements {
+                    let ending = sql.contains("pg_terminate_backend");
                     central.query(AssertSqlSafe(sql)).statement().await?;
+                    if ending {
+                        sessions_ended(&central, &database).await?;
+                    }
                 }
 
                 Ok(())
             }
             .await;
+            // Closing the connection also lets go of the role's lock.
             central.close().await;
 
             return dropped;
@@ -533,6 +548,55 @@ impl Tenancy {
     }
 }
 
+/// Takes the lock every process takes before it makes, checks, changes, or drops the PostgreSQL
+/// role `name`, so that what one process checked about the role is still true when it acts on
+/// it. Held by `connection`'s session until it ends, so `connection` must be a pool of one.
+async fn lock_role(connection: &Connection, name: &str) -> Result<()> {
+    let sql = format!(
+        "SELECT pg_advisory_lock(hashtext({}))::text",
+        quote(&format!("tenancy: the role {name}"), '\'')
+    );
+    connection
+        .query(AssertSqlSafe(sql))
+        .select()
+        .await
+        .map(drop)
+}
+
+/// Waits until no session signed in as the role `name` is left, after they were told to end,
+/// so nothing that signed in as the role outlives its schema.
+///
+/// # Errors
+///
+/// Returns an error when sessions are still there after ten seconds.
+async fn sessions_ended(connection: &Connection, name: &str) -> Result<()> {
+    let sql = format!(
+        "SELECT count(*)::text FROM pg_stat_activity WHERE usename = {} AND pid <> pg_backend_pid()",
+        quote(name, '\'')
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let rows = connection
+            .query(AssertSqlSafe(sql.clone()))
+            .select()
+            .await?;
+        let left = rows
+            .first()
+            .map(|row| row.try_get::<String>(0))
+            .transpose()?;
+        if left.as_deref() == Some("0") {
+            return Ok(());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Err(laravel::Error::msg(format!(
+                "connections signed in as the PostgreSQL role `{name}` were still open ten seconds after \
+                 they were told to end, so the tenant's schema wasn't dropped"
+            )));
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 /// What the package writes in the comment of the PostgreSQL role it makes for the tenant whose
 /// primary key is `id`, to know the role for its own later.
 pub(crate) fn role_mark(id: &str) -> String {
@@ -541,18 +605,30 @@ pub(crate) fn role_mark(id: &str) -> String {
 
 /// Whether the PostgreSQL role `name` of the tenant whose primary key is `id` exists. One that
 /// does must be a role the package could have made: one that has no powers of its own and was
-/// granted no other role, and that either can't sign in or is marked as this tenant's, as the
-/// roles of `TENANCY_SCHEMA_USERS` are. A tenant's connection becomes its role, its password is
-/// set, and dropping the tenant drops all the role owns, so a role that's anyone else's is
-/// refused.
+/// granted no other role, and that's either marked as this tenant's or, unmarked, looks like one
+/// the package made before it marked its roles: it can't sign in, owns the schema named after it
+/// in this database, and was granted nothing on a table or sequence outside that schema. A role
+/// marked as another tenant's, as one an earlier tenant with the same key left behind would be,
+/// is refused too. A tenant's connection becomes its role, its password is set, and dropping the
+/// tenant drops all the role owns, so a role that's anyone else's is refused.
 pub(crate) async fn tenant_role(central: &Connection, name: &str, id: &str) -> Result<bool> {
+    let mark = quote(&role_mark(id), '\'');
+    let marks = quote(&role_mark(""), '\'');
     let sql = format!(
-        "SELECT ((rolcanlogin AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM {}) \
+        "SELECT ((rolcanlogin AND shobj_description(oid, 'pg_authid') IS DISTINCT FROM {mark}) \
+         OR (starts_with(coalesce(shobj_description(oid, 'pg_authid'), ''), {marks}) \
+             AND shobj_description(oid, 'pg_authid') <> {mark}) \
+         OR (shobj_description(oid, 'pg_authid') IS DISTINCT FROM {mark} AND ( \
+             NOT EXISTS (SELECT 1 FROM pg_namespace n \
+                 WHERE n.nspname = {name} AND n.nspowner = pg_roles.oid) \
+             OR EXISTS (SELECT 1 FROM pg_class c \
+                 JOIN pg_namespace n ON n.oid = c.relnamespace \
+                 CROSS JOIN LATERAL aclexplode(c.relacl) a \
+                 WHERE n.nspname <> {name} AND a.grantee = pg_roles.oid))) \
          OR rolsuper OR rolcreaterole OR rolcreatedb OR rolreplication \
          OR rolbypassrls OR EXISTS (SELECT 1 FROM pg_auth_members WHERE member = pg_roles.oid))::text \
-         FROM pg_roles WHERE rolname = {}",
-        quote(&role_mark(id), '\''),
-        quote(name, '\'')
+         FROM pg_roles WHERE rolname = {name}",
+        name = quote(name, '\'')
     );
     let rows = central.query(AssertSqlSafe(sql)).select().await?;
     let Some(row) = rows.first() else {
@@ -560,8 +636,9 @@ pub(crate) async fn tenant_role(central: &Connection, name: &str, id: &str) -> R
     };
     if row.try_get::<String>(0)? != "false" {
         return Err(laravel::Error::msg(format!(
-            "the PostgreSQL role `{name}` already exists and isn't one the package made: it can sign \
-                 in, has powers of its own, or was granted another role, so no tenant may become it"
+            "the PostgreSQL role `{name}` already exists and isn't one the package made for this tenant: \
+                 it can sign in, has powers of its own, was granted another role, or was made for \
+                 another tenant, so this tenant may not become it"
         )));
     }
 

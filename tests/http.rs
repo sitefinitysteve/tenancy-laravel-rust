@@ -599,14 +599,11 @@ async fn an_impersonation_token_says_who_is_impersonating(app: Application) -> l
         "{error:#}"
     );
 
-    // The migration the upgrade guide gives adds the column back.
-    laravel::db::manager()
-        .default_connection()?
-        .schema()
-        .alter("tenant_impersonation_tokens", |table| {
-            table.string("impersonator_id").length(191).nullable();
-        })
-        .await?;
+    // The migration the upgrade guide gives adds the column back, and does nothing on a table
+    // that has it, as one `table!` made from scratch does.
+    for _ in 0..2 {
+        add_impersonator_id().await?;
+    }
     let by = tenancy::impersonation::token(&acme, 1, "/dashboard")
         .impersonator(7)
         .await?;
@@ -617,6 +614,25 @@ async fn an_impersonation_token_says_who_is_impersonating(app: Application) -> l
         .assert_see("/dashboard by Some(7)");
 
     Ok(())
+}
+
+/// The migration the upgrade guide gives for a table of impersonation tokens made before 0.16.
+async fn add_impersonator_id() -> laravel::Result<()> {
+    let connection = laravel::db::manager().default_connection()?;
+    if connection
+        .schema()
+        .has_column("tenant_impersonation_tokens", "impersonator_id")
+        .await?
+    {
+        return Ok(());
+    }
+
+    connection
+        .schema()
+        .alter("tenant_impersonation_tokens", |table| {
+            table.string("impersonator_id").length(191).nullable();
+        })
+        .await
 }
 
 #[laravel::test]

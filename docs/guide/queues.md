@@ -88,7 +88,7 @@ Workers can't tell that `send` used `as_tenant`, so they warn that the delivery 
 TENANCY_CENTRAL_JOBS=inbox
 ```
 
-`TENANCY_CENTRAL_JOBS` lists the jobs, by the name `#[job]` registers them under, that a tenant may dispatch and that run centrally on purpose. It adds to the built-in `laravel.mail.deliver.v1` and `laravel.sms.deliver.v1`. To take those off, change `central_jobs` in `with_config`.
+`TENANCY_CENTRAL_JOBS` lists the jobs, by the name `#[job]` registers them under, that a tenant may dispatch and that run centrally on purpose. It adds to the built-in `laravel.mail.deliver.v1`, `laravel.sms.deliver.v1`, and `laravel.slack.deliver.v1`. To take those off, change `central_jobs` in `with_config`.
 
 ## Give jobs IDs, not models
 

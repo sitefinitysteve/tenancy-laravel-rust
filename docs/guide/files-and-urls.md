@@ -55,7 +55,7 @@ To link to the tenant the current work runs as, such as in an email a `TenantAwa
 let link = tenancy::url::to("/invoices/42").await?;   // https://acme.example.com/invoices/42
 ```
 
-It finds the tenant by its primary key once for each job or request, so two tenants' jobs that run one after the other on the same worker each link to their own domain. In the central context it returns `laravel::url::to(..)`'s link. Signed URLs still sign on `APP_URL`, so build a tenant's signed links during a request to its domain.
+It reads the tenant from the central database once for each job or request, by its key, and refuses one whose primary key isn't the one the work was started for, so two tenants' jobs that run one after the other on the same worker each link to their own domain, and a later tenant given the same key is never linked to. It takes a path: unlike `laravel::url::to`, a full URL isn't passed through. In the central context it returns `laravel::url::to(..)`'s link. Signed URLs still sign on `APP_URL`, so build a tenant's signed links during a request to its domain.
 
 To link to any tenant, call `tenant.url(...)` (with `use tenancy::prelude::*;`):
 

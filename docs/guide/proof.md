@@ -141,8 +141,12 @@ These run with `TENANCY_TEST_ISOLATION=schema` on PostgreSQL.
 - [`a_tenants_own_role_cant_reach_another_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenant_cant_become_a_role_it_didnt_make`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_twin_that_names_a_role_it_didnt_make_stops_the_first_tenant_too`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_role_left_behind_by_another_tenant_is_never_taken_over`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`an_unmarked_role_is_only_taken_as_the_tenants_when_it_owns_just_the_tenants_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenants_role_is_dropped_only_while_no_other_process_is_working_on_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`with_login_roles_a_tenant_cant_reset_its_way_out_of_its_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
 - [`with_login_roles_a_tenant_never_takes_over_a_role_it_didnt_make`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
+- [`with_login_roles_dropping_a_tenant_ends_its_connections_in_other_processes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
 - [`with_login_roles_the_server_never_sees_a_password_and_migrate_sets_it_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (with `TENANCY_SCHEMA_USERS`)
 - [`a_tenants_shared_login_can_reset_its_role_without_login_roles`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) shows the limit of `TENANCY_SCHEMA_ROLES` on its own
 
@@ -180,6 +184,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_session_can_be_kept_in_the_tenant_its_path_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_request_that_writes_is_refused_with_another_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`an_impersonation_token_signs_in_once_at_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`an_impersonation_token_says_who_is_impersonating`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_test_can_seed_a_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): a session that names a key without a primary key is replaced
 
 ## Cache, files, channels, search, and throttles
@@ -199,6 +204,8 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 - [`a_job_runs_as_the_tenant_that_dispatched_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_worker_runs_a_job_as_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_worker_warns_about_a_tenants_job_that_ran_centrally`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_job_listed_as_central_isnt_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`jobs_for_two_tenants_on_one_worker_each_link_to_their_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_tenants_job_waits_in_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_failed_hook_can_run_as_the_jobs_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -234,6 +241,11 @@ The tests in [`tests/load.rs`](https://github.com/sitefinitysteve/tenancy-larave
 | [`work_that_waits_too_long_for_room_fails_and_the_busy_tenant_finishes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant whose wait runs out gets a `503`, and the tenant using the only pool finishes undisturbed. |
 | [`a_request_that_gets_no_room_says_only_to_try_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | That `503` carries a `Retry-After` header and nothing that names a tenant or the limit. |
 | [`a_tenant_run_inside_another_tenants_work_never_waits_for_room`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant's work runs as another tenant, at a limit of one pool, without waiting for itself. |
+| [`a_task_spawned_from_central_work_inside_a_tenants_work_never_waits_for_room`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A task spawned from `tenancy::central` inside a tenant's work doesn't wait for the pool its own work holds. |
+| [`work_waiting_to_open_a_tenants_pool_uses_it_once_other_work_has_opened_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | Two pieces of work for the same cold tenant share the pool the first opens, instead of the second waiting for room of its own. |
+| [`work_for_one_cold_tenant_holds_room_for_one_pool_at_most`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | While one tenant's check is stalled, its other work holds no room, so another tenant gets the room that's left. |
+| [`a_detached_task_that_skips_the_wait_keeps_its_parents_pool_held`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A task that skips the wait keeps its parent's pool counted as in use until it ends, even after the parent's work returns. |
+| [`a_wait_for_room_without_a_limit_stops_the_application`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | `TENANCY_OPEN_TENANT_WAIT` without `TENANCY_MAX_OPEN_TENANTS` refuses to start. |
 
 ## What the tests don't prove
 

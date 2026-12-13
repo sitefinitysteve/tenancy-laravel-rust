@@ -83,7 +83,20 @@ tokio::task_local! {
 /// that does. Such work never waits for room, since the room it would wait for may be its own.
 pub(crate) fn holds_tenant() -> bool {
     WORKING.try_with(|()| ()).is_ok()
-        || Context::current().is_some_and(|context| held(&context).is_some())
+        || Context::current()
+            .is_some_and(|context| held(&context).is_some() || holding(&context).is_some())
+}
+
+/// Set on the context `central` makes for work that holds a tenant's pool: the binding that
+/// holds it. Tasks spawned with `laravel::task::spawn` carry the context but not the task-local
+/// `WORKING`, so this is how they know. Kept as the binding itself, so the pool stays held for
+/// as long as anything that's exempt from waiting for room could still run, even a task that
+/// outlives the work that started it.
+#[derive(Default)]
+struct Holding(OnceLock<Arc<Bound>>);
+
+fn holding(context: &Context) -> Option<Arc<Bound>> {
+    framework::local::<Holding>(context).0.get().cloned()
 }
 
 #[derive(Default)]
@@ -158,6 +171,21 @@ pub fn key() -> Option<String> {
 /// Names carry the primary key as well as the key, so a tenant given a deleted tenant's key
 /// doesn't inherit what's left under the old tenant's names: its cache entries, files, Redis keys,
 /// channel subscriptions, and throttle counts.
+/// The tenant the current work runs as, or `None` in the central context, for a helper that
+/// builds no name from it.
+///
+/// # Panics
+///
+/// Panics outside the application, and with `TENANCY_STRICT` in work that's neither a tenant's
+/// nor central.
+#[track_caller]
+pub(crate) fn bound_in(helper: &str) -> Option<Arc<Bound>> {
+    let context = context(helper);
+    assert_somewhere(helper);
+
+    held(&context).filter(|_| !on_central())
+}
+
 #[track_caller]
 pub(crate) fn tenant_in(helper: &str) -> Option<(String, String)> {
     let context = context(helper);
@@ -299,7 +327,11 @@ pub async fn central<F: Future>(future: F) -> F::Output {
         return future.await;
     }
 
+    let holder = held(&context).or_else(|| holding(&context));
     let fresh = framework::fresh(&context);
+    if let Some(holder) = holder {
+        let _ = framework::local::<Holding>(&fresh).0.set(holder);
+    }
     logged.remove(VALUE);
     hidden.remove(HIDDEN);
     hidden.remove(HIDDEN_ID);

@@ -19,8 +19,10 @@ use crate::tenancy::Tenancy;
 /// let link = tenancy::url::to("/invoices/42").await?; // https://acme.example.com/invoices/42
 /// ```
 ///
-/// The tenant is read from the central database once for each request or job, and found by its
-/// primary key, so a later tenant given the same key is never the one linked to.
+/// Unlike `laravel::url::to`, it's async and can fail: the tenant is read from the central
+/// database, by its key, once for each request or job, and a tenant whose primary key isn't the
+/// one the work was started for is refused, so a later tenant given the same key is never the
+/// one linked to. It takes a path: a full URL isn't passed through as `laravel::url::to` does.
 ///
 /// # Errors
 ///
@@ -32,7 +34,7 @@ use crate::tenancy::Tenancy;
 /// no telling which tenant the work belongs to, and with `TENANCY_STRICT` in work that's neither
 /// a tenant's nor central.
 pub async fn to(path: &str) -> Result<String> {
-    if scope::tenant_in("tenancy::url::to()").is_none() {
+    if scope::bound_in("tenancy::url::to()").is_none() {
         return Ok(laravel::url::to(path));
     }
     let tenancy = Tenancy::resolve().await;

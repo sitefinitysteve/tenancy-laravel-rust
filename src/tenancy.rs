@@ -86,6 +86,9 @@ pub struct Tenancy {
     central_schemas: OnceLock<Vec<String>>,
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
+    /// With `TENANCY_SCHEMA_USERS`, the central database's name as the server spells it, which
+    /// each tenant's own sign-in names.
+    central_name: OnceLock<String>,
     pub(crate) testing: bool,
     /// In tests, `TENANCY_DATABASE_PREFIX` as it's configured. The prefix in `config` is the
     /// test's own there, and this is the one the names in a tenant's column are compared under.
@@ -136,6 +139,7 @@ impl Tenancy {
             budget_checked: OnceLock::new(),
             central_schemas: OnceLock::new(),
             test_database: OnceLock::new(),
+            central_name: OnceLock::new(),
             testing,
             configured: sweep.clone(),
             sweep: Mutex::new(sweep),
@@ -583,6 +587,20 @@ impl Tenancy {
                 let _ = self.test_database.set(row.try_get(0)?);
             }
         }
+        // Asked of the server, not read from the URL: a name in a URL can be spelled in other
+        // cases or encoded, and a tenant that signed in to another database would be in the
+        // wrong place.
+        let logins = self.config.schema_roles && self.config.schema_users;
+        if logins && self.isolation()? == Isolation::Schema && self.central_name.get().is_none() {
+            let rows = central
+                .query("select current_database()::text")
+                .select()
+                .await?;
+            let row = rows.first().ok_or_else(|| {
+                laravel::Error::msg("the central database didn't say what it's called")
+            })?;
+            let _ = self.central_name.set(row.try_get(0)?);
+        }
 
         Ok(())
     }
@@ -721,20 +739,24 @@ impl Tenancy {
                     // named outright: a URL that names none connects to the one named after its
                     // user, which is now the tenant's role. Options that would name another
                     // database or user are refused.
-                    let central = match self.test_database.get() {
-                        Some(database) => database.clone(),
-                        None => central_database(self.central_url()?),
-                    };
-                    let url = tenant_url(self.central_url()?, &central)?;
+                    let central = self.central_name.get().ok_or_else(|| {
+                        laravel::Error::msg(
+                            "the central database's name wasn't learned before a tenant connected",
+                        )
+                    })?;
+                    let url = tenant_url(self.central_url()?, central)?;
                     let password = self.schema_password(&database, &tenant.id)?;
                     config.source = Source::Url(with_credentials(&url, &database, &password)?);
-                    // Every connection makes sure it's the tenant's role before it's used, so a
-                    // connection that signed in as anyone else never runs the tenant's work.
+                    // Every connection makes sure it's the tenant's role, in the central database,
+                    // before it's used, so a connection that signed in as anyone else, or to
+                    // another database, never runs the tenant's work.
                     let role = quote(&database, '\'');
+                    let home = quote(central, '\'');
                     config = config.initialize(AssertSqlSafe(format!(
-                        "DO $tenancy$BEGIN IF session_user <> {role} OR current_user <> {role} THEN \
-                         RAISE EXCEPTION 'this connection signed in as %, not as the tenant''s role', \
-                         session_user; END IF; END$tenancy$"
+                        "DO $tenancy$BEGIN IF session_user <> {role} OR current_user <> {role} \
+                         OR current_database() <> {home} THEN \
+                         RAISE EXCEPTION 'this connection signed in as % to %, not as the tenant''s role \
+                         to its database', session_user, current_database(); END IF; END$tenancy$"
                     )));
                 }
                 // Every connection in the tenant's pool sees the tenant's schema, then the schemas
@@ -833,7 +855,7 @@ impl Tenancy {
             if let Some(bound) = self.bind_at(tenant, &place, waits, &mut room).await? {
                 return Ok(bound);
             }
-            room = Some(self.wait_for_room(key, deadline).await?);
+            self.wait_for_room(tenant, &place, deadline).await?;
         }
     }
 
@@ -894,8 +916,13 @@ impl Tenancy {
                     Some(open) => (db::connection(&open.connection).ok(), since),
                     None => {
                         // A new pool will open, so room is held for it before the check, which
-                        // opens a connection of its own to look at the database.
-                        if waits && room.is_none() && grows(&connected, key, tenant, &place) {
+                        // opens a connection of its own to look at the database. Only with the
+                        // key's turn, so work for one tenant holds room for one pool at most.
+                        if waits
+                            && room.is_none()
+                            && turn.is_some()
+                            && grows(&connected, key, tenant, &place)
+                        {
                             match self.reserve(&mut connected) {
                                 Some(held) => *room = Some(held),
                                 None => return Ok(None),
@@ -998,6 +1025,8 @@ impl Tenancy {
                 }
             };
             connected.insert(key.clone(), open);
+            // Work waiting for room to open this same pool can use it now.
+            crate::scope::freed().notify_waiters();
         }
         let open = connected
             .get_mut(key.as_str())
@@ -1029,31 +1058,40 @@ impl Tenancy {
         })
     }
 
-    /// Waits until there's room for the tenant `key`'s pool, and holds it.
+    /// Waits until the tenant's pool may be opened or used: other work has opened it, or there's
+    /// room for it. The room isn't held here: it's held under the key's turn, so that work for
+    /// one tenant never holds room for more than one pool.
     ///
     /// # Errors
     ///
-    /// Returns a `503` when there's no room by `deadline`.
-    async fn wait_for_room(&self, key: &str, deadline: tokio::time::Instant) -> Result<Room> {
+    /// Returns a `503` when there's neither by `deadline`.
+    async fn wait_for_room(
+        &self,
+        tenant: &Entry,
+        place: &(String, Option<String>),
+        deadline: tokio::time::Instant,
+    ) -> Result<()> {
+        let key = tenant.key.as_str();
         loop {
             // Listened for before looking, so room made in between isn't missed.
             let mut freed = std::pin::pin!(crate::scope::freed().notified());
             freed.as_mut().enable();
             {
-                let mut connected = self
+                let connected = self
                     .connected
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if let Some(room) = self.reserve(&mut connected) {
-                    return Ok(room);
+                if !grows(&connected, key, tenant, place) || self.has_room(&connected) {
+                    return Ok(());
                 }
             }
             if tokio::time::timeout_at(deadline, freed).await.is_err() {
                 let wait = Duration::from(self.config.open_tenant_wait);
                 // The details are for the log only. Clients see a plain 503: the key may be
-                // another tenant's, when central work ran as it and passed the error on.
+                // another tenant's, when central work ran as it and passed the error on. A client
+                // that has just waited the whole wait is asked back soon, not after another one.
                 return Err(laravel::abort(503)
-                    .with_header("retry-after", wait.as_secs().max(1).to_string())
+                    .with_header("retry-after", wait.as_secs().clamp(1, 5).to_string())
                     .context(format!(
                         "all {} tenant connection pools that `TENANCY_MAX_OPEN_TENANTS` allows were in use for \
                          the whole of `TENANCY_OPEN_TENANT_WAIT` ({}s), so the tenant `{key}` couldn't get one: \
@@ -1349,6 +1387,16 @@ impl Tenancy {
     /// A tenant that any work is bound to keeps its connection, so when every tenant is busy
     /// there's no room, and it returns `false`. Without `TENANCY_OPEN_TENANT_WAIT` a pool opens
     /// anyway, and the limit is passed for a while.
+    /// Whether `make_room` would find room, without closing anything.
+    fn has_room(&self, connected: &HashMap<String, Open>) -> bool {
+        let limit = self.config.max_open_tenants;
+        limit == 0
+            || connected.len() + self.reserved.load(Ordering::SeqCst) < limit
+            || connected
+                .values()
+                .any(|open| open.leased.load(Ordering::SeqCst) == 0)
+    }
+
     fn make_room(&self, connected: &mut HashMap<String, Open>) -> bool {
         let limit = self.config.max_open_tenants;
         while limit > 0 && connected.len() + self.reserved.load(Ordering::SeqCst) >= limit {

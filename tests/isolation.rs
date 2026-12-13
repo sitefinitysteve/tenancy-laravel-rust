@@ -1828,6 +1828,221 @@ async fn with_login_roles_the_server_never_sees_a_password_and_migrate_sets_it_a
 }
 
 #[laravel::test]
+async fn with_login_roles_dropping_a_tenant_ends_its_connections_in_other_processes()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+
+        // A connection signed in as the tenant's role that this process's pools know nothing
+        // about, as another process's would be.
+        execute(format!("alter role \"{ours}\" password 'elsewhere'")).await?;
+        let database = value("select current_database()".to_owned()).await?;
+        let server = std::env::var("TENANCY_TEST_SERVER").expect("a server");
+        let host = server
+            .rsplit_once('@')
+            .map_or(server.trim_start_matches("postgres://"), |(_, host)| host)
+            .trim_end_matches('/');
+        let mut config =
+            ConnectionConfig::new(format!("postgres://{ours}:elsewhere@{host}/{database}"));
+        config.max_connections = 1;
+        let elsewhere = db::manager().connect(config)?;
+        let rows = elsewhere
+            .query("select current_user::text")
+            .select()
+            .await?;
+        let signed_in: String = rows.first().expect("a row").try_get(0)?;
+        assert_eq!(signed_in, ours);
+
+        acme.drop_database().await?;
+
+        // The connection was ended with the role, and the role can't sign in again.
+        assert!(
+            elsewhere.query("select 1").select().await.is_err(),
+            "a connection as a deleted tenant's role outlived it"
+        );
+        elsewhere.close().await;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_role_left_behind_by_another_tenant_is_never_taken_over() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let prefix = ours.strip_suffix("acme").expect("the prefix").to_owned();
+        // A role that can't sign in, marked as an earlier tenant's, under the name the next
+        // tenant with the key `globex` would use.
+        let left = format!("{prefix}globex");
+        execute(format!("create role \"{left}\" nologin")).await?;
+        execute(format!(
+            "comment on role \"{left}\" is 'tenancy: the role of the tenant 999999'"
+        ))
+        .await?;
+
+        let error = tenant("globex")
+            .await
+            .expect_err("the role is another tenant's");
+        assert!(format!("{error:#}").contains(&left), "{error:#}");
+        // Still the earlier tenant's, untouched.
+        assert_eq!(
+            value(format!(
+                "select shobj_description(oid, 'pg_authid') from pg_roles where rolname = '{left}'"
+            ))
+            .await?,
+            "tenancy: the role of the tenant 999999"
+        );
+        execute(format!("drop role \"{left}\"")).await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_unmarked_role_is_only_taken_as_the_tenants_when_it_owns_just_the_tenants_schema()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        create!(Project { name: "Central" }).await?;
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+        let prefix = ours.strip_suffix("acme").expect("the prefix").to_owned();
+
+        // A role that can't sign in and has no powers, but was granted the central projects:
+        // a reporting group someone made under a name a tenant could be given.
+        let reporting = format!("{prefix}globex");
+        execute(format!("create role \"{reporting}\" nologin")).await?;
+        execute(format!("grant select on projects to \"{reporting}\"")).await?;
+        let globex = create!(Tenant {
+            slug: "globex",
+            name: "Globex"
+        })
+        .await?;
+        let error = globex
+            .create_database()
+            .await
+            .expect_err("the role reaches central data");
+        assert!(format!("{error:#}").contains(&reporting), "{error:#}");
+        let can_sign_in = value(format!(
+            "select rolcanlogin::text from pg_roles where rolname = '{reporting}'"
+        ))
+        .await?;
+        assert_eq!(can_sign_in, "false");
+        execute(format!("revoke select on projects from \"{reporting}\"")).await?;
+        // Without the grant it still owns no schema of its own, so it's no tenant's either.
+        let error = globex
+            .create_database()
+            .await
+            .expect_err("the role owns no schema");
+        assert!(format!("{error:#}").contains(&reporting), "{error:#}");
+        execute(format!("drop role \"{reporting}\"")).await?;
+
+        // A tenant's own role from before roles were marked, which couldn't sign in, owns the
+        // tenant's schema: it's still the tenant's, and is marked as it's used again.
+        execute(format!("comment on role \"{ours}\" is null")).await?;
+        execute(format!("alter role \"{ours}\" nologin password null")).await?;
+        app.command("tenants:migrate").await.assert_successful();
+        assert_eq!(
+            value(format!(
+                "select shobj_description(oid, 'pg_authid') from pg_roles where rolname = '{ours}'"
+            ))
+            .await?,
+            format!("tenancy: the role of the tenant {}", acme.id)
+        );
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenants_role_is_dropped_only_while_no_other_process_is_working_on_it()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let ours = acme
+            .run(value("select current_schema()".to_owned()))
+            .await?;
+
+        // Another process making or dropping the same role holds its lock, on a session of its
+        // own.
+        let database = value("select current_database()".to_owned()).await?;
+        let server = std::env::var("TENANCY_TEST_SERVER").expect("a server");
+        let mut config =
+            ConnectionConfig::new(format!("{}/{database}", server.trim_end_matches('/')));
+        config.max_connections = 1;
+        let other = db::manager().connect(config)?;
+        let lock = format!("hashtext('tenancy: the role {ours}')");
+        other
+            .query(db::AssertSqlSafe(format!(
+                "select pg_advisory_lock({lock})::text"
+            )))
+            .select()
+            .await?;
+
+        let dropping = {
+            let acme = acme.clone();
+            laravel::task::spawn(async move { acme.drop_database().await })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let schemas = format!("select count(*)::text from pg_namespace where nspname = '{ours}'");
+        assert_eq!(value(schemas.clone()).await?, "1", "the drop didn't wait");
+
+        other
+            .query(db::AssertSqlSafe(format!(
+                "select pg_advisory_unlock({lock})::text"
+            )))
+            .select()
+            .await?;
+        other.close().await;
+        dropping.await.expect("no panic")?;
+        assert_eq!(value(schemas).await?, "0");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn a_twin_that_names_a_role_it_didnt_make_stops_the_first_tenant_too() -> laravel::Result<()>
 {
     if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {

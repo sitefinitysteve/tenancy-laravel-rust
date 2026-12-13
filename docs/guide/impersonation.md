@@ -69,13 +69,16 @@ Redeeming it gives the key back. Keep it in the session as you sign the user in:
 ```rust
 let impersonation = tenancy::impersonation::redeem(&token).await?;
 let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
+let admin = impersonation.impersonator_id::<i64>()?;
 auth.login(&user).await?;
-if let Some(admin) = impersonation.impersonator_id::<i64>()? {
-    session.put("impersonator_id", admin);
+// Signing in keeps what the session held, so a token that names nobody clears an earlier one's.
+match admin {
+    Some(admin) => session.put("impersonator_id", admin),
+    None => session.forget("impersonator_id"),
 }
 ```
 
-`impersonator_id::<K>()` returns `None` for a token that named nobody, and `403` if the key can't be parsed as `K`.
+`impersonator_id::<K>()` returns `None` for a token that named nobody, and `403` if the key can't be parsed as `K`. Read both keys before you sign in, so a bad key fails before anyone is signed in.
 
 A tokens table made with `table!` before 0.16 has no `impersonator_id` column. Add it with a new migration:
 
@@ -84,6 +87,11 @@ A tokens table made with `table!` before 0.16 has no `impersonator_id` column. A
 use laravel::db::Transaction;
 
 pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    // A database migrated from scratch got the column from `table!` already.
+    if tx.schema().has_column("tenant_impersonation_tokens", "impersonator_id").await? {
+        return Ok(());
+    }
+
     tx.schema()
         .alter("tenant_impersonation_tokens", |table| {
             table.string("impersonator_id").length(191).nullable();

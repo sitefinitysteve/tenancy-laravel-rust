@@ -127,8 +127,8 @@ pub struct TenancyConfig {
     pub open_tenant_wait: ExactDuration,
 
     /// Jobs that a tenant may dispatch and that run in the central context on purpose, by the
-    /// name `#[job]` registers them under, so workers don't warn when they do. Laravel's own mail
-    /// and SMS deliveries are listed out of the box: they send what was rendered when the tenant
+    /// name `#[job]` registers them under, so workers don't warn when they do. Laravel's own mail,
+    /// SMS, and Slack deliveries are listed out of the box: they send what was rendered when the tenant
     /// queued them. The one thing they read while they run is an email's storage attachments, from
     /// the path given when it was queued, so build that path with `tenancy::storage::path`.
     /// `TENANCY_CENTRAL_JOBS`, split at its commas, adds to them. To take one off, change the
@@ -213,9 +213,13 @@ fn reserved_keys_from_env(env: &Env) -> Option<Vec<String>> {
 
 /// Laravel's jobs that deliver mail and text messages rendered when they were queued.
 fn central_jobs() -> Vec<String> {
-    ["laravel.mail.deliver.v1", "laravel.sms.deliver.v1"]
-        .map(str::to_owned)
-        .to_vec()
+    [
+        "laravel.mail.deliver.v1",
+        "laravel.sms.deliver.v1",
+        "laravel.slack.deliver.v1",
+    ]
+    .map(str::to_owned)
+    .to_vec()
 }
 
 /// Laravel's delivery jobs, and those in `TENANCY_CENTRAL_JOBS`, split at its commas.

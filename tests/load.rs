@@ -953,6 +953,210 @@ async fn a_tenant_run_inside_another_tenants_work_never_waits_for_room() -> lara
     .await
 }
 
+#[laravel::test]
+async fn a_task_spawned_from_central_work_inside_a_tenants_work_never_waits_for_room()
+-> laravel::Result<()> {
+    // A spawned task carries the application's context and nothing else, so it must learn from
+    // that context that the work it belongs to already holds a pool.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "30"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        let started = std::time::Instant::now();
+        let inner = Box::pin(acme.run(Box::pin(tenancy::central(async {
+            let globex = globex.clone();
+            laravel::task::spawn(async move { Box::pin(globex.try_run(names())).await })
+                .await
+                .expect("no panic")
+        }))))
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        let inner = inner??;
+        assert!(inner.contains(&"Reactor".to_owned()), "{inner:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_detached_task_that_skips_the_wait_keeps_its_parents_pool_held() -> laravel::Result<()> {
+    // A task spawned from central work inside acme's work may skip the wait for room because
+    // acme's pool is held. It's still held after acme's work returns, for as long as the task
+    // runs, so the task never skips the wait while that pool has gone to someone else.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let initech = tenant("initech").await?;
+
+        let (go, going) = tokio::sync::oneshot::channel::<()>();
+        #[allow(
+            clippy::async_yields_async,
+            reason = "the task's handle is handed out on purpose, so the task outlives acme's work"
+        )]
+        let child = Box::pin(acme.run(Box::pin(tenancy::central(async {
+            let globex = globex.clone();
+            laravel::task::spawn(async move {
+                let _ = going.await;
+                Box::pin(globex.try_run(names())).await
+            })
+        }))))
+        .await;
+
+        // Acme's work has returned, but the task it started still holds acme's pool: there's no
+        // room for initech.
+        let error = initech
+            .try_run(names())
+            .await
+            .expect_err("acme's pool is still held");
+        assert_eq!(
+            error.status(),
+            laravel::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+
+        let _ = go.send(());
+        child.await.expect("no panic")??;
+        // Once the task is done, acme's pool is free to make room.
+        initech.try_run(names()).await??;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn work_waiting_to_open_a_tenants_pool_uses_it_once_other_work_has_opened_it()
+-> laravel::Result<()> {
+    // Two pieces of work for the same cold tenant, and room for one pool. The second needs no
+    // room of its own once the first has opened the pool, so it runs alongside the first rather
+    // than waiting longer than it may for the first to finish.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        // With room for one pool, globex's closes acme's: both pieces of work find acme cold.
+        globex.run(names()).await?;
+
+        let work = || {
+            let acme = acme.clone();
+            laravel::task::spawn(async move {
+                acme.try_run(async {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    names().await
+                })
+                .await
+            })
+        };
+        let (first, second) = (work(), work());
+        let started = std::time::Instant::now();
+        for seen in [
+            first.await.expect("no panic"),
+            second.await.expect("no panic"),
+        ] {
+            let mut seen = seen??;
+            seen.retain(|name| name != "Welcome");
+            assert_eq!(seen, ["Rocket"]);
+        }
+        assert!(started.elapsed() < std::time::Duration::from_millis(2800));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn work_for_one_cold_tenant_holds_room_for_one_pool_at_most() -> laravel::Result<()> {
+    // SQLite only: a tenant's check is stalled by holding its database file locked.
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "2"),
+        ("TENANCY_OPEN_TENANT_WAIT", "1"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let initech = tenant("initech").await?;
+        let hooli = tenant("hooli").await?;
+        let file: String = acme
+            .run(async {
+                let rows = db::manager()
+                    .default_connection()?
+                    .query("select file from pragma_database_list where name = 'main'")
+                    .select()
+                    .await?;
+                rows.first().expect("a row").try_get(0)
+            })
+            .await?;
+        // Two pools open and idle, neither acme's nor hooli's.
+        globex.run(names()).await?;
+        initech.run(names()).await?;
+
+        // While acme's file is locked (its journal is a WAL, so the lock must be exclusive to keep
+        // readers out), the check of acme's new pool stalls, holding acme's turn.
+        let mut config =
+            laravel::config::database::ConnectionConfig::new(format!("sqlite://{file}"));
+        config.max_connections = 1;
+        let locker = db::manager().connect(config)?;
+        locker
+            .query("PRAGMA locking_mode = EXCLUSIVE")
+            .statement()
+            .await?;
+        locker.query("BEGIN EXCLUSIVE").statement().await?;
+        locker
+            .query("CREATE TABLE stall (id integer)")
+            .statement()
+            .await?;
+
+        let stalled: Vec<_> = (0..3)
+            .map(|_| {
+                let acme = acme.clone();
+                laravel::task::spawn(async move { acme.try_run(names()).await })
+            })
+            .collect();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Three pieces of work for acme hold room for one pool between them, so the other room
+        // is there for hooli, which doesn't wait the whole wait and fail.
+        let started = std::time::Instant::now();
+        let seen = hooli.try_run(names()).await;
+        assert!(started.elapsed() < std::time::Duration::from_millis(900));
+        locker.query("ROLLBACK").statement().await?;
+        locker.close().await;
+        // Acme's stalled work fails or finishes on its own; what it does isn't the point here.
+        drop(stalled);
+        seen??;
+
+        Ok(())
+    })
+    .await
+}
+
 #[test]
 fn with_a_wait_the_limit_holds_for_tenants_on_many_threads() {
     // Work truly at once, on several threads, races for room. However it lands, no more pools
