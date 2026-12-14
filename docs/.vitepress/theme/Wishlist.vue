@@ -1,21 +1,19 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
 import { data } from './wishlist.data'
 
 const RAW = 'https://raw.githubusercontent.com/sitefinitysteve/tenancy-laravel-rust/main/FRAMEWORK-WISHLIST.md'
 const SOURCE = 'https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/FRAMEWORK-WISHLIST.md'
 
-const tiers = [
-  { key: 'all', label: 'All' },
-  { key: 'blocker', label: 'Blocker' },
-  { key: 'big', label: 'Major' },
-  { key: 'papercut', label: 'Minor' },
-] as const
+// The source file is already ranked from blockers down, so each tier is one run of the list.
+const groups = [
+  { key: 'blocker', title: 'Blockers', short: 'blockers' },
+  { key: 'big', title: 'Major gaps', short: 'major' },
+  { key: 'papercut', title: 'Minor gaps', short: 'minor' },
+]
+  .map((g) => ({ ...g, wishes: data.wishes.filter((w) => w.tier === g.key) }))
+  .filter((g) => g.wishes.length)
 
-const filter = ref<(typeof tiers)[number]['key']>('all')
-const shown = computed(() => data.wishes.filter((w) => filter.value === 'all' || w.tier === filter.value))
-const count = (t: string) => data.wishes.filter((w) => w.tier === t).length
-const planned = computed(() => data.wishes.filter((w) => w.status !== 'open').length)
+const planned = data.wishes.filter((w) => w.status === 'planned').length
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
@@ -35,440 +33,292 @@ function linkLabel(url: string): string {
 </script>
 
 <template>
-  <div class="wl">
-    <header class="wl-hero">
-      <p class="wl-eyebrow">Laravel Rust · framework parity</p>
+  <article class="wl">
+    <header class="wl-head">
       <h1 class="wl-title">What multi-tenant apps need from Laravel Rust</h1>
       <p v-for="(p, i) in data.intro" :key="i" class="wl-lede" v-html="inline(p)" />
-
-      <dl class="wl-stats">
-        <div><dt>{{ data.wishes.length }}</dt><dd>framework gaps</dd></div>
-        <div class="is-blocker"><dt>{{ count('blocker') }}</dt><dd>blockers</dd></div>
-        <div class="is-planned"><dt>{{ planned }}</dt><dd>planned upstream</dd></div>
-        <div class="is-landed"><dt>✓</dt><dd>Precognition shipped in #1127</dd></div>
-      </dl>
-
-      <div class="wl-actions">
-        <a class="wl-btn wl-btn-brand" :href="RAW">Raw markdown</a>
-        <a class="wl-btn" :href="SOURCE">View on GitHub</a>
-      </div>
+      <p class="wl-summary">
+        {{ data.wishes.length }} gaps:
+        <template v-for="(g, i) in groups" :key="g.key"><a :href="`#${g.key}`">{{ g.wishes.length }} {{ g.short }}</a>{{ i < groups.length - 1 ? ', ' : '. ' }}</template>
+        <template v-if="planned">{{ planned }} planned upstream.</template>
+      </p>
+      <p class="wl-source">
+        This page is built from
+        <a :href="SOURCE">FRAMEWORK-WISHLIST.md</a>
+        (<a :href="RAW">raw markdown</a>).
+      </p>
     </header>
 
-    <nav class="wl-filters" aria-label="Filter framework gaps">
-      <button
-        v-for="t in tiers"
-        :key="t.key"
-        type="button"
-        class="wl-chip"
-        :class="[`tier-${t.key}`, { active: filter === t.key }]"
-        :aria-pressed="filter === t.key"
-        @click="filter = t.key"
-      >
-        {{ t.label }}
-        <span class="wl-chip-n">{{ t.key === 'all' ? data.wishes.length : count(t.key) }}</span>
-      </button>
-    </nav>
-
-    <ol class="wl-grid">
-      <li v-for="w in shown" :key="w.n" class="wl-card" :class="`tier-${w.tier}`">
-        <div class="wl-card-top">
-          <span class="wl-num">{{ String(w.n).padStart(2, '0') }}</span>
-          <span class="wl-tier">{{ w.tier === 'blocker' ? 'Blocker' : w.tier === 'big' ? 'Major' : 'Minor' }}</span>
-          <span v-if="w.status === 'planned'" class="wl-status">Planned</span>
-          <span v-else-if="w.status === 'landed'" class="wl-status is-landed">Shipped</span>
-        </div>
-        <h2 class="wl-card-title" v-html="inline(w.title)" />
-        <p v-for="(p, i) in w.body" :key="i" class="wl-card-body" v-html="inline(p)" />
-        <div v-if="w.links.length" class="wl-links">
-          <span class="wl-links-label">In Laravel PHP</span>
-          <a v-for="l in w.links" :key="l" :href="l" class="wl-link">{{ linkLabel(l) }}</a>
-        </div>
-      </li>
-    </ol>
-
-    <section class="wl-pkgs">
-      <h2>Ecosystem packages</h2>
-      <p class="wl-pkgs-intro" v-html="inline(data.packagesIntro)" />
-      <ul>
-        <li v-for="p in data.packages" :key="p.name">
-          <strong>{{ p.name }}</strong>
-          <span v-html="inline(p.why)" />
+    <section v-for="g in groups" :id="g.key" :key="g.key" class="wl-group">
+      <h2 class="wl-group-title">{{ g.title }} <span class="wl-group-n">{{ g.wishes.length }}</span></h2>
+      <ol class="wl-list">
+        <li v-for="w in g.wishes" :id="`gap-${w.n}`" :key="w.n" class="wl-item">
+          <a class="wl-rank" :href="`#gap-${w.n}`" :aria-label="`Gap ${w.n}`">{{ w.n }}</a>
+          <div class="wl-main">
+            <h3 class="wl-item-title">
+              <span v-html="inline(w.title)" />
+              <span v-if="w.status === 'planned'" class="wl-status">Planned upstream</span>
+              <span v-else-if="w.status === 'landed'" class="wl-status is-landed">Shipped</span>
+            </h3>
+            <p v-for="(p, i) in w.body" :key="i" class="wl-body" v-html="inline(p)" />
+            <p v-if="w.links.length" class="wl-ref">
+              In Laravel:
+              <template v-for="(l, i) in w.links" :key="l">
+                <a :href="l">{{ linkLabel(l) }}</a><template v-if="i < w.links.length - 1">, </template>
+              </template>
+            </p>
+          </div>
         </li>
-      </ul>
+      </ol>
     </section>
-  </div>
+
+    <section class="wl-group wl-pkgs">
+      <h2 class="wl-group-title">Packages we'll need as crates</h2>
+      <p class="wl-body" v-html="inline(data.packagesIntro)" />
+      <dl>
+        <template v-for="p in data.packages" :key="p.name">
+          <dt>{{ p.name }}</dt>
+          <dd v-html="inline(p.why)" />
+        </template>
+      </dl>
+    </section>
+  </article>
 </template>
 
 <style scoped>
 .wl {
-  --wl-blocker: #f53003;
-  --wl-big: #f59e0b;
-  --wl-papercut: #10b981;
-  max-width: 1152px;
+  --wl-gutter: 88px;
+  max-width: 880px;
   margin: 0 auto;
-  padding: 48px 24px 96px;
+  padding: 64px 24px 120px;
 }
 
-.wl-hero {
-  position: relative;
-  padding: 40px;
-  border-radius: 24px;
-  background:
-    radial-gradient(120% 140% at 100% 0%, var(--vp-c-brand-soft), transparent 60%),
-    var(--vp-c-bg-soft);
-  overflow: hidden;
-}
-
-.wl-eyebrow {
-  margin: 0 0 8px;
-  font-size: 13px;
-  font-weight: 600;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--vp-c-brand-1);
+.wl-head {
+  padding-left: var(--wl-gutter);
 }
 
 .wl-title {
-  max-width: 780px;
-  margin: 0 0 16px;
-  font-size: clamp(28px, 4.2vw, 44px);
-  font-weight: 800;
-  line-height: 1.12;
-  letter-spacing: -0.02em;
+  max-width: 18ch;
+  margin: 0 0 24px;
+  font-size: clamp(32px, 5vw, 48px);
+  font-weight: 700;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  text-wrap: balance;
 }
 
 .wl-lede {
-  max-width: 760px;
-  margin: 0 0 12px;
+  max-width: 64ch;
+  margin: 0 0 16px;
   font-size: 17px;
   line-height: 1.65;
   color: var(--vp-c-text-2);
 }
 
-.wl-stats {
-  display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+.wl-summary {
+  max-width: 64ch;
+  margin: 24px 0 0;
+  font-size: 17px;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.wl-source {
+  margin: 4px 0 0;
+  font-size: 14px;
+  color: var(--vp-c-text-3);
+}
+
+.wl a {
+  color: inherit;
+  text-decoration: underline;
+  text-decoration-color: var(--vp-c-divider);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 3px;
+  transition: color 0.15s, text-decoration-color 0.15s;
+}
+
+.wl a:hover {
+  color: var(--vp-c-brand-1);
+  text-decoration-color: currentColor;
+}
+
+.wl a:focus-visible {
+  outline: 2px solid var(--vp-c-brand-1);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.wl-group {
+  margin-top: 88px;
+  scroll-margin-top: calc(var(--vp-nav-height) + 24px);
+}
+
+.wl-group-title {
+  display: flex;
+  align-items: baseline;
   gap: 12px;
-  margin: 28px 0 0;
+  margin: 0 0 8px;
+  padding: 0 0 14px var(--wl-gutter);
+  border-bottom: 1px solid var(--vp-c-divider);
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
 }
 
-.wl-stats div {
-  padding: 16px 18px;
-  border-radius: 16px;
-  background: var(--vp-c-bg);
-}
-
-.wl-stats dt {
-  font-size: 34px;
-  font-weight: 800;
-  line-height: 1;
+.wl-group-n {
+  font-weight: 400;
+  color: var(--vp-c-text-3);
   font-variant-numeric: tabular-nums;
 }
 
-.wl-stats dd {
-  margin: 6px 0 0;
-  font-size: 13px;
-  color: var(--vp-c-text-2);
-}
-
-.wl-stats .is-blocker dt {
-  color: var(--wl-blocker);
-}
-
-.wl-stats .is-planned dt {
-  color: var(--wl-big);
-}
-
-.wl-stats .is-landed dt {
-  color: var(--wl-papercut);
-}
-
-.wl-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  margin-top: 24px;
-}
-
-.wl-btn {
-  padding: 10px 20px;
-  border-radius: 999px;
-  border: 1px solid var(--vp-c-divider);
-  font-weight: 600;
-  font-size: 14px;
-  text-decoration: none;
-  color: var(--vp-c-text-1);
-  background: var(--vp-c-bg);
-  transition: transform 0.15s ease, border-color 0.15s ease;
-}
-
-.wl-btn:hover {
-  transform: translateY(-1px);
-  border-color: var(--vp-c-brand-1);
-}
-
-.wl-btn-brand {
-  border-color: transparent;
-  background: var(--vp-c-brand-1);
-  color: #fff;
-}
-
-.wl-filters {
-  position: sticky;
-  top: var(--vp-nav-height);
-  z-index: 5;
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  margin: 32px 0 20px;
-  padding: 12px 0;
-  background: var(--vp-c-bg);
-}
-
-.wl-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  padding: 8px 14px;
-  border-radius: 999px;
-  border: 1px solid var(--vp-c-divider);
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--vp-c-text-2);
-  cursor: pointer;
-  transition: all 0.15s ease;
-}
-
-.wl-chip-n {
-  min-width: 22px;
-  padding: 1px 7px;
-  border-radius: 999px;
-  font-size: 12px;
-  background: var(--vp-c-default-soft);
-}
-
-.wl-chip.active {
-  color: #fff;
-  border-color: transparent;
-  background: var(--vp-c-text-1);
-}
-
-.wl-chip.active.tier-blocker {
-  background: var(--wl-blocker);
-}
-
-.wl-chip.active.tier-big {
-  background: var(--wl-big);
-}
-
-.wl-chip.active.tier-papercut {
-  background: var(--wl-papercut);
-}
-
-.wl-chip.active .wl-chip-n {
-  background: rgba(255, 255, 255, 0.25);
-}
-
-.dark .wl-chip.active.tier-all {
-  color: var(--vp-c-bg);
-}
-
-.wl-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
-  gap: 16px;
+.wl-list {
   margin: 0;
   padding: 0;
   list-style: none;
 }
 
-.wl-card {
-  --wl-tier: var(--wl-big);
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  padding: 22px 22px 18px;
-  border-radius: 18px;
-  border: 1px solid var(--vp-c-divider);
-  background: var(--vp-c-bg);
-  transition: transform 0.2s ease, box-shadow 0.2s ease, border-color 0.2s ease;
+.wl-item {
+  display: grid;
+  grid-template-columns: var(--wl-gutter) minmax(0, 1fr);
+  padding: 32px 0;
+  scroll-margin-top: calc(var(--vp-nav-height) + 24px);
 }
 
-.wl-card::before {
-  content: '';
-  position: absolute;
-  inset: 0 auto 0 0;
-  width: 5px;
-  border-radius: 18px 0 0 18px;
-  background: var(--wl-tier);
+.wl-item + .wl-item {
+  border-top: 1px solid var(--vp-c-divider);
 }
 
-.wl-card:hover {
-  transform: translateY(-3px);
-  border-color: var(--wl-tier);
-  box-shadow: 0 12px 32px -16px var(--wl-tier);
-}
-
-.wl-card.tier-blocker {
-  --wl-tier: var(--wl-blocker);
-}
-
-.wl-card.tier-papercut {
-  --wl-tier: var(--wl-papercut);
-}
-
-.wl-card-top {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 10px;
-}
-
-.wl-num {
-  font-size: 28px;
-  font-weight: 800;
-  line-height: 1;
-  color: var(--wl-tier);
+/* The rank hangs in the margin: it is the order of the source file, and the number people cite. */
+.wl .wl-rank {
+  align-self: start;
+  width: fit-content;
+  font-size: 40px;
+  font-weight: 300;
+  line-height: 0.9;
+  letter-spacing: -0.03em;
   font-variant-numeric: tabular-nums;
+  color: var(--vp-c-text-3);
+  text-decoration: none;
 }
 
-.wl-tier,
-.wl-status {
-  padding: 3px 9px;
-  border-radius: 999px;
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--wl-tier);
-  background: color-mix(in srgb, var(--wl-tier) 14%, transparent);
+.wl .wl-rank:hover,
+.wl-item:target .wl-rank {
+  color: var(--vp-c-brand-1);
 }
 
-.wl-status {
-  margin-left: auto;
-  color: var(--vp-c-text-1);
-  background: var(--vp-c-default-soft);
+.wl-main {
+  max-width: 64ch;
 }
 
-.wl-status.is-landed {
-  color: #fff;
-  background: var(--wl-papercut);
-}
-
-.wl-card-title {
+.wl-item-title {
   margin: 0 0 10px;
-  font-size: 18px;
-  font-weight: 700;
+  font-size: 20px;
+  font-weight: 650;
   line-height: 1.35;
-  border: 0;
-  padding: 0;
+  letter-spacing: -0.01em;
 }
 
-.wl-card-body {
-  margin: 0 0 10px;
-  font-size: 14.5px;
-  line-height: 1.6;
+.wl-status {
+  display: inline-block;
+  margin-left: 10px;
+  padding: 1px 8px;
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 6px;
+  font-size: 13px;
+  font-weight: 500;
+  letter-spacing: 0;
+  vertical-align: 3px;
   color: var(--vp-c-text-2);
 }
 
-.wl-card :deep(code) {
+.wl-status.is-landed {
+  border-color: var(--vp-c-green-2);
+  color: var(--vp-c-green-1);
+}
+
+.wl-body {
+  margin: 0 0 12px;
+  font-size: 16px;
+  line-height: 1.7;
+  color: var(--vp-c-text-2);
+}
+
+.wl-ref {
+  margin: 14px 0 0;
+  font-size: 14px;
+  color: var(--vp-c-text-3);
+}
+
+.wl-ref a {
+  font-family: var(--vp-font-family-mono);
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+  overflow-wrap: anywhere;
+}
+
+.wl :deep(code) {
   padding: 1px 5px;
-  border-radius: 5px;
+  border-radius: 4px;
   font-size: 0.88em;
   background: var(--vp-c-default-soft);
   overflow-wrap: anywhere;
 }
 
-.wl-links {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 6px;
-  margin-top: auto;
-  padding-top: 12px;
-  border-top: 1px dashed var(--vp-c-divider);
+.wl-item-title :deep(code) {
+  font-size: 0.85em;
 }
 
-.wl-links-label {
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--vp-c-text-3);
-  margin-right: 2px;
+.wl-pkgs > .wl-body,
+.wl-pkgs dl {
+  max-width: calc(64ch + var(--wl-gutter));
+  padding-left: var(--wl-gutter);
 }
 
-.wl-link {
-  padding: 3px 9px;
-  border-radius: 8px;
-  font-family: var(--vp-font-family-mono);
-  font-size: 12px;
-  text-decoration: none;
+.wl-pkgs > .wl-body {
+  margin-top: 24px;
+}
+
+.wl-pkgs dl {
+  margin: 24px 0 0;
+}
+
+.wl-pkgs dt {
+  margin-top: 20px;
+  font-weight: 650;
   color: var(--vp-c-text-1);
-  background: var(--vp-c-default-soft);
-  overflow-wrap: anywhere;
 }
 
-.wl-link:hover {
-  color: var(--vp-c-brand-1);
-}
-
-.wl-pkgs {
-  margin-top: 56px;
-  padding: 32px;
-  border-radius: 24px;
-  border: 1px dashed var(--vp-c-divider);
-}
-
-.wl-pkgs h2 {
-  margin: 0 0 8px;
-  font-size: 24px;
-  font-weight: 800;
-  border: 0;
-  padding: 0;
-}
-
-.wl-pkgs-intro {
-  max-width: 760px;
-  margin: 0 0 20px;
+.wl-pkgs dd {
+  margin: 2px 0 0;
+  line-height: 1.65;
   color: var(--vp-c-text-2);
-}
-
-.wl-pkgs ul {
-  display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(320px, 1fr));
-  gap: 12px;
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-.wl-pkgs li {
-  padding: 14px 16px;
-  border-radius: 14px;
-  background: var(--vp-c-bg-soft);
-  font-size: 14px;
-  line-height: 1.55;
-  color: var(--vp-c-text-2);
-}
-
-.wl-pkgs li strong {
-  display: block;
-  margin-bottom: 2px;
-  color: var(--vp-c-text-1);
 }
 
 @media (max-width: 640px) {
-  .wl-hero {
-    padding: 28px 22px;
+  .wl {
+    --wl-gutter: 0px;
+    padding-top: 40px;
   }
 
-  .wl-stats {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+  .wl-group {
+    margin-top: 64px;
   }
 
-  .wl-grid {
-    grid-template-columns: 1fr;
+  .wl-item {
+    grid-template-columns: minmax(0, 1fr);
+    padding: 28px 0;
+  }
+
+  .wl .wl-rank {
+    margin-bottom: 8px;
+    font-size: 28px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wl a {
+    transition: none;
   }
 }
 </style>
