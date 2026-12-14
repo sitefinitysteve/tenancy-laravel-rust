@@ -160,3 +160,10 @@
   stroke-dasharray: 4 3;
   fill: none;
 }
+
+/* The wishlist page scrolls cards under the top bar; give the bar a solid background there. */
+.wishlist-page .VPNavBar,
+.wishlist-page .VPNavBar .content-body,
+.wishlist-page .VPNavBar .divider-line {
+  background-color: var(--vp-c-bg) !important;
+}
