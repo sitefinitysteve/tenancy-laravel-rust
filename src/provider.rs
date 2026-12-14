@@ -15,6 +15,7 @@ use laravel::session::StartSession;
 
 use crate::config::TenancyConfig;
 use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
+use crate::run::TenantCommand;
 use crate::scope;
 use crate::sync::{self, Resource, Synced};
 use crate::tenancy::{Isolation, Tenancy, central_schema_statements, is_key};
@@ -39,6 +40,8 @@ use crate::testing::databases;
 pub struct TenancyServiceProvider<T> {
     migrations: Migrations,
     synced: Vec<Resource>,
+    tenant_commands: Vec<TenantCommand>,
+    settings: bool,
     abilities: Abilities<T>,
     tenants: PhantomData<fn() -> T>,
 }
@@ -49,6 +52,8 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         Self {
             migrations: Migrations::default(),
             synced: Vec::new(),
+            tenant_commands: Vec::new(),
+            settings: false,
             abilities: Abilities::default(),
             tenants: PhantomData,
         }
@@ -79,6 +84,44 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         self
     }
 
+    /// Lets `tenants:run` run your command `C` once for each tenant, as that tenant:
+    ///
+    /// ```ignore
+    /// #[command("digest:send")]
+    /// pub async fn send_digest(#[arg(long)] dry_run: bool) -> laravel::Result<()> {
+    ///     // runs as one tenant: its queries go to the tenant's database
+    /// }
+    ///
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .tenant_command::<send_digest>();
+    /// ```
+    ///
+    /// Then `laravel tenants:run digest:send -- --dry-run` runs it for every tenant, one after
+    /// another. A command that runs until it's stopped, such as a server or a worker, can't be
+    /// registered.
+    #[must_use]
+    pub fn tenant_command<C: laravel::console::Command>(mut self) -> Self {
+        self.tenant_commands.push(TenantCommand::of::<C>());
+        self
+    }
+
+    /// Gives each tenant settings of its own, kept in your central database: see
+    /// [`tenancy::settings`](crate::settings) for the table they need.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .settings();
+    /// ```
+    ///
+    /// A tenant's settings are deleted with its row.
+    #[must_use]
+    pub fn settings(mut self) -> Self {
+        self.settings = true;
+        self
+    }
+
     /// Lets tenants be put down for maintenance, as [`MaintenanceMode`] records it, with
     /// `tenants:down` and `tenants:up`. A tenant that's down answers its requests with a `503`.
     ///
@@ -106,6 +149,27 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         T: HasPending,
     {
         self.abilities.pending_tenants();
+        self
+    }
+
+    /// Lets tenants close at a set time, kept in the column given: a nullable timestamp on your
+    /// tenants table.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .closing_tenants(Tenant::closes_at);
+    /// ```
+    ///
+    /// [`close_in`](crate::TenantOperations::close_in) sets the time, and
+    /// [`reopen`](crate::TenantOperations::reopen) clears it. `tenants:prune` deletes each
+    /// tenant whose time has come, with its database, and the provider schedules it hourly.
+    #[must_use]
+    pub fn closing_tenants(
+        mut self,
+        column: laravel::model::Column<T, Option<laravel::time::Timestamp>>,
+    ) -> Self {
+        self.abilities.closes_at = Some(column);
         self
     }
 
@@ -220,6 +284,21 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             });
         }
 
+        if self.settings {
+            // A deleted tenant's settings go with it, though no later tenant given its key could
+            // read them: they belong to its primary key.
+            app.events().listen(|event: Event<Deleted<T>>| {
+                crate::settings::forget_tenant(Entry::of(&event.model).id)
+            });
+        }
+
+        if self.abilities.closes_at.is_some() {
+            app.schedule()
+                .command("tenants:prune")
+                .hourly()
+                .without_overlapping();
+        }
+
         if let Some(central) = central {
             let mut tenancy = Tenancy::new(
                 settings,
@@ -229,6 +308,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 testing.then_some(configured),
             );
             tenancy.synced.clone_from(&self.synced);
+            tenancy.tenant_commands.clone_from(&self.tenant_commands);
+            tenancy.settings = self.settings;
             app.instance(tenancy);
         }
     }
@@ -273,6 +354,13 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                  would need to be unique within each tenant. Use `database` or `schema` isolation",
             ));
         }
+        if tenancy.catalog.closing.is_some() && tenancy.isolation()? == Isolation::Rows {
+            return Err(laravel::Error::msg(
+                "closing tenants isn't supported with `TENANCY_ISOLATION=rows` yet: a closed tenant's key \
+                 would be free for a new tenant before its rows in the shared tables were deleted. Use \
+                 `database` or `schema` isolation",
+            ));
+        }
         let mut names = std::collections::HashSet::new();
         for resource in &tenancy.synced {
             if !names.insert(resource.name) {
@@ -282,6 +370,43 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 )));
             }
             (resource.check)(&tenancy)?;
+        }
+        // A parameter the signature check leaves out could be rewritten by anyone, and a tenant's
+        // signed URL names its tenant in this one.
+        if laravel::config()
+            .app
+            .signed_url_ignore
+            .iter()
+            .any(|ignored| ignored == crate::url::TENANT)
+        {
+            return Err(laravel::Error::msg(format!(
+                "`{}` names the tenant a signed URL is for, so the signature must cover it: take it out \
+                 of `APP_SIGNED_URL_IGNORE`",
+                crate::url::TENANT
+            )));
+        }
+        let mut commands = std::collections::HashSet::new();
+        for command in &tenancy.tenant_commands {
+            if command.long_running {
+                return Err(laravel::Error::msg(format!(
+                    "`{}` runs until it's stopped, so `tenants:run` can't run it once for each tenant: \
+                     take `.tenant_command::<..>()` away for it",
+                    command.name
+                )));
+            }
+            if command.name.starts_with("tenants:") {
+                return Err(laravel::Error::msg(format!(
+                    "`{}` is named like the package's own `tenants:*` commands, which `tenants:run` doesn't run: \
+                     take `.tenant_command::<..>()` away for it",
+                    command.name
+                )));
+            }
+            if !commands.insert(command.name.as_str()) {
+                return Err(laravel::Error::msg(format!(
+                    "`{}` is registered with `.tenant_command::<..>()` twice",
+                    command.name
+                )));
+            }
         }
         if !std::time::Duration::from(tenancy.config.open_tenant_wait).is_zero()
             && tenancy.config.max_open_tenants == 0
@@ -313,9 +438,9 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                      needs `TENANCY_ISOLATION=database`",
                 ));
             }
-            // Working out a user for the central server checks that it's MySQL or MariaDB, and
-            // that there's an `APP_KEY` to work passwords out from.
-            tenancy.database_user(tenancy.central_url()?, "")?;
+            // Working out a user for the central server checks that it's MySQL, MariaDB, or
+            // PostgreSQL, and that there's an `APP_KEY` to work passwords out from.
+            tenancy.database_user(tenancy.central_url()?, "", "")?;
         }
 
         // The statements that put the central connection in its schema were added before your
@@ -385,6 +510,37 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                      the tenant's database, where no worker looks: give it `.connection(\"{central}\")`"
             )));
         }
+
+        // Tenants' pools are told apart from your own connections by their names alone, on every
+        // query, so no connection of yours may look like one.
+        if let Some(name) = config
+            .database
+            .connections
+            .keys()
+            .find(|name| scope::is_tenant_pool(name))
+        {
+            return Err(laravel::Error::msg(format!(
+                "the database connection `{name}` has a name like a tenant's own connection \
+                     (`tenant_` with a `#` in it): rename it"
+            )));
+        }
+        // Every query and transaction on a tenant's pool has to come from work bound to that pool.
+        // And a tenant's SQLite connection never opens another database file.
+        db::manager().before_executing(|query| {
+            scope::check_query(&query.connection)?;
+            if query.driver == db::Driver::Sqlite
+                && scope::is_tenant_pool(&query.connection)
+                && let Some(reason) = crate::sqlite_guard::refusal(&query.sql)
+            {
+                return Err(laravel::Error::msg(format!(
+                    "a tenant's SQLite connection can't reach another database file, so the \
+                     statement was refused: {reason}"
+                )));
+            }
+
+            Ok(())
+        });
+        db::manager().before_starting_transaction(|connection, _| scope::check_query(connection));
 
         if tenancy.config.strict {
             // Last, once Laravel has set its own database up on the central connection: from

@@ -87,11 +87,11 @@ fn configure_with(
 }
 
 /// As [`configure_with`], with the package's provider set up another way.
-fn configure_providing(
+fn configure_providing<T: Tenantable>(
     server: &str,
     queue: &'static str,
     migrations: laravel::db::Migrations,
-    provider: TenancyServiceProvider<Tenant>,
+    provider: TenancyServiceProvider<T>,
 ) -> laravel::foundation::ApplicationBuilder {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
@@ -634,6 +634,45 @@ async fn syncing_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
         .expect_err("the application refuses to boot");
     assert!(
         format!("{error:#}").contains("`TENANCY_ISOLATION=rows`"),
+        "{error:#}"
+    );
+
+    Ok(())
+}
+
+/// A tenant that can be closed, for the refusal below. The application never boots, so its table
+/// is never read.
+#[model(connection = "central", table = "tenants", route_key = "slug")]
+pub struct ClosingTenant {
+    pub id: i64,
+    pub slug: String,
+    pub closes_at: Option<Timestamp>,
+}
+
+impl Tenantable for ClosingTenant {}
+
+#[laravel::test]
+async fn closing_tenants_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    // Deleting a closed tenant here would free its key before its rows in the shared tables were
+    // gone, for a new tenant of that key to see.
+    let app = configure_providing(
+        &server,
+        "sync",
+        laravel::db::Migrations::default(),
+        TenancyServiceProvider::<ClosingTenant>::new().closing_tenants(ClosingTenant::closes_at),
+    )
+    .create();
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("closing tenants")
+            && format!("{error:#}").contains("`TENANCY_ISOLATION=rows`"),
         "{error:#}"
     );
 

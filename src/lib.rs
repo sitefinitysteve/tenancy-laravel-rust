@@ -4,18 +4,25 @@
 
 pub mod broadcast;
 pub mod cache;
+mod check;
+mod closing;
 mod commands;
 mod config;
 pub mod console;
 mod database;
+pub mod events;
 mod framework;
 pub mod http;
+mod identity;
 pub mod impersonation;
 mod provider;
 pub mod queue;
 pub mod redis;
 pub mod rows;
+mod run;
 mod scope;
+pub mod settings;
+mod sqlite_guard;
 pub mod storage;
 pub mod sync;
 mod tenancy;
@@ -28,6 +35,7 @@ pub mod workflow;
 pub use self::config::{Isolation, TenancyConfig};
 pub use self::provider::TenancyServiceProvider;
 pub use self::scope::{central, key};
+pub use self::settings::current as settings;
 pub use self::sync::Synced;
 pub use self::tenancy::is_reserved;
 pub use self::tenant::{

@@ -40,6 +40,9 @@ A request, job, or `run` block is bound to one tenant for its whole life, throug
 - [`tenants_interleaved_on_one_task_stay_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`nested_scopes_each_run_as_their_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`another_connection_inside_a_tenant_is_still_the_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenants_connection_kept_from_its_work_reaches_nothing_from_other_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenants_sqlite_connection_cant_reach_another_database_file`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (SQLite)
+- [`no_connection_of_the_applications_can_pass_for_a_tenants_pool`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_transaction_stays_in_its_own_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_panic_or_a_cancelled_future_leaves_no_tenant_behind`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_body_read_after_the_request_reads_the_tenants_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -130,6 +133,22 @@ It works because every connection pool a tenant opens gets a name no pool had be
 - [`no_tenant_can_be_given_a_connection_the_application_configures`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_database_user_reaches_no_other_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (MySQL, with `TENANCY_DATABASE_USERS`)
 - [`a_tenant_cant_take_over_an_account_it_didnt_make`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (MySQL, with `TENANCY_DATABASE_USERS`)
+- [`a_database_a_deleted_tenant_left_behind_never_reaches_the_next_owner_of_its_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_database_that_doesnt_say_whose_it_is_runs_only_once_adopted`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenants_postgresql_role_can_manage_nothing_beyond_its_own_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`turning_postgresql_roles_on_hands_an_existing_database_to_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`a_record_that_names_its_tenant_twice_still_runs_but_one_naming_two_tenants_never_does`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`creating_a_tenants_database_twice_at_once_leaves_it_working`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`tenants_adopt_never_takes_another_tenants_database_or_a_copy_of_the_central_one`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_new_tenants_database_is_built_from_the_dump`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs) (SQLite)
+- [`a_new_database_copied_from_a_template_that_holds_tables_is_its_tenants`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/template.rs) (PostgreSQL)
+- [`a_tenants_postgresql_role_reads_and_makes_nothing_in_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`no_tenant_gets_a_postgresql_role_while_every_role_may_create_in_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`an_ordinary_application_role_gives_tenants_roles_but_never_a_database_it_cant_close`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`), signed in as a role that isn't a superuser
+- [`a_record_a_tenants_postgresql_role_forges_is_never_read`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`a_postgresql_role_a_deleted_tenant_left_behind_never_goes_to_the_next_owner_of_its_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`a_tenants_postgresql_role_granted_rights_elsewhere_still_goes_with_its_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
+- [`a_tenants_schema_is_dumped_with_postgresql_roles_on`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`), where a `pg_dump` as new as the server is installed
 
 ## Schemas and roles
 
@@ -185,6 +204,10 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_request_that_writes_is_refused_with_another_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`an_impersonation_token_signs_in_once_at_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`an_impersonation_token_says_who_is_impersonating`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_sign_in_link_from_central_signs_in_at_the_tenants_domain`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs): its impersonator isn't taken for a later sign-in's
+- [`only_a_tenants_own_users_can_be_impersonated`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`the_table_of_impersonation_tokens_signs_nobody_in`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`an_impersonation_token_only_sends_its_bearer_to_a_path_on_the_tenants_domain`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_test_can_seed_a_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): a session that names a key without a primary key is replaced
 
 ## Cache, files, channels, search, and throttles
@@ -199,6 +222,38 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_tenant_given_a_deleted_tenants_key_inherits_nothing_left_under_its_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_schema_is_dumped_without_its_data`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`an_internal_error_doesnt_tell_a_client_how_tenants_are_kept`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+
+## Signed URLs, settings, and closing tenants
+
+- [`a_signed_link_works_only_for_the_tenant_it_was_signed_for`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`a_signed_links_tenant_cant_be_changed_or_doubled`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`a_signed_api_link_cant_be_taken_to_another_tenant_by_its_header`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`a_tenants_link_is_signed_only_as_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`the_signature_must_cover_a_links_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`a_tenants_signed_link_never_runs_centrally`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs): brought to a central route, it can't read central data
+- [`a_route_cant_take_a_signed_links_tenant_for_its_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/signed.rs)
+- [`each_tenant_has_settings_of_its_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/settings.rs)
+- [`work_running_as_a_tenant_reads_its_own_settings`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/settings.rs)
+- [`a_later_tenant_given_a_deleted_tenants_key_never_sees_its_settings`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/settings.rs)
+- [`a_deleted_tenants_settings_go_with_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/settings.rs): a handle kept from before can't write them back
+- [`a_closed_tenant_is_deleted_with_its_database_once_its_time_comes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/closing.rs): a new tenant given its key starts empty
+- [`a_reopened_tenant_is_kept`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/closing.rs)
+- [`tenants_are_closed_and_reopened_from_the_console`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/closing.rs): leaving out `--tenant` never closes every tenant
+- [`closing_tenants_isnt_offered_for_shared_tables_yet`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+
+## Events, commands, and checks
+
+- [`a_new_tenants_database_is_announced_once_when_its_ready`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_dropped_database_is_announced_with_the_tenant_that_owned_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_pending_tenant_cleared_away_is_announced_after_its_row_is_gone`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_pending_tenant_given_out_before_its_build_failed_is_kept`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`tenants_run_runs_a_command_as_each_tenant_in_turn`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`a_rollout_stops_when_a_tenant_tried_first_fails`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`a_rollout_stops_after_the_first_group_with_a_failure`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`a_rollout_refuses_a_first_tenant_it_wouldnt_migrate`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`two_tenants_given_one_database_fail_the_check`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`a_database_no_tenant_has_and_missing_migrations_are_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`the_check_changes_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs): not even an empty SQLite file
 
 ## Jobs, workflows, and synced records
 

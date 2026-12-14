@@ -45,3 +45,182 @@ pub async fn to(path: &str) -> Result<String> {
             laravel::Error::msg("the tenant this work runs as no longer exists, so it has no URL")
         })
 }
+
+/// The query parameter a tenant's signed URL names its tenant in, by primary key.
+pub(crate) const TENANT: &str = "_tenant";
+
+/// A signed URL to the route `handler` handles, as `laravel::url::signed_route` builds it, that
+/// only the tenant the current work runs as can use:
+///
+/// ```ignore
+/// let link = tenancy::url::signed_route(invoices::download, [("invoice", 42)])?;
+/// ```
+///
+/// The URL carries the tenant's primary key in a `_tenant` parameter, inside the signature. A
+/// request that brings it to another tenant, or to a later tenant given the same key, is refused
+/// with a `403` when its tenant is identified, so Laravel's own `ValidateSignature` middleware is
+/// all the route needs.
+///
+/// Name the parameters, as pairs: a route parameter takes its value from the pair of its name, and
+/// the rest go in the query string. Pass a model's route key, not the model.
+///
+/// Outside a request, as in a queued job, Laravel builds the URL on `APP_URL`, as it does every
+/// URL. That's right for tenants identified by path or header, but not for one on its own domain
+/// or subdomain, whose request would come to another host than the one signed.
+///
+/// # Errors
+///
+/// Returns an error in the central context, for a parameter named `_tenant`, and wherever
+/// `laravel::url::signed_route` does.
+///
+/// # Panics
+///
+/// Panics outside the application.
+pub fn signed_route<H, T, K, V>(
+    handler: H,
+    parameters: impl IntoIterator<Item = (K, V)>,
+) -> Result<String>
+where
+    H: laravel::routing::RouteHandler<T>,
+    K: AsRef<str>,
+    V: laravel::url::RouteParam,
+{
+    let (parameters, id) = tenant_parameters("tenancy::url::signed_route()", parameters)?;
+
+    carries_tenant(laravel::url::signed_route(handler, parameters)?, &id)
+}
+
+/// A signed URL, as [`signed_route`] builds it, that stops working at `expiration`, as
+/// `laravel::url::temporary_signed_route` builds it.
+///
+/// # Errors
+///
+/// Returns an error where [`signed_route`] does.
+///
+/// # Panics
+///
+/// Panics outside the application.
+pub fn temporary_signed_route<H, T, K, V>(
+    handler: H,
+    expiration: impl Into<laravel::time::Moment>,
+    parameters: impl IntoIterator<Item = (K, V)>,
+) -> Result<String>
+where
+    H: laravel::routing::RouteHandler<T>,
+    K: AsRef<str>,
+    V: laravel::url::RouteParam,
+{
+    let (parameters, id) = tenant_parameters("tenancy::url::temporary_signed_route()", parameters)?;
+
+    carries_tenant(
+        laravel::url::temporary_signed_route(handler, expiration, parameters)?,
+        &id,
+    )
+}
+
+/// `url`, once it's checked to name the tenant `id` in its query string, and no other. A route
+/// with a `{_tenant}` parameter of its own would take the value into its path, and the URL would
+/// then work wherever it was brought.
+fn carries_tenant(url: String, id: &str) -> Result<String> {
+    let query = url.split_once('?').map(|(_, query)| query);
+    let query = query.map(|query| query.split_once('#').map_or(query, |(query, _)| query));
+    if tenants_named(query) != [id] {
+        return Err(laravel::Error::msg(format!(
+            "`{TENANT}` is the tenant's own in its signed URLs: give the route's parameter another name"
+        )));
+    }
+
+    Ok(url)
+}
+
+/// `parameters` as text, with the current tenant's primary key added.
+fn tenant_parameters<K, V>(
+    helper: &str,
+    parameters: impl IntoIterator<Item = (K, V)>,
+) -> Result<(Vec<(String, String)>, String)>
+where
+    K: AsRef<str>,
+    V: laravel::url::RouteParam,
+{
+    let Some(bound) = scope::bound_in(helper) else {
+        return Err(laravel::Error::msg(format!(
+            "`{helper}` signs a URL for the tenant the current work runs as, and this work runs \
+             centrally: use `laravel::url::signed_route`"
+        )));
+    };
+    let mut named = Vec::new();
+    for (name, value) in parameters {
+        let name = name.as_ref();
+        if name == TENANT {
+            return Err(laravel::Error::msg(format!(
+                "`{TENANT}` is the tenant's own in its signed URLs: give the parameter another name"
+            )));
+        }
+        named.push((name.to_owned(), value.to_route_param()));
+    }
+    named.push((TENANT.to_owned(), bound.id.clone()));
+
+    Ok((named, bound.id.clone()))
+}
+
+/// The `_tenant` values of a request's query string, decoded. A request that names a tenant in
+/// one some other way, with the name encoded, counts as naming it too.
+pub(crate) fn tenants_named(query: Option<&str>) -> Vec<String> {
+    let Some(query) = query else {
+        return Vec::new();
+    };
+
+    query
+        .split('&')
+        .filter_map(|pair| {
+            let (name, value) = pair.split_once('=').unwrap_or((pair, ""));
+            (decode(name) == TENANT).then(|| decode(value))
+        })
+        .collect()
+}
+
+/// `text` with its `%XX` escapes and `+`s decoded, as a query string's are.
+fn decode(text: &str) -> String {
+    fn hex(byte: u8) -> Option<u8> {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|digit| u8::try_from(digit).ok())
+    }
+
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let escaped = match bytes.get(at..at + 3) {
+            Some([b'%', high, low]) => hex(*high).zip(hex(*low)),
+            _ => None,
+        };
+        if let Some((high, low)) = escaped {
+            decoded.push(high * 16 + low);
+            at += 3;
+            continue;
+        }
+        decoded.push(if bytes[at] == b'+' { b' ' } else { bytes[at] });
+        at += 1;
+    }
+
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::tenants_named;
+
+    #[test]
+    fn a_tenant_named_in_a_query_string_is_found_however_its_written() {
+        assert_eq!(tenants_named(None), Vec::<String>::new());
+        assert_eq!(tenants_named(Some("page=2")), Vec::<String>::new());
+        assert_eq!(tenants_named(Some("_tenant=7&signature=x")), ["7"]);
+        assert_eq!(tenants_named(Some("%5Ftenant=7")), ["7"]);
+        assert_eq!(tenants_named(Some("_tenant=7&_tenant=8")), ["7", "8"]);
+        assert_eq!(tenants_named(Some("_tenant")), [""]);
+        assert_eq!(tenants_named(Some("_tenant=%37")), ["7"]);
+        assert_eq!(tenants_named(Some("x=%")), Vec::<String>::new());
+        assert_eq!(tenants_named(Some("_tenant=%é7")), ["%é7"]);
+    }
+}

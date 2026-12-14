@@ -616,6 +616,158 @@ async fn an_impersonation_token_says_who_is_impersonating(app: Application) -> l
     Ok(())
 }
 
+async fn alice_at(tenant: &Tenant) -> laravel::Result<()> {
+    tenant
+        .run(async {
+            create!(common::User {
+                name: "User",
+                email: "alice@acme.test",
+                password: "secret"
+            })
+            .await
+        })
+        .await
+        .map(drop)
+}
+
+/// The path of a URL, for a test request.
+fn path_of(url: &str) -> &str {
+    let rest = url.split_once("://").map_or(url, |(_, rest)| rest);
+
+    &rest[rest.find('/').expect("a path")..]
+}
+
+#[laravel::test(app = common::create)]
+async fn a_sign_in_link_from_central_signs_in_at_the_tenants_domain(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    alice_at(&acme).await?;
+
+    let url = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await?;
+    assert!(
+        url.starts_with(acme.url("/").trim_end_matches('/')),
+        "{url}"
+    );
+    let signed_in = app.get(path_of(&url)).for_tenant(&acme).await;
+    signed_in.assert_redirect_to("/dashboard");
+    // The token is in the URL, so the response isn't kept, and the next page isn't told it.
+    assert_eq!(signed_in.header("cache-control"), Some("no-store"));
+    assert_eq!(signed_in.header("referrer-policy"), Some("no-referrer"));
+    app.get("/me")
+        .with_cookies_from(&signed_in)
+        .for_tenant(&acme)
+        .await
+        .assert_see("alice@acme.test");
+    app.get("/impersonator")
+        .with_cookies_from(&signed_in)
+        .for_tenant(&acme)
+        .await
+        .assert_see("Some(7)");
+
+    // Signed in as someone else another way, the session's impersonator isn't theirs.
+    acme.run(async {
+        create!(common::User {
+            name: "Bob",
+            email: "bob@acme.test",
+            password: "secret"
+        })
+        .await
+    })
+    .await?;
+    let bob = app
+        .get("/login/2")
+        .with_cookies_from(&signed_in)
+        .for_tenant(&acme)
+        .await;
+    bob.assert_see("bob@acme.test");
+    app.get("/impersonator")
+        .with_cookies_from(&bob)
+        .for_tenant(&acme)
+        .await
+        .assert_see("None");
+
+    // Signed in again without an impersonator, the session no longer names one.
+    let url = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard").await?;
+    let again = app
+        .get(path_of(&url))
+        .with_cookies_from(&signed_in)
+        .for_tenant(&acme)
+        .await;
+    app.get("/impersonator")
+        .with_cookies_from(&again)
+        .for_tenant(&acme)
+        .await
+        .assert_see("None");
+
+    // A token for a user the tenant doesn't have signs nobody in.
+    let url = tenancy::impersonation::url::<common::User>(&acme, 99, "/dashboard").await?;
+    app.get(path_of(&url))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn the_table_of_impersonation_tokens_signs_nobody_in(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    alice_at(&acme).await?;
+
+    let token = tenancy::impersonation::token(&acme, 1, "/dashboard").await?;
+    let rows = laravel::db::table("tenant_impersonation_tokens")
+        .into_query()
+        .select()
+        .await?;
+    let stored: String = rows.first().expect("a token").try_get("token")?;
+    assert_ne!(stored, token);
+    // What's kept doesn't work as a token.
+    app.get(format!("/impersonate/{stored}"))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+    app.get(format!("/impersonate/{token}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok();
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn an_impersonation_token_only_sends_its_bearer_to_a_path_on_the_tenants_domain(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    for elsewhere in [
+        "https://evil.test/",
+        "//evil.test/",
+        "/\\evil.test",
+        "dashboard",
+        "/a\nb",
+    ] {
+        let error = tenancy::impersonation::token(&acme, 1, elsewhere)
+            .await
+            .expect_err(elsewhere);
+        assert!(
+            error.to_string().contains("a path on the tenant's domain"),
+            "{error}"
+        );
+    }
+    tenancy::impersonation::token(&acme, 1, "/dashboard?tab=1").await?;
+
+    Ok(())
+}
+
 /// The migration the upgrade guide gives for a table of impersonation tokens made before 0.16.
 async fn add_impersonator_id() -> laravel::Result<()> {
     let connection = laravel::db::manager().default_connection()?;
@@ -871,4 +1023,18 @@ async fn a_lookup_that_finishes_after_its_tenant_is_deleted_isnt_remembered() ->
         Ok(())
     })
     .await
+}
+
+#[laravel::test(app = common::create)]
+async fn only_a_tenants_own_users_can_be_impersonated(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    // A central user's key, signed in at the tenant, would be whoever has that key there.
+    let error = tenancy::impersonation::url::<common::CentralUser>(&acme, 1, "/dashboard")
+        .await
+        .expect_err("a central user isn't the tenant's");
+    assert!(format!("{error:#}").contains("`central`"), "{error:#}");
+
+    Ok(())
 }

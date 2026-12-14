@@ -169,7 +169,7 @@ Workers cannot tell whether a workflow's steps ran as their tenant, so they do n
 
 Every tenant's runs share the central tables, along with their wait tokens (including `inbox_for` and `claim`) and `unique` keys. Because two tenants can each have an expense `42`, a plain token like `expenses.42.decision` would collide across tenants: one tenant's resume or webhook could resume another tenant's run, and a `unique` start would return the other tenant's run.
 
-Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
+The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.3 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
 
 - `tenancy::workflow::start(workflow)` returns Laravel's `PendingStart` with `tenant` and `tenant_id` attributes set when called as a tenant (leaving central runs untagged). Chain `.on_queue(..)`, `.unique(..)`, and the rest of the start as usual.
 - `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `name` unchanged in the central context. Use it for `run.wait_for(..)`, `laravel::workflow::resume(..)`, and `.unique(..)` keys.

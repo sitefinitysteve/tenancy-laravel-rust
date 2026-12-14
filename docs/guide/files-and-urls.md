@@ -57,6 +57,29 @@ let link = tenancy::url::to("/invoices/42").await?;   // https://acme.example.co
 
 It reads the tenant from the central database once for each job or request, by its key, and refuses one whose primary key isn't the one the work was started for, so two tenants' jobs that run one after the other on the same worker each link to their own domain, and a later tenant given the same key is never linked to. It takes a path: unlike `laravel::url::to`, a full URL isn't passed through. In the central context it returns `laravel::url::to(..)`'s link. Signed URLs still sign on `APP_URL`, so build a tenant's signed links during a request to its domain.
 
+### Signed URLs for one tenant
+
+A URL signed with `laravel::url::signed_route` works at any tenant that has the route, because the signature only covers the URL. Sign it with `tenancy::url::signed_route` instead, and it works only for the tenant the current work runs as:
+
+```rust
+let link = tenancy::url::signed_route(invoices::download, [("invoice", 42)])?;
+let link = tenancy::url::temporary_signed_route(invoices::download, 30.minutes(), [("invoice", 42)])?;
+```
+
+The URL carries the tenant's primary key in a `_tenant` parameter, inside the signature. A request that brings it to another tenant, or to a later tenant given the same key, gets a `403` as soon as its tenant is identified, so Laravel's own `ValidateSignature` middleware is all the route needs:
+
+```rust
+route
+    .get("/invoices/{invoice}/download", invoices::download)
+    .middleware(ValidateSignature);
+```
+
+Name the parameters as pairs. A route parameter takes the value of its pair, and the rest go in the query string. Signing in the central context is an error, and so is a parameter of your own called `_tenant`, whether you pass it or a route's path names it (`{_tenant}`).
+
+A tenant's signed link never runs centrally. Brought to a central domain, it reaches only a route that identifies its tenant by path, and is checked there. On any other route it gets a `403`, even though its signature is good, so a link signed for a tenant can't read your central data. The application refuses to boot when `APP_SIGNED_URL_IGNORE` lists `_tenant`, since anyone could then change it.
+
+Off a request, as in a queued job, Laravel builds the URL on `APP_URL`. That's right for tenants identified by path or header, but not for a tenant on its own domain or subdomain: build those links during a request to the tenant.
+
 To link to any tenant, call `tenant.url(...)` (with `use tenancy::prelude::*;`):
 
 ```rust

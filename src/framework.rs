@@ -9,7 +9,8 @@ use laravel::context::Context;
 use laravel::db::{Connection, Migrations};
 use laravel::http::Response;
 use laravel_internals::context::{InContext, Internals as _};
-use laravel_internals::db::migrations::schema_dump::{self, SchemaFile};
+use laravel_internals::db::migrations::schema_dump;
+pub(crate) use laravel_internals::db::migrations::schema_dump::SchemaFile;
 use laravel_internals::db::migrations::{MigrationsInternals as _, Migrator};
 use laravel_internals::db::seeders::SeedersInternals as _;
 
@@ -77,25 +78,42 @@ pub(crate) async fn is_migrated(connection: Connection, migrations: &Migrations)
     Ok(migrations.by_name().keys().all(|name| ran.contains(*name)))
 }
 
-/// Runs the migrations that haven't run on `connection` yet, and returns how many ran. A database
-/// no migration has run on is built from `dump` first, when there is one.
+/// Whether any migration has run on `connection`'s database.
+pub(crate) async fn has_run(connection: Connection, migrations: &Migrations) -> Result<bool> {
+    Migrator {
+        connection,
+        migrations,
+    }
+    .has_run()
+    .await
+}
+
+/// Builds `connection`'s database from `dump`.
+pub(crate) async fn load_schema(
+    connection: Connection,
+    migrations: &Migrations,
+    dump: &SchemaFile,
+) -> Result<()> {
+    Migrator {
+        connection,
+        migrations,
+    }
+    .load_schema(dump)
+    .await
+}
+
+/// Runs the migrations that haven't run on `connection` yet, and returns how many ran.
 pub(crate) async fn migrate(
     connection: Connection,
     migrations: &Migrations,
-    dump: Option<&SchemaFile>,
     starting: impl FnMut(&str),
 ) -> Result<usize> {
-    let migrator = Migrator {
+    Migrator {
         connection,
         migrations,
-    };
-    if let Some(dump) = dump
-        && !migrator.has_run().await?
-    {
-        migrator.load_schema(dump).await?;
     }
-
-    migrator.migrate(starting).await
+    .migrate(starting)
+    .await
 }
 
 /// Finds the `M` whose route key is `key`.
@@ -146,6 +164,32 @@ pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
 /// The key of `model`, as text: how the package records a synced record outside its table.
 pub(crate) fn key_text<M: laravel::model::Model>(model: &M) -> String {
     M::META.key.get(model).to_string()
+}
+
+/// Matches `model`'s row by its primary key.
+pub(crate) fn is_row_of<M: laravel::model::Model>(model: &M) -> laravel::db::Condition {
+    M::META.key.eq(M::META.key.get(model).clone())
+}
+
+/// Returns every `M` that matches `condition`, read from the writer.
+pub(crate) async fn where_matches<M: laravel::model::Model>(
+    condition: laravel::db::Condition,
+) -> Result<Vec<M>> {
+    laravel::model::__query::<M>()
+        .filter(condition)
+        .use_write_connection()
+        .get()
+        .await
+}
+
+/// `model`'s value for `column`.
+pub(crate) fn value_of<M, T>(column: laravel::model::Column<M, T>, model: &M) -> &T {
+    column.get(model)
+}
+
+/// Sets `model`'s value for `column`, without saving it.
+pub(crate) fn set_value<M, T>(column: laravel::model::Column<M, T>, model: &mut M, value: T) {
+    *column.__get_mut(model) = value;
 }
 
 /// Deletes `model`'s row.

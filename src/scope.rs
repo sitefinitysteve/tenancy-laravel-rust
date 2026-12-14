@@ -153,6 +153,12 @@ pub(crate) fn current() -> Option<Arc<Bound>> {
     held(&context).filter(|_| !on_central() && !nowhere())
 }
 
+/// Whether the current request, or other work, has been bound to a tenant at any point, even
+/// when the code asking runs around that binding, back on the central database.
+pub(crate) fn ever_bound() -> bool {
+    Context::current().is_some_and(|context| held(&context).is_some())
+}
+
 /// Returns the key of the tenant the current work runs as, or `None` in the central context.
 ///
 /// ```ignore
@@ -241,6 +247,15 @@ pub(crate) fn nameable(id: &str) -> bool {
 /// Returns a `404` when the request already runs as another tenant, as when a tenant's domain is
 /// asked for a path that names a different tenant.
 pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel::Result<Response> {
+    // A tenant's signed URL names its tenant by primary key. Brought to another tenant, or to a
+    // later tenant given the same key, it's refused, whatever its signature says.
+    let named = crate::url::tenants_named(request.uri().query());
+    if !named.is_empty() && named != [bound.id.as_str()] {
+        return Err(laravel::abort_with(
+            403,
+            "this link was signed for another tenant",
+        ));
+    }
     let context = context("tenancy");
     let slot = framework::local::<Slot>(&context);
     let held = slot.0.get_or_init(|| Arc::new(bound.clone()));
@@ -337,6 +352,69 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     hidden.remove(HIDDEN_ID);
     framework::restore_values(&fresh, logged, hidden);
     Box::pin(fresh.scope(db::using_connection(central_connection(), future))).await
+}
+
+tokio::task_local! {
+    /// The tenant pool the package itself is looking at, from outside the tenant's work: the check
+    /// that a tenant's database isn't the central one runs on the tenant's pool, in a context of
+    /// its own.
+    static INSPECTING: String;
+}
+
+/// Runs `future`, the package's own look at the tenant pool `connection`, where the pool's
+/// queries would otherwise be refused as work that isn't the tenant's.
+pub(crate) async fn inspecting<F: Future>(connection: &str, future: F) -> F::Output {
+    INSPECTING.scope(connection.to_owned(), future).await
+}
+
+/// Whether `connection` is the name of a tenant's pool, as `Tenancy` names them:
+/// `tenant_{key}#{generation}`. Your application's own connections can't have such a name: the
+/// provider refuses one at boot.
+pub(crate) fn is_tenant_pool(connection: &str) -> bool {
+    connection.starts_with("tenant_") && connection.contains('#')
+}
+
+/// Refuses a query, or a transaction, on a tenant's pool from work that isn't bound to that pool.
+///
+/// Work is bound to a tenant's pool for its whole life, and a query with no connection of its own
+/// goes to the pool the work is bound to. A query that names a tenant's pool from anywhere else
+/// is one that escaped its work: a connection handle or a model kept from a tenant's request and
+/// used by another tenant's, by central work, or by a task started with raw `tokio::spawn`. It
+/// would read and write the first tenant's data from work that isn't that tenant's, so it's
+/// refused before it takes a connection from the pool.
+pub(crate) fn check_query(connection: &str) -> laravel::Result<()> {
+    if !is_tenant_pool(connection) {
+        return Ok(());
+    }
+    if INSPECTING
+        .try_with(|inspected| inspected == connection)
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    let bound = Context::current().and_then(|context| held(&context));
+    if bound
+        .as_ref()
+        .is_some_and(|bound| bound.connection == connection)
+    {
+        return Ok(());
+    }
+
+    let tenant = connection
+        .strip_prefix("tenant_")
+        .and_then(|rest| rest.split('#').next())
+        .unwrap_or(connection);
+    let running = match &bound {
+        Some(bound) => format!("work that runs as the tenant `{}`", bound.key),
+        None if Context::current().is_some() => "central work".to_owned(),
+        None => "work outside the application, such as a task started with raw `tokio::spawn`"
+            .to_owned(),
+    };
+    Err(laravel::Error::msg(format!(
+        "a query on the database connection of the tenant `{tenant}` (`{connection}`) came from \
+         {running}, so it was refused: a connection or model kept from one tenant's work can't be \
+         used by other work. Run it as that tenant, with `run`, instead"
+    )))
 }
 
 /// Runs the rest of a request to a central domain on the central connection, with

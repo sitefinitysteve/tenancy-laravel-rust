@@ -35,6 +35,7 @@ pub struct Tenant {
     pub slug: String,
     pub name: String,
     pub database: Option<String>,
+    pub closes_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
     #[has_many]
@@ -212,6 +213,18 @@ pub struct User {
     pub remember_token: Option<RememberToken>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// A user kept in the central database: not a tenant's, so it can't be impersonated at one.
+#[model(connection = "central", table = "users")]
+#[derive(Authenticatable)]
+pub struct CentralUser {
+    pub id: i64,
+    pub email: String,
+    #[serde(skip)]
+    pub password: PasswordHash,
+    #[serde(skip)]
+    pub remember_token: Option<RememberToken>,
 }
 
 /// A customer's account, kept in the central database and copied into each tenant it's attached
@@ -420,7 +433,38 @@ pub fn configure() -> ApplicationBuilder {
 
 /// The package's provider as the test application registers it.
 pub fn provider() -> TenancyServiceProvider<Tenant> {
-    bare_provider().sync::<Account>()
+    bare_provider()
+        .sync::<Account>()
+        .tenant_command::<projects_report>()
+        .settings()
+        .closing_tenants(Tenant::closes_at)
+}
+
+/// Prints the tenant it runs as and its projects, for `tenants:run`. Exits with `3` for the tenant
+/// `--fail-for` names.
+#[laravel::console::command("projects:report")]
+pub async fn projects_report(
+    #[arg(long, value_name = "KEY")] fail_for: Option<String>,
+    #[arg(long)] add: Option<String>,
+    console: &mut laravel::console::Console,
+) -> laravel::Result<u8> {
+    if let Some(name) = add {
+        create!(Project { name: name }).await?;
+    }
+    let (key, _) = here();
+    console.line(format!("report {key:?} [{}]", names().await?.join(",")));
+
+    Ok(if key.is_some() && key == fail_for {
+        3
+    } else {
+        0
+    })
+}
+
+/// A command that runs until it's stopped, which `tenants:run` can't run for each tenant.
+#[laravel::console::command("projects:watch", long_running)]
+pub async fn projects_watch() -> laravel::Result<()> {
+    Ok(())
 }
 
 /// The package's provider with the test tenant migrations, and nothing synced.
@@ -446,9 +490,15 @@ pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> Applicat
                 .web(routes)
                 .api(|route: &mut Router| {
                     route.get("/whoami", whoami);
+                    route
+                        .get("/signed", signed_by_header)
+                        .middleware(laravel::http::middleware::ValidateSignature);
                 })
                 // In neither group, as a package's routes or a metrics endpoint might be.
                 .routes(|route: &mut Router| {
+                    route
+                        .get("/ungrouped/signed", signed_anywhere_ungrouped)
+                        .middleware(laravel::http::middleware::ValidateSignature);
                     route.get("/ungrouped", async || -> laravel::Result<String> {
                         let (key, connection) = here();
                         let projects = names().await?.join(",");
@@ -481,6 +531,14 @@ pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> Applicat
 
 fn routes(route: &mut Router) {
     route.get("/whoami", whoami);
+    // A route for central and tenants alike, behind a signature.
+    route
+        .get("/anywhere/signed", signed_anywhere)
+        .middleware(laravel::http::middleware::ValidateSignature);
+    // A route whose own parameter would take a signed URL's tenant into its path.
+    route
+        .get("/claims/{_tenant}/signed", signed_claiming)
+        .middleware(laravel::http::middleware::ValidateSignature);
     route.get("/tenancy/assets/{*path}", tenancy::storage::asset);
     route.middleware(RequireTenant).group(|route| {
         route.get("/projects", projects);
@@ -535,6 +593,15 @@ fn routes(route: &mut Router) {
                 Ok(user.email)
             },
         );
+        route.get(
+            "/login/{id}",
+            async |Params(id): Params<i64>, auth: Auth<User>| -> laravel::Result<String> {
+                let user = User::find_or_fail(id).await?;
+                auth.login(&user).await?;
+
+                Ok(user.email)
+            },
+        );
         route.get("/me", async |auth: Auth<User>| -> laravel::Result<String> {
             Ok(auth
                 .user()
@@ -552,11 +619,24 @@ fn routes(route: &mut Router) {
                 Ok(format!("{} by {by:?}", impersonation.redirect_url()))
             },
         );
+        route.get("/sign-in/{token}", tenancy::impersonation::sign_in::<User>);
+        route.get(
+            "/impersonator",
+            async |session: Session, auth: Auth<User>| -> laravel::Result<String> {
+                let impersonator =
+                    tenancy::impersonation::impersonator::<i64, _>(&session, &auth).await?;
+
+                Ok(format!("{impersonator:?}"))
+            },
+        );
         route.get("/visits", async || -> laravel::Result<String> {
             Ok(laravel::cache::increment_or_add("visits", 1, 1.hours())
                 .await?
                 .to_string())
         });
+        route
+            .get("/signed/{project}", signed_project)
+            .middleware(laravel::http::middleware::ValidateSignature);
         route.post("/record", async || -> laravel::Result<&'static str> {
             RecordTenant.dispatch().await?;
 
@@ -568,6 +648,9 @@ fn routes(route: &mut Router) {
         .middleware(IdentifyTenantByPath)
         .group(|route| {
             route.get("/dashboard", async || tenancy::key().unwrap_or_default());
+            route
+                .get("/signed", signed_by_path)
+                .middleware(laravel::http::middleware::ValidateSignature);
             route.get("/assets/{*path}", tenancy::storage::asset);
         });
     route
@@ -604,6 +687,41 @@ fn routes(route: &mut Router) {
             session.get::<String>("secret").unwrap_or_default()
         });
     });
+}
+
+/// A tenant's route behind a signature.
+pub async fn signed_project(Params(project): Params<String>) -> String {
+    format!("{project} for {:?}", tenancy::key())
+}
+
+/// A path-identified tenant route behind a signature.
+pub async fn signed_by_path() -> String {
+    format!("for {:?}", tenancy::key())
+}
+
+/// A route behind a signature that runs as whichever tenant it's asked of, or centrally, and
+/// lists the projects it finds there.
+pub async fn signed_anywhere() -> laravel::Result<String> {
+    Ok(format!(
+        "{:?}: {}",
+        tenancy::key(),
+        names().await?.join(",")
+    ))
+}
+
+/// [`signed_anywhere`], on a route in neither group.
+pub async fn signed_anywhere_ungrouped() -> laravel::Result<String> {
+    signed_anywhere().await
+}
+
+/// See [`signed_anywhere`].
+pub async fn signed_claiming() -> laravel::Result<String> {
+    signed_anywhere().await
+}
+
+/// An `api` route behind a signature, whose tenant a header names.
+pub async fn signed_by_header() -> String {
+    format!("for {:?}", tenancy::key())
 }
 
 async fn whoami() -> laravel::Result<String> {

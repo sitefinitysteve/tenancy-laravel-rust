@@ -157,7 +157,7 @@ A few requirements and limits to know:
 
 ### A user for each tenant
 
-To make each tenant's connection sign in as the tenant's own role, like `TENANCY_DATABASE_USERS` does on MySQL, turn on schema users as well:
+To make each tenant's connection sign in as the tenant's own role, as `TENANCY_DATABASE_USERS` does in `database` mode, turn on schema users as well:
 
 ```ini
 TENANCY_SCHEMA_ROLES=true
@@ -198,9 +198,30 @@ Details to keep in mind:
 - Your application's MySQL user needs `CREATE USER` and `GRANT OPTION` so it can grant privileges on tenant databases.
 - Password-setting queries run on a separate connection that bypasses your [query listeners](https://github.com/laravel/rust-framework/blob/0.x/docs/database.md#listening-for-queries), and errors never print the password, so credentials stay out of your logs.
 - MySQL usernames are limited to 32 characters, and the username matches the full database name (including its prefix).
-- Only supported with MySQL or MariaDB in `database` mode. The application refuses to start if enabled on another driver or isolation mode.
+- Only supported with MySQL, MariaDB, or [PostgreSQL](#a-role-for-each-tenant-on-postgresql) in `database` mode. The application refuses to start if enabled on SQLite or in another isolation mode.
 - Enable it before creating tenants, or run `tenants:migrate` afterward to create users for existing tenants.
 - Because the package resets passwords and drops users when deleting tenants, it strictly scopes which usernames it will touch: `TENANCY_DATABASE_PREFIX` cannot be empty, every tenant database name must start with that prefix, and it can never match `root` or your application's own database user. Choose a prefix that does not collide with any other MySQL account on the server.
+
+### A role for each tenant on PostgreSQL
+
+A PostgreSQL connection can't read or write another database's tables, but by default every tenant connection signs in as your application's role, which owns every tenant's database. Through raw SQL or SQL injection, a tenant connection can then rename, change, or drop another tenant's database or your central one, create databases, and change your application's role (`ALTER ROLE CURRENT_USER PASSWORD ...`). The same setting gives each tenant a PostgreSQL role of its own:
+
+```ini
+TENANCY_DATABASE_USERS=true
+```
+
+With this enabled, `tenant.create_database()` creates a role named after the tenant's database and lets it sign in. The role has no powers of its own (no `SUPERUSER`, `CREATEDB`, or `CREATEROLE`). It may connect to the tenant's database, and to create and own objects in it, and the tenant's database is closed to every other role but your application's. Tenant connections, and tenant migrations, sign in as that role, so the tables they make are the role's own. PostgreSQL itself then refuses a tenant connection that tries to change another database, your central database, another role, or the server, however the SQL is written. A role can still change its own password, as every PostgreSQL role can; the package sets it again on the next `tenants:migrate`. `tenant.drop_database()` ends the role's connections and drops it with the database.
+
+Details to keep in mind:
+
+- It needs PostgreSQL 15 or later. Before 15, every role may create objects in the `public` schema of every database, your central one included. A server upgraded from an earlier version keeps that for the databases it had, so `create_database()` also checks your central database and the server's `postgres` database, and refuses until you run `REVOKE CREATE ON SCHEMA public FROM PUBLIC` in them. Other databases on the server that allow `CONNECT` to `PUBLIC` need the same.
+- Your application's role needs `CREATEDB` and `CREATEROLE`, and doesn't need to be a superuser. It must own each tenant's database: PostgreSQL only warns when a role that doesn't own a database tries to close it to `PUBLIC`, so `create_database()` checks afterward and refuses a database it couldn't close.
+- Each role's password is derived from `APP_KEY` and the tenant's primary key, so nothing needs to be stored, and a later tenant given the same key gets another password. PostgreSQL is sent a SCRAM verifier of the password, never the password itself, on a connection your query listeners don't hear. If you rotate `APP_KEY`, run `tenants:migrate` in the same deployment.
+- To turn it on for existing tenants, run `tenants:migrate`. It creates each role, then hands it what your application's role owns in the tenant's database: schemas, tables, views, sequences, functions, and types. The [record of whose the database is](/guide/tenants#whose-database-it-is) stays your application's, and the tenant's role can't read or change it.
+- Your application's role is made a member of each tenant's role, so turning the setting off again keeps every tenant working.
+- A role that already exists and wasn't made by the package for that tenant (it has powers of its own, was granted another role, or is marked as another tenant's) is refused, and the tenant's database isn't created or dropped. The same naming rules as MySQL users apply: `TENANCY_DATABASE_PREFIX` can't be empty, and no role may be named after your application's own.
+- Tenant roles can't use extensions that need a superuser, such as `postgis` on some servers. Create those in your template database, or as your application's role before turning the setting on.
+- Like every PostgreSQL role, a tenant's role may connect to databases that allow `CONNECT` to `PUBLIC`, PostgreSQL's default. That includes `postgres` and, unless you change it, your central database. It can read nothing there that isn't granted to `PUBLIC`, but it can list every database and role on the server, tenant database names included. To close your central database, run `REVOKE CONNECT ON DATABASE your_central FROM PUBLIC` once, and grant `CONNECT` to the roles that need it.
 
 ## Connections
 

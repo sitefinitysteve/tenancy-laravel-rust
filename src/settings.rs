@@ -1,0 +1,239 @@
+//! Settings of each tenant's own, such as its plan or its brand colour, kept in your central
+//! database without a column for each.
+//!
+//! Turn them on with [`settings`](crate::TenancyServiceProvider::settings), and keep them in a
+//! table made by a central migration that holds only [`table!`]:
+//!
+//! ```ignore
+//! // database/migrations/2026_12_14_000000_create_tenant_settings_table.rs
+//! tenancy::settings::table!();
+//! ```
+//!
+//! Then read and write a tenant's settings from anywhere, through the tenant:
+//!
+//! ```ignore
+//! acme.settings().put("plan", "pro").await?;
+//! let plan: Option<String> = acme.settings().get("plan").await?;
+//! ```
+//!
+//! or, in work that runs as a tenant, through [`tenancy::settings()`](crate::settings()):
+//!
+//! ```ignore
+//! let seats = tenancy::settings().get::<u32>("seats").await?.unwrap_or(5);
+//! ```
+//!
+//! A setting belongs to the tenant's primary key, so a later tenant given a deleted tenant's key
+//! never sees its settings, and a tenant's settings are deleted with it. A value is anything
+//! `serde` can write as JSON. A setting you read often, or query on, is better as a column of
+//! your tenant model.
+
+use laravel::Result;
+use laravel::db::{self, AssertSqlSafe, Driver, Transaction, col, values};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::scope;
+use crate::tenancy::Tenancy;
+use crate::tenant::not_turned_on;
+
+const TABLE: &str = "tenant_settings";
+
+/// The longest a setting's name may be.
+const MAX_NAME: usize = 191;
+
+/// Defines the migration that creates the table of tenants' settings.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __settings_table {
+    () => {
+        pub async fn migrate(tx: &mut ::laravel::db::Transaction<'_>) -> ::laravel::Result<()> {
+            $crate::settings::__create_table(tx).await
+        }
+    };
+}
+
+#[doc(inline)]
+pub use crate::__settings_table as table;
+
+#[doc(hidden)]
+pub async fn __create_table(tx: &mut Transaction<'_>) -> Result<()> {
+    // MySQL compares text without regard to case by default, and a tenant whose primary key is
+    // `Acme` would then read the settings of one whose primary key is `acme`.
+    let exact = match tx.driver() {
+        Driver::MySql | Driver::MariaDb => " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+        _ => "",
+    };
+    tx.query(AssertSqlSafe(format!(
+        "CREATE TABLE tenant_settings (\
+         tenant_id varchar(191){exact} NOT NULL, \
+         name varchar(191){exact} NOT NULL, \
+         value text NOT NULL, \
+         PRIMARY KEY (tenant_id, name))"
+    )))
+    .statement()
+    .await
+    .map(drop)
+}
+
+/// One tenant's settings. Get them from [`TenantOperations::settings`](crate::TenantOperations::settings)
+/// or [`tenancy::settings()`](crate::settings()).
+#[derive(Debug, Clone)]
+#[must_use]
+pub struct Settings {
+    /// The tenant's primary key, as text, or `None` for the current work's settings in the
+    /// central context, which has none.
+    tenant: Option<String>,
+}
+
+impl Settings {
+    pub(crate) fn of(tenant: Option<String>) -> Self {
+        Self { tenant }
+    }
+
+    /// The setting `name`, or `None` when it isn't set:
+    ///
+    /// ```ignore
+    /// let plan: Option<String> = tenant.settings().get("plan").await?;
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn settings on, in the central context, and
+    /// when the value can't be read as a `V`.
+    pub async fn get<V: DeserializeOwned>(&self, name: &str) -> Result<Option<V>> {
+        let tenant = self.tenant(name).await?;
+        let rows = scope::central(async {
+            db::table(TABLE)
+                .filter(col("tenant_id").eq(tenant.as_str()))
+                .filter(col("name").eq(name))
+                .into_query()
+                .select()
+                .await
+        })
+        .await?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let value: String = row.try_get("value")?;
+
+        serde_json::from_str(&value).map(Some).map_err(|error| {
+            laravel::Error::from(error)
+                .context(format!("the tenant's setting `{name}` can't be read"))
+        })
+    }
+
+    /// Sets the setting `name` to `value`.
+    ///
+    /// It's written to the central database straight away, outside any transaction the caller
+    /// has open on the tenant's database, so it stays written if that transaction rolls back.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn settings on, in the central context, and
+    /// when the value can't be written as JSON.
+    pub async fn put(&self, name: &str, value: impl Serialize) -> Result<()> {
+        let tenant = self.tenant(name).await?;
+        let value = serde_json::to_string(&value).map_err(|error| {
+            laravel::Error::from(error)
+                .context(format!("the tenant's setting `{name}` can't be written"))
+        })?;
+
+        scope::central(async {
+            // One statement, so a failure never leaves a transaction the caller has open on the
+            // central database unusable, as a failed insert does on PostgreSQL.
+            db::table(TABLE)
+                .upsert(
+                    [values! {
+                        tenant_id: tenant.as_str(),
+                        name: name,
+                        value: value.as_str(),
+                    }],
+                    ["tenant_id", "name"],
+                    ["value"],
+                )
+                .await?;
+            // A handle kept past its tenant's deletion would leave a setting no tenant has.
+            let find_by_id = Tenancy::resolve().await.catalog.find_by_id.clone();
+            if find_by_id(tenant.clone()).await?.is_none() {
+                db::table(TABLE)
+                    .filter(col("tenant_id").eq(tenant.as_str()))
+                    .delete()
+                    .await?;
+
+                return Err(laravel::Error::msg(format!(
+                    "the tenant's setting `{name}` can't be written: the tenant was deleted"
+                )));
+            }
+
+            Ok(())
+        })
+        .await
+    }
+
+    /// Removes the setting `name`, and returns whether it was set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn settings on, and in the central context.
+    pub async fn forget(&self, name: &str) -> Result<bool> {
+        let tenant = self.tenant(name).await?;
+        let deleted = scope::central(async {
+            db::table(TABLE)
+                .filter(col("tenant_id").eq(tenant.as_str()))
+                .filter(col("name").eq(name))
+                .delete()
+                .await
+        })
+        .await?;
+
+        Ok(deleted > 0)
+    }
+
+    /// The tenant's primary key, once settings are known to be turned on and `name` to be one a
+    /// setting may have.
+    async fn tenant(&self, name: &str) -> Result<String> {
+        if !Tenancy::resolve().await.settings {
+            return Err(not_turned_on("settings", "tenant settings"));
+        }
+        if name.is_empty() || name.chars().count() > MAX_NAME {
+            return Err(laravel::Error::msg(format!(
+                "`{name}` can't name a setting: a name has 1 to {MAX_NAME} characters"
+            )));
+        }
+
+        self.tenant.clone().ok_or_else(|| {
+            laravel::Error::msg(
+                "this work runs centrally, which has no tenant settings: use `tenant.settings()`",
+            )
+        })
+    }
+}
+
+/// Deletes every setting of the tenant whose primary key, as text, is `id`, as the tenant's row
+/// is deleted.
+pub(crate) async fn forget_tenant(id: String) -> Result<()> {
+    scope::central(async {
+        db::table(TABLE)
+            .filter(col("tenant_id").eq(id.as_str()))
+            .delete()
+            .await
+            .map(drop)
+    })
+    .await
+}
+
+/// The settings of the tenant the current work runs as:
+///
+/// ```ignore
+/// let seats = tenancy::settings().get::<u32>("seats").await?.unwrap_or(5);
+/// ```
+///
+/// In the central context they're no tenant's, and reading or writing them is an error.
+///
+/// # Panics
+///
+/// Panics outside the application, and with `TENANCY_STRICT` in work that's neither a tenant's nor
+/// central.
+pub fn current() -> Settings {
+    Settings::of(scope::bound_in("tenancy::settings()").map(|bound| bound.id.clone()))
+}

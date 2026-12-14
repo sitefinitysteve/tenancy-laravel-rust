@@ -23,6 +23,16 @@ laravel tenants:migrate --seed
 laravel tenants:migrate --seeder demo_projects
 ```
 
+### Rolling a migration out in stages
+
+A risky migration can go to a few tenants first. `--first` migrates the tenants you name before anyone else, one at a time, and `--chunk` migrates the rest in groups of that size:
+
+```shell
+laravel tenants:migrate --first acme --first globex --chunk 50
+```
+
+The rollout stops after the first stage that has a failure, and lists the tenants it didn't migrate. Fix the migration and run the command again: tenants that were migrated have nothing left to run. A `--first` key must be one of the tenants the command migrates, so a typo is an error instead of a rollout without its canary.
+
 ## `tenants:migrate-fresh`
 
 Drops each tenant's database and rebuilds it from scratch using your tenant migrations. Accepts the same options as `tenants:migrate`:
@@ -84,6 +94,70 @@ Pre-provision a pool of [pending tenants](/guide/tenants#pending-tenants) or cle
 laravel tenants:pending-create --count 10
 laravel tenants:pending-clear
 ```
+
+## `tenants:adopt`
+
+Records that each tenant's existing database is its own. Run it once after upgrading to 0.17, which started [recording whose each database is](/guide/tenants#whose-database-it-is): until then, tenants whose databases were made by an earlier version are refused.
+
+```shell
+laravel tenants:adopt
+laravel tenants:adopt --tenant acme
+```
+
+It refuses a database that's recorded as another tenant's, and one that's your central database or a copy of it. Otherwise it trusts that each database is its tenant's, so only run it on databases you know are their tenants' own: a database that a deleted tenant left behind under the same name would be adopted too. Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Does nothing in `rows` isolation.
+
+## `tenants:run`
+
+Runs one of your commands once for each tenant, as that tenant, one tenant after another. Register the command on the provider first, so only commands you chose can be run this way:
+
+```rust
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .tenant_command::<reports_send>();
+```
+
+```shell
+laravel tenants:run reports:send
+laravel tenants:run reports:send --tenant acme -- --dry-run
+```
+
+Its own arguments go after `--`. They're checked once, before any tenant runs. Each tenant's run is reported, a failure doesn't stop the others, and the command exits with `1` when any tenant failed. Accepts `--tenant` and `--skip-tenant`.
+
+A command that runs until it's stopped, such as a queue worker, can't be registered: the application refuses to boot. So can't a name that starts with `tenants:`.
+
+## `tenants:check`
+
+Checks your setup, your tenants and their databases for problems, and changes nothing:
+
+```shell
+laravel tenants:check
+laravel tenants:check --json
+```
+
+It looks for:
+
+- two tenants with the same key, or the same database
+- a key that isn't valid, or that's [reserved](/guide/identification#reserved-keys)
+- a database name that would be refused, or a server a tenant can't be given
+- a tenant whose database can't be opened, or has migrations that haven't run
+- with [`TENANCY_DATABASE_USERS`](/guide/isolation-modes) on PostgreSQL, a tenant's role that's allowed to connect to your central database. MySQL users and schema roles aren't checked, nor what a role could do once connected
+- with [shared tables](/guide/isolation-modes), a database role that bypasses row-level security
+- databases or schemas named like a tenant's that no tenant claims, such as one a deleted tenant left behind
+
+A problem that could let one tenant reach another's data, or keeps a tenant from working, exits with `1`. A warning, such as pending migrations, a leftover database, or a role that may connect to central, doesn't change the exit code. Run it in CI or after a deploy. `--json` prints `{ "ok", "tenants", "findings" }`, with a `level`, `code`, `tenant` and `message` for each finding. Passwords in URLs are hidden.
+
+## `tenants:close`, `tenants:reopen`, and `tenants:prune`
+
+[Closing tenants](/guide/tenants#closing-tenants) are deleted, with their databases, once their time comes. Requires `.closing_tenants(Tenant::closes_at)` on `TenancyServiceProvider`:
+
+```shell
+laravel tenants:close --tenant acme --in 30d
+laravel tenants:reopen --tenant acme
+laravel tenants:prune --dry-run
+laravel tenants:prune
+```
+
+`tenants:close` and `tenants:reopen` need at least one `--tenant`, so leaving it out never closes every tenant. `tenants:close` takes spans such as `30d` or `12h`, and asks for confirmation in production. The provider schedules `tenants:prune` hourly, so you only run it yourself to see what's due with `--dry-run`.
 
 ## `tenants:dump`
 

@@ -52,9 +52,10 @@ pub struct TenancyConfig {
     #[env("TENANCY_SCHEMA_USERS", default = false)]
     pub schema_users: bool,
 
-    /// With `database` isolation on MySQL or MariaDB, whether each tenant's connection signs in
-    /// as a user of the tenant's own, which can use the tenant's database and no other. Its
-    /// password is worked out from `APP_KEY`, so nothing has to store it.
+    /// With `database` isolation on MySQL, MariaDB, or PostgreSQL 15 or later, whether each
+    /// tenant's connection signs in as a user of the tenant's own, which can use the tenant's
+    /// database and no other. Its password is worked out from `APP_KEY`, so nothing has to store
+    /// it.
     #[env("TENANCY_DATABASE_USERS", default = false)]
     pub database_users: bool,
 

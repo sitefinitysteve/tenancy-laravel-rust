@@ -1,8 +1,64 @@
 # Upgrading with a coding agent
 
-This page is for applications upgrading `tenancy-laravel-rust` from `0.14` to `0.15` (and moving to Laravel Rust `0.3`). Copy the prompt below and paste it into your coding agent at the root of your application.
+Each version with changes you have to make has a prompt here. Copy the one for the version you're moving to, and paste it into your coding agent at the root of your application. Moving across several versions, run them oldest first. `0.16` needs no prompt: see [the upgrade guide](/guide/upgrade#to-0-16-from-0-15).
 
 If you prefer to apply the changes yourself, or want the full details for each change, see the [upgrade guide](/guide/upgrade).
+
+## To 0.17 from 0.16
+
+0.17 records in each tenant's database which tenant it belongs to. Databases made by earlier versions don't say yet, and a tenant whose database doesn't say can't run, so `tenants:adopt` has to run once in every environment after you deploy. The prompt has your agent find what needs changing and tell you what to run where. It never runs `tenants:adopt` against production itself.
+
+```text
+Upgrade this application from tenancy-laravel-rust 0.16 to 0.17. Follow these steps in order. Never run commands against production databases, never edit secrets in .env files, and never print secrets or credentials. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade#to-0-17-from-0-16 for full details.
+
+0. Find the current version.
+   Read the tenancy-laravel-rust version in Cargo.toml and Cargo.lock.
+   - If it's older than 0.16, stop here. Apply the earlier sections of https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade in order first (the 0.15 prompt is further down https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent), and ask the human before going further.
+   - If it's 0.16, continue with step 1.
+
+1. Bump tenancy to 0.17.
+   In Cargo.toml, change tenancy-laravel-rust to "0.17" (typically `tenancy = { package = "tenancy-laravel-rust", version = "0.17" }`), then run `cargo update -p tenancy-laravel-rust`. Laravel Rust stays on 0.3.
+
+2. Rename database connections that look like a tenant's.
+   The application now refuses to boot if one of its own database connections is named like the package's tenant connections: starting with `tenant_` and containing `#`. Search config/database.rs, other config files, and code that registers connections for such names, and rename any you find.
+
+3. Find code that uses a tenant's connection outside that tenant's work.
+   A query on a tenant's connection is now refused unless it comes from that tenant's own work: inside `tenant.run(..)`, a tenant request, or a tenant job. Search for places that keep a connection, a query builder, or a model's connection beyond the work that made it, then use it later: `static`, `OnceLock`, `LazyLock`, struct fields, caches, or `tokio::spawn` (as opposed to `laravel::task::spawn`) holding something from `db::manager().default_connection()`, `db::connection(..)`, or a model query. Also look for `tenancy::central(..)` blocks inside tenant work that use the tenant's connection, and for tests that query a tenant's database from outside `run` or `for_tenant`.
+   - Change each to run as the tenant, with `tenant.run(..)` or `tenant.try_run(..)`, getting the connection inside it.
+   - Report any site you're unsure of to the human instead of guessing.
+
+4. Find code that makes tenant databases without `create_database()`.
+   A tenant's database is now used only when it records the tenant's id, which `create_database()` writes. A database made any other way (restored from a backup, cloned, copied from a template file, made by raw SQL or a script, or a SQLite file copied into place) is refused until `tenants:adopt` records it.
+   Search code, scripts, deployment files, and tests for CREATE DATABASE, CREATE SCHEMA, pg_restore, mysqldump restores, and copied .sqlite files used for tenants. Report each to the human: after making such a database, run `laravel tenants:adopt --tenant <key> --force` for that tenant. Don't put `tenants:adopt` into a deploy script that runs on every deploy.
+
+5. Tell the human to adopt existing databases, once per environment.
+   Do not run this against production or staging yourself. Tell the human that after deploying 0.17, and before tenants take traffic, they need to run this once in every environment that already has tenants (development, staging, production):
+     laravel tenants:adopt --force
+   It records each tenant's existing database as its own. It refuses a database another tenant's record names, and the central database or a copy of it. Explain the one risk: run it only when each tenant's database is really its own, since a database that a deleted tenant left behind under the same key would be adopted too. Until it runs, those tenants' requests and jobs fail with an error naming `tenants:adopt`.
+   You may run it against a local development database if one is configured and clearly not production.
+
+6. Check impersonation, `_tenant`, and command names.
+   - Search for `tenancy::impersonation::token(`. Its third argument must now be a path on the tenant's domain, such as "/dashboard". Change a full URL to its path, and report any you can't.
+   - Search routes, links, forms, and tests for a query parameter named `_tenant`, and rename the application's own. Check that APP_SIGNED_URL_IGNORE in .env.example and config doesn't list `_tenant` (read only; don't print .env values).
+   - Search for console commands named `tenants:run`, `tenants:check`, `tenants:close`, `tenants:reopen`, or `tenants:prune` in the application, and rename them: the package now registers those names.
+
+7. Check for PostgreSQL with TENANCY_DATABASE_USERS (optional, new).
+   If the app uses PostgreSQL with TENANCY_ISOLATION=database, tell the human that TENANCY_DATABASE_USERS=true now gives each tenant a PostgreSQL role of its own (PostgreSQL 15+), and link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes#a-role-for-each-tenant-on-postgresql. Don't turn it on yourself: it needs the application's role to have CREATEROLE and to own each tenant's database.
+
+8. Verify and report back.
+   - Run `cargo build`, `cargo clippy --all-targets`, and `cargo test`. Tests that build tenant databases with `create_database()` or the package's testing helpers need no change.
+   - Report back to the human:
+     - The tenancy-laravel-rust version upgraded from and to.
+     - Each file changed.
+     - Any connection renamed in step 2.
+     - Every site found in steps 3, 4 and 6, and what you changed or left for them.
+     - That `laravel tenants:adopt --force` must run once per environment after deploying, before traffic, with the caveat from step 5.
+     - Build, clippy, and test results, plus any open questions.
+```
+
+## To 0.15 from 0.14
+
+This one also moves the application to Laravel Rust `0.3`.
 
 ```text
 Upgrade this application from tenancy-laravel-rust 0.14 to 0.15 and Laravel Rust 0.3. Follow these steps in order. Never run data migrations against production databases or production storage, never edit secrets in .env files, and never print secrets or credentials. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade for full details.
@@ -43,7 +99,7 @@ Upgrade this application from tenancy-laravel-rust 0.14 to 0.15 and Laravel Rust
 6. Check for tenancy::http::Throttle.
    Search for `tenancy::http::Throttle` (or `Throttle` imported from `tenancy`). No code change is needed. When given no explicit `bucket`, `Throttle` names a tenant's counts after its limits in a new way, so inside a tenant those counts start again from zero once at deploy. Note this for the human if the app uses it.
 
-7. Verify and report back.
+8. Verify and report back.
    - Run `cargo build`, `cargo clippy --all-targets`, and `cargo test` (plus frontend build and tests if frontend files changed). Do not run migrations against production.
    - Grep the codebase again for `AnyTransaction`, `AnyConnection`, `419`, and `Page Expired` to confirm none remain unintentionally.
    - Report back to the human:

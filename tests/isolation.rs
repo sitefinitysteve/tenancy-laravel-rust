@@ -13,7 +13,7 @@ use std::time::Duration;
 use common::{Explode, Project, RecordTenant, Tenant, User, here, names, tenant};
 use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, StreamExt};
-use laravel::config::database::ConnectionConfig;
+use laravel::config::database::{ConnectionConfig, Source};
 use laravel::context::Context;
 use laravel::db;
 use laravel::model::{create, update};
@@ -53,6 +53,66 @@ async fn a_spawned_task_keeps_its_tenant(app: Application) -> laravel::Result<()
     assert_eq!(outliving.await.expect("no panic")?, at("acme"));
     assert_eq!(acme.run(names()).await?, ["Late"]);
     assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+/// The names of the projects `connection` reaches.
+async fn projects_on(connection: db::Connection) -> laravel::Result<Vec<String>> {
+    let rows = connection
+        .query("SELECT name FROM projects")
+        .select()
+        .await?;
+
+    rows.iter().map(|row| row.try_get::<String>(0)).collect()
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenants_connection_kept_from_its_work_reaches_nothing_from_other_work(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    // A handle on the tenant's connection, kept after the tenant's work is done, as a cache or a
+    // struct field could keep it.
+    let kept = acme
+        .run(async {
+            create!(Project { name: "Rocket" }).await?;
+            db::manager().default_connection()
+        })
+        .await?;
+
+    // Another tenant's work, central work, and a task outside the application can't read the
+    // tenant's projects through it, or open a transaction on it.
+    let refused = |result: laravel::Result<Vec<String>>| {
+        let error = result.expect_err("refused");
+        assert!(format!("{error:#}").contains("was refused"), "{error:#}");
+    };
+    refused(globex.run(projects_on(kept.clone())).await);
+    refused(tenancy::central(projects_on(kept.clone())).await);
+    refused(projects_on(kept.clone()).await);
+    refused(
+        tokio::spawn(projects_on(kept.clone()))
+            .await
+            .expect("no panic"),
+    );
+    let transaction = globex
+        .run(kept.transaction(async |_| Ok::<_, laravel::Error>(())))
+        .await;
+    let error = transaction.expect_err("refused");
+    assert!(format!("{error:#}").contains("was refused"), "{error:#}");
+    // Central work started inside the tenant's own work isn't the tenant's work.
+    refused(acme.run(tenancy::central(projects_on(kept.clone()))).await);
+
+    // The tenant's own work still uses it, a spawned task of that work included.
+    assert_eq!(acme.run(projects_on(kept.clone())).await?, ["Rocket"]);
+    let spawned = acme
+        .run(async { laravel::task::spawn(projects_on(kept.clone())).await })
+        .await
+        .expect("no panic")?;
+    assert_eq!(spawned, ["Rocket"]);
 
     Ok(())
 }
@@ -807,8 +867,9 @@ async fn a_tenants_schema_is_all_its_connection_sees(app: Application) -> larave
     assert!(tenants.is_err());
 
     acme.drop_database().await?;
-    let gone = acme.run(names()).await;
-    assert!(gone.is_err());
+    // Its schema is gone, and the tenant with it.
+    let gone = acme.try_run(names()).await;
+    assert!(!matches!(gone, Ok(Ok(_))));
 
     Ok(())
 }
@@ -960,6 +1021,290 @@ async fn leave_behind(slug: &str, database: &str, sql: &[&str]) -> laravel::Resu
 }
 
 #[laravel::test(app = common::create)]
+async fn a_database_a_deleted_tenant_left_behind_never_reaches_the_next_owner_of_its_key(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let first = tenant("acme").await?;
+    first
+        .run(async { create!(Project { name: "Rocket" }).await })
+        .await?;
+    // Deleted without its database being dropped, so the database stays under the key's name.
+    first.delete().await?;
+
+    let next = create!(Tenant {
+        slug: "acme",
+        name: "Acme again"
+    })
+    .await?;
+    for error in [
+        next.create_database().await.expect_err("not made its own"),
+        next.try_run(names_of()).await.expect_err("not run on"),
+        next.drop_database().await.expect_err("not dropped for it"),
+    ] {
+        assert!(
+            format!("{error:#}").contains("belongs to another tenant"),
+            "{error:#}"
+        );
+    }
+    let migrated = app.command("tenants:migrate --tenant acme").await;
+    assert_ne!(migrated.exit_code(), 0);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_database_that_doesnt_say_whose_it_is_runs_only_once_adopted() -> laravel::Result<()> {
+    // Checked every time work starts as the tenant, as in a new process.
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "0")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        // As a database made before the package recorded whose each one is: its tables, and no
+        // record. Taken away outside the tenant's pool: in a schema, from the central database.
+        let schema = std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "schema");
+        if schema {
+            let schema: Option<String> = acme
+                .run(async {
+                    db::manager()
+                        .default_connection()?
+                        .query("SELECT current_schema()")
+                        .scalar()
+                        .await
+                })
+                .await?;
+            let sql = format!(
+                "DROP TABLE \"{}\".tenancy_identity",
+                schema.expect("a schema")
+            );
+            tenancy::central(execute(sql)).await?;
+        } else {
+            let config = db::manager().configuration(&common::connection("acme"))?;
+            let own = db::manager().connect(config)?;
+            let removed = own
+                .query("DROP TABLE tenancy_identity")
+                .statement()
+                .await
+                .map(drop);
+            own.close().await;
+            removed?;
+        }
+
+        let error = acme.try_run(names_of()).await.expect_err("not run on");
+        assert!(
+            format!("{error:#}").contains("tenants:adopt --tenant acme"),
+            "{error:#}"
+        );
+        assert!(acme.create_database().await.is_err());
+        assert!(acme.drop_database().await.is_err());
+
+        app.command("tenants:adopt --tenant acme --force")
+            .await
+            .assert_successful();
+        assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs `sql` on the tenant's record of whose its database is, as the application and outside
+/// the tenant's pool, with `{table}` naming the record's table.
+async fn on_record(tenant: &Tenant, sql: &str) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "schema") {
+        let schema = tenant
+            .run(value("SELECT current_schema()".to_owned()))
+            .await?;
+        let sql = sql.replace("{table}", &format!("\"{schema}\".tenancy_identity"));
+        return tenancy::central(execute(sql)).await;
+    }
+    let postgres =
+        std::env::var("TENANCY_TEST_SERVER").is_ok_and(|url| url.starts_with("postgres"));
+    let table = if postgres {
+        "public.tenancy_identity"
+    } else {
+        "tenancy_identity"
+    };
+    let config = db::manager().configuration(&common::connection(&tenant.slug))?;
+    let own = db::manager().connect(config)?;
+    let done = own
+        .query(db::AssertSqlSafe(sql.replace("{table}", table)))
+        .statement()
+        .await
+        .map(drop);
+    own.close().await;
+
+    done
+}
+
+#[laravel::test]
+async fn a_record_that_names_its_tenant_twice_still_runs_but_one_naming_two_tenants_never_does()
+-> laravel::Result<()> {
+    // Checked every time work starts as the tenant, as in a new process.
+    let app = common::configure_with([("TENANCY_CHECK_INTERVAL", "0")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // As two `create_database()` calls at once can leave it.
+        let again = format!("INSERT INTO {{table}} (tenant_id) VALUES ('{}')", acme.id);
+        on_record(&acme, &again).await?;
+        assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
+
+        // A record that names another tenant as well says nothing about whose the database is.
+        on_record(&acme, "INSERT INTO {table} (tenant_id) VALUES ('999999')").await?;
+        let error = acme.try_run(names_of()).await.expect_err("not run on");
+        assert!(
+            format!("{error:#}").contains("more than one tenant"),
+            "{error:#}"
+        );
+        assert!(acme.drop_database().await.is_err());
+        assert!(acme.create_database().await.is_err());
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn creating_a_tenants_database_twice_at_once_leaves_it_working(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    for slug in ["acme", "globex", "initech"] {
+        let tenant = create!(Tenant {
+            slug: slug,
+            name: slug
+        })
+        .await?;
+        // One call may lose a race to the other, as a retried job and a sign-up can, but the
+        // tenant is never left unable to run.
+        let _ = tokio::join!(tenant.create_database(), tenant.create_database());
+        tenant.create_database().await?;
+        tenant
+            .run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        assert_eq!(tenant.run(names_of()).await?, ["Rocket"]);
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn tenants_adopt_never_takes_another_tenants_database_or_a_copy_of_the_central_one(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let (left, mirror) = ("left".to_owned(), "mirror".to_owned());
+    // A database a deleted tenant left behind, with that tenant's data, and a copy of the
+    // central database: what marks it is a tenants table.
+    leave_behind(
+        "former",
+        &left,
+        &["INSERT INTO projects (name) VALUES ('Secret')"],
+    )
+    .await?;
+    leave_behind("copier", &mirror, &["CREATE TABLE tenants (id integer)"]).await?;
+
+    for (slug, database, refusal) in [
+        ("heir", &left, "belongs to another tenant"),
+        ("twin", &mirror, "a copy of it"),
+    ] {
+        let tenant = create!(Tenant {
+            slug: slug,
+            name: slug,
+            database: Some(database.clone())
+        })
+        .await?;
+        let adopted = app
+            .command(&format!("tenants:adopt --tenant {slug} --force"))
+            .await;
+        assert_ne!(adopted.exit_code(), 0, "{slug} was given {database}");
+        adopted.assert_error_output_contains(refusal);
+        // Nothing was written: the tenant still can't run on it.
+        let error = tenant.try_run(names_of()).await.expect_err("not run on");
+        assert!(format!("{error:#}").contains(refusal), "{error:#}");
+    }
+
+    Ok(())
+}
+
+/// Runs only on SQLite.
+#[laravel::test(app = common::create)]
+async fn a_tenants_sqlite_connection_cant_reach_another_database_file(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let central = tenancy::central(value(
+        "SELECT file FROM pragma_database_list WHERE name = 'main'".to_owned(),
+    ))
+    .await?;
+    let copy = tempfile::tempdir()?.keep().join("copy.sqlite");
+
+    async fn ran(sql: String) -> bool {
+        let connection = db::manager().default_connection().expect("a connection");
+        connection
+            .query(db::AssertSqlSafe(sql))
+            .unprepared()
+            .await
+            .is_ok()
+    }
+
+    // Joining the central database to the tenant's connection, however it's written, or writing a
+    // copy of the tenant's database somewhere else.
+    for sql in [
+        format!("ATTACH DATABASE '{central}' AS central"),
+        format!("/* hi */ attach '{central}' as central"),
+        format!("SELECT 1; ATTACH '{central}' AS central"),
+        format!("VACUUM INTO '{}'", copy.display()),
+    ] {
+        assert!(!acme.run(ran(sql.clone())).await, "{sql} ran");
+    }
+    assert!(
+        !acme
+            .run(ran("SELECT count(*) FROM central.tenants".to_owned()))
+            .await
+    );
+    assert!(!copy.exists());
+
+    // Loading an extension could open any file too. SQLite turns the function off unless a
+    // connection turns it on, and nothing in Laravel Rust does: this fails if that ever changes.
+    let loaded = acme
+        .run(async {
+            let connection = db::manager().default_connection().expect("a connection");
+            connection
+                .query(db::AssertSqlSafe(
+                    "SELECT load_extension('missing')".to_owned(),
+                ))
+                .unprepared()
+                .await
+        })
+        .await;
+    let error = loaded.expect_err("load_extension ran").to_string();
+    assert!(error.contains("not authorized"), "{error}");
+
+    // A column named after the words is ordinary.
+    for sql in [
+        "CREATE TABLE notes (attach text, detach text)",
+        "INSERT INTO notes (attach) VALUES ('ATTACH DATABASE x AS y')",
+        "SELECT attach, detach FROM notes",
+    ] {
+        assert!(acme.run(ran(sql.to_owned())).await, "{sql} was refused");
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let mut twin = tenant("twin").await?;
@@ -995,12 +1340,21 @@ async fn no_tenant_can_use_a_copy_of_the_central_database(app: Application) -> l
         .expect_err("the copy is still there");
     assert!(format!("{error:#}").contains("a copy of it"), "{error:#}");
 
-    // A database with no tenants table is the tenant's to use.
+    // A database with no tenants table isn't taken for a copy of the central one. This one is
+    // still refused: it's the database of the tenant that left it behind.
     update!(lodger {
         database: Some(spare.clone())
     })
     .await?;
-    lodger.try_run(execute("SELECT id FROM renters")).await??;
+    let error = lodger
+        .try_run(execute("SELECT id FROM renters"))
+        .await
+        .expect_err("the database is another tenant's");
+    assert!(!format!("{error:#}").contains("a copy of it"), "{error:#}");
+    assert!(
+        format!("{error:#}").contains("belongs to another tenant"),
+        "{error:#}"
+    );
 
     if a_database_each_on_a_server()
         && std::env::var("TENANCY_TEST_SERVER").is_ok_and(|server| server.starts_with("postgres"))
@@ -1052,10 +1406,14 @@ async fn a_database_that_becomes_a_copy_of_the_central_one_is_refused_when_its_n
         // The tenants around it carry on.
         assert!(globex.try_run(names_of()).await?.is_ok());
 
-        // It runs again once its database is its own.
+        // It runs again once its database is its own. Repaired from a connection of the test's
+        // own: the tenant's pool takes queries only from the tenant's work, which can't run.
         tenancy::central(async {
-            let pool = db::connection(&common::connection("acme"))?;
-            pool.query("DROP TABLE tenants").statement().await
+            let config = db::manager().configuration(&common::connection("acme"))?;
+            let repair = db::manager().connect(config)?;
+            let dropped = repair.query("DROP TABLE tenants").statement().await;
+            repair.close().await;
+            dropped
         })
         .await?;
         assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
@@ -1270,7 +1628,7 @@ async fn a_replica_thats_behind_cant_hide_the_tenant_a_database_belongs_to() -> 
         behind
             .query(
                 "CREATE TABLE tenants (id integer primary key, slug text, name text, \
-                 database text, created_at text, updated_at text)",
+                 database text, closes_at text, created_at text, updated_at text)",
             )
             .statement()
             .await?;
@@ -1304,6 +1662,30 @@ async fn a_replica_thats_behind_cant_hide_the_tenant_a_database_belongs_to() -> 
         Ok(())
     })
     .await
+}
+
+#[laravel::test]
+async fn no_connection_of_the_applications_can_pass_for_a_tenants_pool() -> laravel::Result<()> {
+    // Queries on tenants' pools are told apart by the connection's name, so a connection of the
+    // application's with a name like one would have its queries refused, or taken for a tenant's.
+    let elsewhere = tempfile::tempdir().expect("a temporary directory").keep();
+    let url = format!("sqlite://{}/elsewhere.sqlite?mode=rwc", elsewhere.display());
+    let app = common::create_from(common::configure().with_config(move |config, _| {
+        config
+            .database
+            .add_connection("tenant_acme#1", ConnectionConfig::new(url));
+    }));
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("`tenant_acme#1`"),
+        "{error:#}"
+    );
+
+    Ok(())
 }
 
 #[laravel::test]
@@ -2511,6 +2893,554 @@ async fn a_tenants_database_user_reaches_no_other_database() -> laravel::Result<
     Ok(())
 }
 
+/// Whether the tests run on a PostgreSQL server, with a database for each tenant.
+fn on_postgres_databases() -> bool {
+    let server = std::env::var("TENANCY_TEST_SERVER").unwrap_or_default();
+    let isolation = std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_default();
+
+    server.starts_with("postgres") && matches!(isolation.as_str(), "" | "database")
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn a_tenants_postgresql_role_can_manage_nothing_beyond_its_own_database()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+
+    // Without roles of their own, every tenant's connection signs in as the application, which
+    // owns every tenant's database and can change it. With them, the server refuses.
+    for (setting, separate) in [("false", false), ("true", true)] {
+        let app = common::configure_with([("TENANCY_DATABASE_USERS", setting)]);
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            let logged = Arc::new(Mutex::new(Vec::<String>::new()));
+            let log = Arc::clone(&logged);
+            db::listen(move |query| {
+                log.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(query.sql.clone());
+            });
+            let central = value("SELECT current_database()".to_owned()).await?;
+            let central_user = value("SELECT current_user::text".to_owned()).await?;
+            let acme = tenant("acme").await?;
+            let globex = tenant("globex").await?;
+            let globex_database = globex.run(database_name()).await?;
+            let acme_database = acme.run(database_name()).await?;
+
+            async fn allowed(sql: String) -> bool {
+                db::manager()
+                    .default_connection()
+                    .expect("a connection")
+                    .query(db::AssertSqlSafe(sql))
+                    .statement()
+                    .await
+                    .is_ok()
+            }
+
+            for (what, sql) in [
+                (
+                    "change another tenant's database",
+                    format!("ALTER DATABASE \"{globex_database}\" SET work_mem = '8MB'"),
+                ),
+                (
+                    "change the central database",
+                    format!("ALTER DATABASE \"{central}\" SET work_mem = '8MB'"),
+                ),
+                (
+                    "change the application's role",
+                    format!("ALTER ROLE \"{central_user}\" SET work_mem = '8MB'"),
+                ),
+                (
+                    "create a database",
+                    format!("CREATE DATABASE \"{acme_database}_extra\""),
+                ),
+            ] {
+                assert_eq!(
+                    acme.run(allowed(sql)).await,
+                    !separate,
+                    "with TENANCY_DATABASE_USERS={setting}, acme could {what}"
+                );
+            }
+            for sql in [
+                format!("ALTER DATABASE \"{globex_database}\" RESET work_mem"),
+                format!("ALTER DATABASE \"{central}\" RESET work_mem"),
+                format!("ALTER ROLE \"{central_user}\" RESET work_mem"),
+                format!("DROP DATABASE IF EXISTS \"{acme_database}_extra\""),
+            ] {
+                execute(sql).await?;
+            }
+            let reaches_globex = acme
+                .run(value(format!(
+                    "SELECT has_database_privilege(current_user, '{globex_database}', 'CONNECT')::text"
+                )))
+                .await?;
+            assert_eq!(reaches_globex, if separate { "false" } else { "true" });
+
+            if separate {
+                // The tenant's tables are its role's own, and its migrations ran as it.
+                let owner = acme
+                    .run(value(
+                        "SELECT tableowner::text FROM pg_tables WHERE tablename = 'projects'"
+                            .to_owned(),
+                    ))
+                    .await?;
+                assert_eq!(owner, acme_database);
+                acme.run(async { create!(Project { name: "Rocket" }).await })
+                    .await?;
+                assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
+                // The record of whose the database is isn't the role's to read or change.
+                assert!(
+                    acme.try_run(execute("DELETE FROM tenancy_identity"))
+                        .await?
+                        .is_err()
+                );
+                // The role goes with its database.
+                acme.drop_database().await?;
+                let left = value(format!(
+                    "SELECT count(*)::text FROM pg_roles WHERE rolname = '{acme_database}'"
+                ))
+                .await?;
+                assert_eq!(left, "0");
+            }
+            let logged = logged
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            assert!(!logged.is_empty(), "the query log heard nothing at all");
+            assert!(
+                !logged.iter().any(|sql| sql.contains("PASSWORD")),
+                "a tenant's password verifier reached the query log"
+            );
+
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+
+    Ok(())
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn turning_postgresql_roles_on_hands_an_existing_database_to_its_tenant()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let database = acme.run(database_name()).await?;
+        // As a database made before the setting was on: everything in it is the application's.
+        let server = std::env::var("TENANCY_TEST_SERVER").expect("a server");
+        let mut config =
+            ConnectionConfig::new(format!("{}/{database}", server.trim_end_matches('/')));
+        config.max_connections = 1;
+        let own = db::manager().connect(config)?;
+        let taken = async {
+            for table in ["projects", "migrations"] {
+                own.query(db::AssertSqlSafe(format!(
+                    "ALTER TABLE {table} OWNER TO CURRENT_USER"
+                )))
+                .statement()
+                .await?;
+            }
+            Ok::<_, laravel::Error>(())
+        }
+        .await;
+        own.close().await;
+        taken?;
+        assert!(acme.try_run(names_of()).await?.is_err());
+
+        app.command("tenants:migrate --tenant acme --force")
+            .await
+            .assert_successful();
+        assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn no_tenant_gets_a_postgresql_role_while_every_role_may_create_in_the_central_database()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // As on a server upgraded from PostgreSQL 14, which keeps the old default for the
+        // databases it had.
+        execute("GRANT CREATE ON SCHEMA public TO PUBLIC").await?;
+        let acme = create!(Tenant {
+            slug: "acme",
+            name: "acme"
+        })
+        .await?;
+        let error = acme.create_database().await.expect_err("no role given");
+        assert!(
+            format!("{error:#}").contains("REVOKE CREATE ON SCHEMA public FROM PUBLIC"),
+            "{error:#}"
+        );
+
+        execute("REVOKE CREATE ON SCHEMA public FROM PUBLIC").await?;
+        acme.create_database().await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn a_record_a_tenants_postgresql_role_forges_is_never_read() -> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_DATABASE_USERS", "true"),
+        ("TENANCY_CHECK_INTERVAL", "0"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let central_user = value("SELECT current_user::text".to_owned()).await?;
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        // The tenant's role may make schemas in its database. One named after the application's
+        // role comes first on the application's search path there.
+        for sql in [
+            format!("CREATE SCHEMA \"{central_user}\""),
+            format!(
+                "CREATE TABLE \"{central_user}\".tenancy_identity (tenant_id varchar(255) NOT NULL)"
+            ),
+            format!("INSERT INTO \"{central_user}\".tenancy_identity VALUES ('999999')"),
+        ] {
+            acme.run(execute(sql)).await?;
+        }
+
+        assert_eq!(acme.try_run(names_of()).await??, ["Rocket"]);
+        acme.drop_database().await?;
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn a_tenants_postgresql_role_granted_rights_elsewhere_still_goes_with_its_database()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let central = value("SELECT current_database()".to_owned()).await?;
+        let acme = tenant("acme").await?;
+        let role = acme.run(database_name()).await?;
+        execute(format!(
+            "GRANT CONNECT ON DATABASE \"{central}\" TO \"{role}\""
+        ))
+        .await?;
+
+        acme.drop_database().await?;
+        let left = value(format!(
+            "SELECT count(*)::text FROM pg_roles WHERE rolname = '{role}'"
+        ))
+        .await?;
+        assert_eq!(left, "0");
+        // So the next tenant given the key gets a role of its own.
+        acme.delete().await?;
+        let next = tenant("acme").await?;
+        next.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        assert_eq!(next.run(names_of()).await?, ["Rocket"]);
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn a_postgresql_role_a_deleted_tenant_left_behind_never_goes_to_the_next_owner_of_its_key()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let database = acme.run(database_name()).await?;
+        // Its database dropped by hand and its row deleted, but its role left.
+        execute(format!("DROP DATABASE \"{database}\" WITH (FORCE)")).await?;
+        acme.delete().await?;
+
+        let next = create!(Tenant {
+            slug: "acme",
+            name: "Acme again"
+        })
+        .await?;
+        let error = next
+            .create_database()
+            .await
+            .expect_err("not given the role");
+        assert!(
+            format!("{error:#}").contains("isn't one the package made for this tenant"),
+            "{error:#}"
+        );
+        assert!(!matches!(next.try_run(names_of()).await, Ok(Ok(_))));
+
+        for sql in [
+            format!("DROP DATABASE IF EXISTS \"{database}\" WITH (FORCE)"),
+            format!("DROP OWNED BY \"{database}\""),
+            format!("DROP ROLE \"{database}\""),
+        ] {
+            execute(sql).await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant.
+#[laravel::test]
+async fn a_tenants_postgresql_role_reads_and_makes_nothing_in_the_central_database()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let central = value("SELECT current_database()".to_owned()).await?;
+        let acme = tenant("acme").await?;
+        let database = acme.run(database_name()).await?;
+
+        // The tenant's own sign-in, pointed at the central database, which every role may
+        // connect to unless you close it.
+        let mut config = db::manager().configuration(&common::connection("acme"))?;
+        config.read = None;
+        config.write = None;
+        config.max_connections = 1;
+        if let Source::Url(url) = &mut config.source {
+            let at = url
+                .rfind(&format!("/{database}"))
+                .expect("the database in the URL")
+                + 1;
+            url.replace_range(at..at + database.len(), &central);
+        }
+        let intruder = db::manager().connect(config)?;
+        let signed_in: laravel::Result<Option<String>> =
+            intruder.query("SELECT current_user::text").scalar().await;
+        let read = intruder.query("SELECT name FROM projects").select().await;
+        let tenants = intruder.query("SELECT id FROM tenants").select().await;
+        let made = intruder
+            .query("CREATE TABLE public.intruders (id integer)")
+            .statement()
+            .await;
+        intruder.close().await;
+
+        assert_eq!(signed_in?.as_deref(), Some(database.as_str()));
+        assert!(read.is_err(), "the tenant's role read the central projects");
+        assert!(tenants.is_err(), "the tenant's role read the tenants table");
+        assert!(made.is_err(), "the tenant's role made a table in central");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// The major version of the `pg_dump` on the path, if there's one.
+fn pg_dump_version() -> Option<u32> {
+    let output = std::process::Command::new("pg_dump")
+        .arg("--version")
+        .output()
+        .ok()?;
+    let version = String::from_utf8_lossy(&output.stdout);
+    let number = version.split_whitespace().nth(2)?;
+
+    number.split('.').next()?.parse().ok()
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant, where a `pg_dump` at least as new
+/// as the server is on the path.
+#[laravel::test]
+async fn a_tenants_schema_is_dumped_with_postgresql_roles_on() -> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let server: u32 = value("SHOW server_version_num".to_owned())
+            .await?
+            .parse()
+            .expect("a version number");
+        if pg_dump_version().is_none_or(|version| version < server / 10_000) {
+            eprintln!("Skipped: no `pg_dump` as new as the server is on the path");
+            return Ok(());
+        }
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        let path = tempfile::tempdir()?.keep().join("tenant-schema.sql");
+
+        app.command(&format!(
+            "tenants:dump --tenant acme --path {}",
+            path.display()
+        ))
+        .await
+        .assert_successful();
+        let dump = std::fs::read_to_string(&path)?;
+        assert!(dump.contains("CREATE TABLE public.projects"), "{dump}");
+        assert!(dump.contains("create_projects_table"));
+        assert!(!dump.contains("Rocket"));
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await
+}
+
+/// A connection to the test server's `postgres` database as the test server's own account.
+fn test_server_admin() -> laravel::Result<db::Connection> {
+    let server = std::env::var("TENANCY_TEST_SERVER").expect("a server");
+    let mut config = ConnectionConfig::new(format!("{}/postgres", server.trim_end_matches('/')));
+    config.max_connections = 1;
+    let manager = db::DatabaseManager::new(
+        &laravel::config::database::Database::default(),
+        env!("CARGO_MANIFEST_DIR"),
+    );
+
+    manager.connect(config)
+}
+
+/// Runs only on PostgreSQL, with a database for each tenant. The test server's account is a
+/// superuser, which PostgreSQL lets do anything, so the application here signs in as an ordinary
+/// role the test makes.
+#[laravel::test]
+async fn an_ordinary_application_role_gives_tenants_roles_but_never_a_database_it_cant_close()
+-> laravel::Result<()> {
+    if !on_postgres_databases() {
+        return Ok(());
+    }
+    let server = std::env::var("TENANCY_TEST_SERVER").expect("a server");
+    let (scheme, rest) = server
+        .trim_end_matches('/')
+        .split_once("://")
+        .expect("a URL");
+    let host = rest.rsplit_once('@').map_or(rest, |(_, host)| host);
+    let process = std::process::id();
+    let (role, owner) = (
+        format!("tenancy_test_app_{process}"),
+        format!("tenancy_test_owner_{process}"),
+    );
+    let central = format!("tenancy_central_{process}_ordinary");
+    let admin = test_server_admin()?;
+    for sql in [
+        format!("CREATE ROLE \"{role}\" LOGIN CREATEDB CREATEROLE PASSWORD 'ordinary'"),
+        format!("CREATE ROLE \"{owner}\" NOLOGIN"),
+    ] {
+        admin.query(db::AssertSqlSafe(sql)).statement().await?;
+    }
+
+    let app = common::configure()
+        .with_envs([
+            ("TENANCY_DATABASE_USERS", "true"),
+            ("TENANCY_ISOLATION", "database"),
+        ])
+        .with_env(
+            "DATABASE_URL",
+            format!("{scheme}://{role}:ordinary@{host}/{central}"),
+        )
+        .create();
+    let tested = AssertUnwindSafe(app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // No superuser is needed to give tenants roles of their own.
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        assert_eq!(acme.run(names_of()).await?, ["Rocket"]);
+        let database = acme.run(database_name()).await?;
+        assert_eq!(
+            acme.run(value("SELECT current_user::text".to_owned()))
+                .await?,
+            database
+        );
+
+        // The database is given to another role, which opens it to every role again. The
+        // application's role may no longer take that away, and PostgreSQL only warns.
+        for sql in [
+            format!("ALTER DATABASE \"{database}\" OWNER TO \"{owner}\""),
+            format!("GRANT CONNECT, TEMPORARY, CREATE ON DATABASE \"{database}\" TO \"{role}\""),
+            format!("GRANT CONNECT ON DATABASE \"{database}\" TO PUBLIC"),
+        ] {
+            admin.query(db::AssertSqlSafe(sql)).statement().await?;
+        }
+        let error = acme.create_database().await.expect_err("not left open");
+        assert!(
+            format!("{error:#}").contains("couldn't be closed"),
+            "{error:#}"
+        );
+
+        Ok::<_, laravel::Error>(())
+    }))
+    .catch_unwind()
+    .await;
+    drop(app);
+
+    // Whatever happened, a panic included, what the test made goes: the databases the two roles
+    // own, the tenants' roles the application's role was made a member of, then the two roles.
+    let made = format!(
+        "SELECT 'DROP DATABASE IF EXISTS ' || quote_ident(datname) || ' WITH (FORCE)' \
+         FROM pg_database WHERE pg_get_userbyid(datdba) IN ('{role}', '{owner}') \
+         UNION ALL SELECT 'DROP ROLE IF EXISTS ' || quote_ident(r.rolname) \
+         FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid \
+         JOIN pg_roles a ON a.oid = m.member WHERE a.rolname = '{role}'"
+    );
+    let mut cleanup = Vec::new();
+    for row in admin.query(db::AssertSqlSafe(made)).select().await?.iter() {
+        cleanup.push(row.try_get::<String>(0)?);
+    }
+    cleanup.extend([
+        format!("DROP DATABASE IF EXISTS \"{central}\" WITH (FORCE)"),
+        format!("DROP OWNED BY \"{owner}\""),
+        format!("DROP ROLE IF EXISTS \"{owner}\""),
+        format!("DROP OWNED BY \"{role}\""),
+        format!("DROP ROLE IF EXISTS \"{role}\""),
+    ]);
+    for sql in cleanup {
+        if let Err(error) = admin
+            .query(db::AssertSqlSafe(sql.clone()))
+            .statement()
+            .await
+        {
+            eprintln!("Couldn't clean up with `{sql}`: {error:#}");
+        }
+    }
+    admin.close().await;
+
+    match tested {
+        Ok(tested) => tested,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
 /// Runs only on MySQL or MariaDB, with a database for each tenant.
 #[laravel::test]
 async fn a_tenant_cant_take_over_an_account_it_didnt_make() -> laravel::Result<()> {
@@ -2577,8 +3507,8 @@ async fn a_database_whose_user_is_gone_can_still_be_dropped() -> laravel::Result
 }
 
 #[laravel::test]
-async fn database_users_need_mysql_and_a_database_for_each_tenant() -> laravel::Result<()> {
-    if on_mysql_databases() {
+async fn database_users_need_a_server_and_a_database_for_each_tenant() -> laravel::Result<()> {
+    if on_mysql_databases() || on_postgres_databases() {
         return Ok(());
     }
     let app = common::configure_with([("TENANCY_DATABASE_USERS", "true")]);

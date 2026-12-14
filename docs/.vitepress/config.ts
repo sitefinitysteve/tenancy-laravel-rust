@@ -10,7 +10,7 @@ export default defineConfig({
   themeConfig: {
     search: { provider: 'local' },
     nav: [
-      { text: 'Framework wishlist', link: '/wishlist' },
+      { text: 'Framework parity', link: '/wishlist' },
       { text: 'Laravel Rust', link: 'https://laravel.com/rust/docs' },
       { text: 'crates.io', link: 'https://crates.io/crates/tenancy-laravel-rust' },
     ],

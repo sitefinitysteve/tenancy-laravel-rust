@@ -13,32 +13,48 @@ Impersonation tokens live in your central database. Add a migration in `database
 tenancy::impersonation::table!();
 ```
 
-## Making a token
+## Signing in
 
-From your central application, generate a token for the target tenant and user ID, then redirect to the tenant's impersonation route:
+Add one route on the tenant side, with the package's `sign_in` handler and your user model:
+
+```rust
+// routes that run as a tenant
+route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
+```
+
+Then, from your central application, send the admin to it:
 
 ```rust
 use laravel::prelude::*;
-use tenancy::prelude::*;
 
-pub async fn impersonate(/* tenant and user_id from your admin screen */) -> laravel::Result<Redirect> {
-    let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
+pub async fn impersonate(/* tenant and user from your admin screen */) -> laravel::Result<Redirect> {
+    let url = tenancy::impersonation::url::<User>(&tenant, user.id, "/dashboard")
+        .impersonator(admin.id)
+        .await?;
 
-    Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}"))))
+    Ok(Redirect::to(url))
 }
 ```
 
-The third argument is the path to redirect to on the tenant's domain after signing in.
+`url` makes a token and returns the link on the tenant's domain. The third argument is where the admin lands once signed in: a path on the tenant's domain. `sign_in` redeems the token, signs the admin in as the user, and redirects. Its response is never cached and sends no referrer, so the token isn't left anywhere. A token that's refused, or names a user the tenant doesn't have, gets a `403`.
 
 ::: danger Protect this route
 Anyone who can generate an impersonation token can sign in as any user of any tenant. Always protect this route with your central app's admin authentication and authorization.
 :::
 
-## Redeeming it
+## Signing in yourself
 
-Add a route on your tenant side to redeem the token and log the user in:
+To do more as the admin signs in, make the token with `token` and redeem it in your own route:
 
 ```rust
+// central
+let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
+
+Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}"))))
+```
+
+```rust
+// tenant
 use laravel::auth::Auth;
 use laravel::prelude::*;
 use laravel::routing::Params;
@@ -64,7 +80,16 @@ let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard")
     .await?;
 ```
 
-Redeeming it gives the key back. Keep it in the session as you sign the user in:
+`sign_in` keeps the key in the session, with the user it signed in, and `impersonator` reads it back on any later request:
+
+```rust
+// `session: Session` and `auth: Auth<User>` from the handler's arguments
+if let Some(admin) = tenancy::impersonation::impersonator::<i64, _>(&session, &auth).await? {
+    // Show a banner, and log what they do.
+}
+```
+
+It answers `None` once the session is signed in as anyone else, however that happened, and a sign-in whose token named nobody clears it. A key that can't be parsed as the type you ask for is an error, not `None`, so a banner never goes missing because of a wrong type. There's no way yet to stop impersonating short of logging out. In your own route, redeeming the token gives the key back. Keep it in the session as you sign the user in:
 
 ```rust
 let impersonation = tenancy::impersonation::redeem(&token).await?;
@@ -103,5 +128,7 @@ pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 Until you do, tokens that name nobody keep working, and naming an impersonator returns an error that says the column is missing.
 
 ## Expiry and reuse
+
+The table keeps only a SHA-256 hash of each token, so reading it signs nobody in. A token only sends its bearer to a path on the tenant's domain: making one with a full URL, or a path such as `//elsewhere.com`, is an error.
 
 Tokens are single-use, expire after `TENANCY_IMPERSONATION_LIFETIME` seconds (default `60`), and follow Laravel's clock (`laravel::now()`), so `app.travel(..)` expires them in tests. Each token records the tenant's primary key (`tenant_id`) as well as its key, so a token made for a deleted tenant is refused at a newer tenant given the same key. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.

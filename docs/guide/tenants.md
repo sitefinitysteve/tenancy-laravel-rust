@@ -120,7 +120,15 @@ acme.drop_database().await?;     // drops the database and all of its data
 Laravel Rust 0.3's pool can still hand out a connection that a query was taking just as the pool closed. Stop a tenant's work before you delete it, and don't reuse its key straight away. See [Isolation](/guide/isolation).
 :::
 
-`create_database()` is idempotent. If the database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
+`create_database()` is idempotent. If the tenant's database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
+
+### Whose database it is
+
+Each tenant's database (or schema) records which tenant it belongs to, by the tenant's primary key, in a small table called `tenancy_identity`. `create_database()` writes it into a database it has just made, or one that's still empty. A tenant runs on its database, is migrated, and has its database dropped only when that record names it.
+
+This is what keeps a database left behind from reaching a new tenant. If you delete a tenant's row without calling `drop_database()`, its database stays under the same name. A new tenant given the same key would find it, but the record names the old tenant's primary key, so `create_database()`, `run`, `tenants:migrate`, and `drop_database()` all refuse it with an error. Drop the old database by hand, or give the new tenant another database.
+
+A database that holds tables but no record, such as one made before version 0.17 or by something other than the package, is refused too. If you know it's the tenant's own, record it with [`tenants:adopt`](/guide/commands#tenants-adopt). The package always reads and writes the record as your application's role. With [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL, a tenant's role can't read or change it. With [schema roles](/guide/isolation-modes#what-a-schema-doesnt-stop), the tenant's role owns its schema, and a schema's owner may drop any table in it, the record included. That only locks the tenant out of its own schema: it gives no way into anyone else's. Don't name a table of your own `tenancy_identity`.
 
 Inserting a tenant row does not automatically create its database. Database creation can fail midway, so you choose when to run it, whether directly during sign-up or in a background job.
 
@@ -304,3 +312,114 @@ laravel tenants:pending-clear
 `tenants:pending-create` creates pending tenants and builds their databases until at least `--count` exist (default: `5`). Run it on a schedule to keep the pool topped up. If database creation fails for a tenant, the command deletes that tenant row automatically. Make sure `create_pending()` always returns a row where `is_pending()` is `true`; otherwise the command stops immediately so an unclaimed tenant cannot start serving requests.
 
 `tenants:pending-clear` claims each pending tenant, deletes its row, and drops its database. Any tenant claimed by a sign-up in the meantime is left untouched.
+
+## Closing tenants
+
+A customer who cancels usually gets a grace period before their data goes. Give your tenants table a nullable timestamp column, and name it on the provider:
+
+```rust
+// a central migration
+table.timestamp("closes_at").nullable();
+```
+
+```rust
+// src/app.rs
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .closing_tenants(Tenant::closes_at)
+```
+
+Then close a tenant, and reopen it if the customer comes back:
+
+```rust
+use laravel::time::ToSpan;
+use tenancy::prelude::*;
+
+let closes_at = tenant.close_in(30.days()).await?;
+
+if tenant.reopen().await? {
+    // It was closing, and now it isn't.
+}
+```
+
+A closing tenant keeps working until its time comes. Then `tenants:prune`, which the provider schedules hourly, deletes its row and drops its database, as `tenants:pending-clear` does. Make sure your [scheduler](https://laravel.com/rust/docs/scheduling) runs. Deleting the row goes through your model, so its `deleting` hook runs, its synced copies and settings go with it, and `DatabaseDropped` is dispatched.
+
+Closing tenants isn't offered with [shared tables](/guide/isolation-modes#shared-tables) yet: the application refuses to boot with `.closing_tenants` and `TENANCY_ISOLATION=rows`.
+
+Closing an already closing tenant moves its time. `close_in` refuses a span in the past. `reopen` returns `false` when the tenant wasn't closing, or when `tenants:prune` got to it first: a reopen that comes while the tenant is being pruned waits for the prune, and finds no tenant. A tenant reopened after the prune read its list is kept.
+
+From the console:
+
+```shell
+laravel tenants:close --tenant acme --in 30d
+laravel tenants:reopen --tenant acme
+laravel tenants:prune --dry-run
+```
+
+## Settings
+
+A tenant often has a handful of settings, such as a plan, a brand colour or a feature switch, that don't each deserve a column. Keep them in a central table made by a migration that holds only the package's `table!`, and turn them on:
+
+```rust
+// database/migrations/2026_12_14_000000_create_tenant_settings_table.rs
+tenancy::settings::table!();
+```
+
+```rust
+// src/app.rs
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .settings()
+```
+
+Read and write them through the tenant, from anywhere:
+
+```rust
+use tenancy::prelude::*;
+
+acme.settings().put("plan", "pro").await?;
+let plan: Option<String> = acme.settings().get("plan").await?;
+acme.settings().forget("plan").await?;
+```
+
+Or, in work that runs as a tenant, such as a request or a job, through `tenancy::settings()`:
+
+```rust
+let seats = tenancy::settings().get::<u32>("seats").await?.unwrap_or(5);
+```
+
+A value is anything `serde` can write as JSON. Settings are written to the central database straight away, outside any transaction you have open on the tenant's database. `tenancy::settings()` in the central context is an error, since central work belongs to no tenant.
+
+A setting belongs to the tenant's primary key, not its key, so a later tenant given a deleted tenant's key never reads its settings, and a deleted tenant's settings are deleted with it. A setting you query on, or read on every request, is better as a column of your tenant model.
+
+## Events
+
+The package dispatches an event as a tenant's database is built, migrated and dropped, and as a tenant goes down for maintenance and comes back up. Each event carries your tenant model:
+
+| Event | When |
+| --- | --- |
+| `DatabaseCreated<T>` | A new database is created and migrated. Not dispatched when `create_database` finds the database already there. |
+| `DatabaseMigrated<T>` | At least one tenant migration ran. Has `migrations`, how many. |
+| `DatabaseDropped<T>` | A tenant's database was dropped. |
+| `MaintenanceModeEnabled<T>` | `tenants:down` put the tenant down. |
+| `MaintenanceModeDisabled<T>` | `tenants:up` brought it back up. |
+
+```rust
+use laravel::event::{Event, listener};
+use tenancy::events::DatabaseCreated;
+use tenancy::prelude::*;
+
+#[listener]
+pub async fn seed_new_tenant(event: Event<DatabaseCreated<Tenant>>) -> laravel::Result<()> {
+    event.tenant.run(async { Category::seed_defaults().await }).await
+}
+```
+
+Listeners run in the central context, after the work is done and before the method or command that did it returns. A listener's error is that method's or command's error. The tenant is read from the central database by its primary key, so a listener never acts for a later tenant given the same key. With shared tables (`TENANCY_ISOLATION=rows`) there's no database of a tenant's own, so the database events aren't dispatched.
+
+`DatabaseCreated` comes from the call that created the database, once that call has migrated it. Two things to plan for:
+
+- If that first build fails, say a migration errors, the call returns the error and the event isn't dispatched later, when a retry finds the database already there. Seed by hand after fixing it, or drop the database and build it again.
+- Two `create_database` calls at once for the same new tenant, such as a retried job and a sign-up, can each dispatch it. Write listeners that do no harm when they run twice, like a seeder that skips what's there.
+
+The maintenance events come from `tenants:down` and `tenants:up`. Changing your tenant model's maintenance column yourself dispatches nothing.

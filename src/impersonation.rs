@@ -1,18 +1,24 @@
 //! Signing in to a tenant as one of its users, from your central application.
 //!
 //! An admin screen on your central domain can't sign anyone in at a tenant's domain: the session
-//! there is the tenant's own. Instead it makes a token that names the tenant's user, and sends
-//! the admin to the tenant's domain with it. A route there redeems the token and signs them in.
+//! there is the tenant's own. Instead it makes a single-use link to the tenant's domain, and a
+//! route there signs the admin in as the user:
 //!
 //! ```ignore
-//! // Central: make the token, and send the admin to the tenant.
-//! let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
+//! // Tenant routes: one line.
+//! route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
 //!
-//! Ok(Redirect::to(tenant.url(&format!("/impersonate/{token}"))))
+//! // Central: send the admin there.
+//! let url = tenancy::impersonation::url::<User>(&tenant, user.id, "/dashboard")
+//!     .impersonator(admin.id)
+//!     .await?;
+//!
+//! Ok(Redirect::to(url))
 //! ```
 //!
+//! To sign in yourself, make the token with [`token`] and redeem it in your own route:
+//!
 //! ```ignore
-//! // Tenant: redeem it, and sign in.
 //! route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Auth<User>| {
 //!     let impersonation = tenancy::impersonation::redeem(&token).await?;
 //!     let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
@@ -31,9 +37,13 @@
 //! tenancy::impersonation::table!();
 //! ```
 //!
+//! The table keeps only a hash of each token, and a token only sends its bearer to a path on the
+//! tenant's domain.
+//!
 //! To know who's impersonating once they're signed in, for an audit log, or to keep them from
-//! what only the user themselves should see, name them as you make the token, and keep
-//! [`Impersonation::impersonator_id`] in the session when it's redeemed:
+//! what only the user themselves should see, name them as you make the token. [`sign_in`] keeps
+//! them in the session, where [`impersonator`] reads them. In your own route, keep
+//! [`Impersonation::impersonator_id`] in the session yourself:
 //!
 //! ```ignore
 //! let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard")
@@ -85,6 +95,25 @@ pub async fn __create_tables(tx: &mut Transaction<'_>) -> Result<()> {
     .statement()
     .await
     .map(drop)
+}
+
+/// What the table keeps of a token: its SHA-256, so the table alone signs nobody in.
+fn digest(token: &str) -> String {
+    use sha2::{Digest as _, Sha256};
+
+    Sha256::digest(token.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+/// Whether `redirect_url` is a path on the current domain: a token never sends its bearer, signed
+/// in, anywhere else.
+fn is_local(redirect_url: &str) -> bool {
+    redirect_url.starts_with('/')
+        && !redirect_url.starts_with("//")
+        && !redirect_url.contains('\\')
+        && !redirect_url.chars().any(char::is_control)
 }
 
 /// Laravel's clock, in seconds, so a test that travels in time expires tokens too.
@@ -242,6 +271,12 @@ async fn store(pending: PendingToken) -> Result<String> {
         redirect_url,
         impersonator_id,
     } = pending;
+    if !is_local(&redirect_url) {
+        return Err(laravel::Error::msg(format!(
+            "`{redirect_url}` can't be where an impersonation token sends its bearer: give a path on \
+             the tenant's domain, such as `/dashboard`"
+        )));
+    }
     let token = laravel::str::random(64);
     let lifetime = Duration::from(Tenancy::resolve().await.config.impersonation_lifetime);
     let lifetime = i64::try_from(lifetime.as_secs()).unwrap_or(i64::MAX);
@@ -253,7 +288,7 @@ async fn store(pending: PendingToken) -> Result<String> {
             .delete()
             .await?;
         let row = values! {
-            token: token.as_str(),
+            token: digest(&token),
             tenant: tenant.key,
             tenant_id: tenant.id,
             user_id: user_id,
@@ -290,16 +325,17 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
     let refused = || laravel::abort(403);
     let tenant = scope::current().ok_or_else(refused)?;
 
+    let token = digest(token);
     let found = scope::central(async {
         let rows = db::table(TABLE)
-            .filter(col("token").eq(token))
+            .filter(col("token").eq(token.as_str()))
             .into_query()
             .select()
             .await?;
         let found = rows.iter().map(Token::from).collect::<Result<Vec<_>>>()?;
         // Deleting it is what redeems it: of two requests with one token, one deletes the row.
         let redeemed = db::table(TABLE)
-            .filter(col("token").eq(token))
+            .filter(col("token").eq(token.as_str()))
             .delete()
             .await?;
 
@@ -312,7 +348,11 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
     // key doesn't have.
     let theirs = found.tenant == tenant.key && found.tenant_id == tenant.id;
 
-    if !theirs || found.tenant_id.is_empty() || found.expires_at < now() {
+    if !theirs
+        || found.tenant_id.is_empty()
+        || found.expires_at < now()
+        || !is_local(&found.redirect_url)
+    {
         return Err(refused());
     }
 
@@ -321,4 +361,189 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
         redirect_url: found.redirect_url,
         impersonator_id: found.impersonator_id,
     })
+}
+
+/// The session key [`sign_in`] keeps the impersonator's key under.
+const IMPERSONATOR: &str = "tenancy.impersonator";
+
+/// A route on the tenant's domain that redeems a token and signs its bearer in as the user it
+/// names, as `U`, then redirects them where the token says:
+///
+/// ```ignore
+/// // routes/web.rs, in the routes that run as a tenant
+/// route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
+/// ```
+///
+/// Make the link with [`url`]. When the token named who's impersonating,
+/// [`impersonator`] reads them from the session for the rest of it.
+///
+/// The response isn't cached, and sends no referrer on, so the token isn't left anywhere.
+///
+/// # Errors
+///
+/// Returns a `403` when [`redeem`] refuses the token, or the user it names isn't there.
+pub async fn sign_in<U>(
+    laravel::routing::Params(token): laravel::routing::Params<String>,
+    auth: laravel::auth::Auth<U>,
+    session: laravel::session::Session,
+) -> Result<laravel::http::Response>
+where
+    U: laravel::auth::Authenticatable + laravel::model::Model,
+{
+    use laravel::axum::http::header::{CACHE_CONTROL, HeaderValue, REFERRER_POLICY};
+    use laravel::http::IntoResponse as _;
+
+    tenants_own::<U>()?;
+    let impersonation = redeem(&token).await?;
+    let user = crate::sync::parse_key::<U::Key>(&impersonation.user_id)
+        .ok_or_else(|| laravel::abort(403))?;
+    let user = crate::framework::find::<U>(user)
+        .await?
+        .ok_or_else(|| laravel::abort(403))?;
+    auth.login(&user).await?;
+    // Kept with the user it's for: signing in keeps what the session held, so a later sign-in as
+    // someone else, in another way, mustn't be taken for this impersonation.
+    match &impersonation.impersonator_id {
+        Some(impersonator) => session.put(IMPERSONATOR, (user.auth_id(), impersonator.as_str())),
+        None => {
+            session.forget(IMPERSONATOR);
+        }
+    }
+
+    let mut response = impersonation.redirect().into_response();
+    let headers = response.headers_mut();
+    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+
+    Ok(response)
+}
+
+/// Who's impersonating the signed-in user, as the token [`sign_in`] redeemed named them, parsed
+/// as `K`. `None` when nobody is: the session was signed in some other way, or as another user
+/// since.
+///
+/// ```ignore
+/// if let Some(admin) = tenancy::impersonation::impersonator::<i64, _>(&session, &auth).await? {
+///     // Show a banner, and keep them from what only the user should see.
+/// }
+/// ```
+///
+/// # Errors
+///
+/// Returns an error when the signed-in user can't be read, and when the impersonator's key
+/// can't be parsed as `K`.
+pub async fn impersonator<K, U>(
+    session: &laravel::session::Session,
+    auth: &laravel::auth::Auth<U>,
+) -> Result<Option<K>>
+where
+    K: FromStr,
+    U: laravel::auth::Authenticatable,
+{
+    let Some((user, impersonator)) = session.get::<(U::Id, String)>(IMPERSONATOR) else {
+        return Ok(None);
+    };
+    if auth.id().await? != Some(user) {
+        return Ok(None);
+    }
+
+    impersonator.parse().map(Some).map_err(|_| {
+        laravel::Error::msg(format!(
+            "the impersonator's key `{impersonator}` can't be parsed as a `{}`",
+            std::any::type_name::<K>()
+        ))
+    })
+}
+
+/// Makes a token, as [`token`] does, and returns the URL on the tenant's domain of the
+/// [`sign_in`] route for `U` that redeems it:
+///
+/// ```ignore
+/// // Central: send the admin to the tenant, signed in as the user.
+/// let url = tenancy::impersonation::url::<User>(&tenant, user.id, "/dashboard")
+///     .impersonator(admin.id)
+///     .await?;
+///
+/// Ok(Redirect::to(url))
+/// ```
+///
+/// The URL is on the tenant's domain, as [`TenantOperations::url`](crate::TenantOperations::url)
+/// builds it: its own, or its subdomain of your first central domain. For a tenant identified by
+/// path or header, make a [`token`] and build the link yourself.
+///
+/// # Errors
+///
+/// The awaited URL is an error when the token can't be stored, when no route uses
+/// `sign_in::<U>`, and when `U` is kept on a connection of its own, such as `central`.
+pub fn url<U>(tenant: &impl Tenantable, user_id: impl ToString, redirect_url: &str) -> PendingUrl
+where
+    U: laravel::auth::Authenticatable + laravel::model::Model,
+{
+    PendingUrl {
+        token: token(tenant, user_id, redirect_url),
+        domain: crate::tenant::TenantOperations::url(tenant, "/"),
+        route: route_path::<U>,
+    }
+}
+
+/// Refuses a user model with a connection of its own, such as `central`. Its users aren't the
+/// tenant's, so a token for one of the tenant's users would sign in whoever has that key there.
+fn tenants_own<U: laravel::model::Model>() -> Result<()> {
+    match U::META.connection {
+        Some(connection) => Err(laravel::Error::msg(format!(
+            "impersonation signs in one of the tenant's own users, and `{}` is kept on the `{connection}` \
+             connection: give it no connection, so it's read from the tenant's database",
+            U::META.table
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// The path of the [`sign_in`] route for `U` that redeems `token`.
+fn route_path<U>(token: &str) -> Result<String>
+where
+    U: laravel::auth::Authenticatable + laravel::model::Model,
+{
+    tenants_own::<U>()?;
+    let url = laravel::url::route(sign_in::<U>, token)?;
+    // The route is built on the current origin. Only its path is kept, to go on the tenant's
+    // domain.
+    let path = url
+        .split_once("://")
+        .and_then(|(_, rest)| rest.find('/').map(|slash| rest[slash..].to_owned()))
+        .unwrap_or_else(|| "/".to_owned());
+
+    Ok(path)
+}
+
+/// An impersonation URL that's made when you await it. [`url`] returns one.
+#[must_use = "the token is made only when it's awaited"]
+pub struct PendingUrl {
+    token: PendingToken,
+    domain: String,
+    route: fn(&str) -> Result<String>,
+}
+
+impl PendingUrl {
+    /// Names who's impersonating, as [`PendingToken::impersonator`] does.
+    pub fn impersonator(mut self, id: impl ToString) -> Self {
+        self.token = self.token.impersonator(id);
+        self
+    }
+}
+
+impl IntoFuture for PendingUrl {
+    type Output = Result<String>;
+    type IntoFuture = Pin<Box<dyn Future<Output = Result<String>> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            // The route is found before a token is stored, so a missing one leaves none behind.
+            (self.route)("0")?;
+            let token = self.token.await?;
+            let path = (self.route)(&token)?;
+
+            Ok(format!("{}{}", self.domain.trim_end_matches('/'), path))
+        })
+    }
 }

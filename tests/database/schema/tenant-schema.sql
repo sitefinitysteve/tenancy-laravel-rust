@@ -39,6 +39,13 @@ CREATE TABLE `settings`(
   `value` varchar not null
 );
 
+-- The record of whose a database is, as a dump of another tenant's database could hold it. A
+-- tenant built from the dump must end up with a record of its own.
+CREATE TABLE `tenancy_identity`(
+  `tenant_id` varchar(255) not null
+);
+INSERT INTO tenancy_identity VALUES('999999');
+
 -- Not made by any migration: a tenant that has this table was built from the dump.
 CREATE TABLE `from_the_dump`(
   `id` integer primary key autoincrement not null

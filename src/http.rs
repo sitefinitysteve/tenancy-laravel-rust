@@ -204,6 +204,31 @@ impl Middleware for IdentifyTenant {
                 Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
                 // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request
                 // to a central domain is.
+                // An `api` request on a central domain that names no tenant runs centrally, so a
+                // tenant's signed URL can't be brought there: whatever it was signed for, it was
+                // signed for a tenant.
+                None if self.by == By::Header
+                    && central
+                    && !crate::url::tenants_named(request.uri().query()).is_empty() =>
+                {
+                    Err(signed_for_a_tenant())
+                }
+                // A tenant's signed URL on a central domain is for a tenant identified by its
+                // path, further in. If no tenant was identified by the time the response is
+                // ready, the route ran centrally, and its response isn't given out: the link was
+                // signed for a tenant, so the central data it read is no business of the bearer.
+                None if central && !crate::url::tenants_named(request.uri().query()).is_empty() => {
+                    let response = if scope::strict() {
+                        scope::bind_central(next, request).await
+                    } else {
+                        next.run(request).await
+                    };
+                    if !scope::ever_bound() {
+                        return Err(signed_for_a_tenant());
+                    }
+
+                    Ok(response)
+                }
                 None if self.by == By::Host && scope::strict() => {
                     Ok(scope::bind_central(next, request).await)
                 }
@@ -229,6 +254,11 @@ impl Middleware for IdentifyTenant {
             Err(error) => Err(error.with_header(VARY, vary)),
         }
     }
+}
+
+/// The refusal for a tenant's signed URL brought where no tenant is identified.
+fn signed_for_a_tenant() -> laravel::Error {
+    laravel::abort_with(403, "this link was signed for a tenant")
 }
 
 /// The one value of the request's header `name`, or `None` when it doesn't send one.
@@ -463,6 +493,18 @@ pub(crate) struct ScopeSessionsToDomain;
 
 impl Middleware for ScopeSessionsToDomain {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        // A tenant's signed URL on a central domain only works on a route that identifies its
+        // tenant by path. On any other route it would run centrally, so it's refused before its
+        // handler runs.
+        if scope::current().is_none()
+            && !crate::url::tenants_named(request.uri().query()).is_empty()
+            && request
+                .current_route()
+                .and_then(|route| route.param("tenant"))
+                .is_none()
+        {
+            return Err(signed_for_a_tenant());
+        }
         scope_session(&request, HOST_OWNER)?;
 
         // A session kept under one tenant's path, with [`ScopeSessions`], belongs to the routes

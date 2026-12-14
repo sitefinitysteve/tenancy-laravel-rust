@@ -1,0 +1,48 @@
+//! Your own commands, run once for each tenant by `tenants:run`.
+
+use std::future::Future;
+use std::pin::Pin;
+
+use laravel::console::{Command, Console, clap};
+
+type Run = for<'a> fn(
+    Vec<String>,
+    &'a mut Console,
+) -> Pin<Box<dyn Future<Output = laravel::Result<u8>> + Send + 'a>>;
+
+/// A command of the application's that `tenants:run` may run as each tenant, from
+/// [`tenant_command`](crate::TenancyServiceProvider::tenant_command).
+#[derive(Clone)]
+pub(crate) struct TenantCommand {
+    pub name: String,
+    /// Parses the arguments, the command's name first, and runs the command with them.
+    pub run: Run,
+    /// Checks that the arguments, the command's name first, are ones the command takes.
+    pub check: fn(&[String]) -> laravel::Result<()>,
+    /// Whether the command runs until something stops it, as a server or a worker does, or runs
+    /// the application's ticks. Neither can be run once for each tenant.
+    pub long_running: bool,
+}
+
+impl TenantCommand {
+    pub(crate) fn of<C: Command>() -> Self {
+        Self {
+            name: <C as clap::CommandFactory>::command().get_name().to_owned(),
+            run: run::<C>,
+            check: |args| parse::<C>(args).map(drop),
+            long_running: C::LONG_RUNNING || C::TICKS,
+        }
+    }
+}
+
+fn parse<C: Command>(args: &[String]) -> laravel::Result<C> {
+    C::try_parse_from(args).map_err(|error| laravel::Error::msg(error.to_string()))
+}
+
+fn run<'a, C: Command>(
+    args: Vec<String>,
+    console: &'a mut Console,
+) -> Pin<Box<dyn Future<Output = laravel::Result<u8>> + Send + 'a>> {
+    // A command's `handle` takes it by value, so it's parsed again for each tenant.
+    Box::pin(async move { parse::<C>(&args)?.handle(console).await })
+}

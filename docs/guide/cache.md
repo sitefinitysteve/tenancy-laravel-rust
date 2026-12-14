@@ -33,6 +33,8 @@ let report: Option<Report> = cache::get(&key).await?;
 
 Inside the `acme` tenant whose primary key is `7`, this returns `tenant:acme:7:report`. In the central context, it returns `report` unchanged. Use the same helper for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names.
 
+These stores aren't prefixed for you. A store that prefixed every key on its own would have to wrap your Redis or memory store, and Laravel Rust 0.3 gives a package no way to wrap another store with its locks intact. Worse, `cache::memo()` remembers values by the key you pass, before any store sees it: with the prefix only in the store, a value memoized on one side of tenant identification would be handed to the other side, central to tenant or tenant to central. `tenancy::cache::key` puts the tenant in the key you pass, so a memo never crosses. Call it yourself.
+
 The primary key is in the name so that a new tenant given a deleted tenant's key starts with an empty cache, instead of reading what the old tenant left behind.
 
 ::: warning This one is on you
@@ -64,4 +66,4 @@ A few built-in Laravel features store state in your default cache store using ke
 
 Because the database cache store keeps these tables inside each tenant's own database, use `CACHE_STORE=database` whenever tenants have their own `users` table.
 
-Note on `laravel::cache::memo()`: memoized reads last for the entire request. If a prepended global middleware reads a memoized key before tenant identification runs, the central value is cached and returned to the tenant's route handler. Avoid reading `cache::memo()` in global middleware that runs before identification.
+Note on `laravel::cache::memo()`: memoized reads last for the entire request, on both sides of tenant identification. If prepended global middleware reads a memoized key before identification, the tenant's handler gets that central value; if the handler reads one, prepended middleware gets the tenant's value after the response. Laravel Rust gives packages no way to clear the memos when the tenant is identified, so never read the same `cache::memo()` key in global middleware that runs around identification and in the tenant's handlers.

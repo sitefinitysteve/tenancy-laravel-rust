@@ -229,6 +229,20 @@ async fn a_new_tenants_database_is_built_from_the_dump() -> laravel::Result<()> 
             built.is_ok(),
             "the tenant's database wasn't built from the dump"
         );
+        // The record the dump held is gone, and the database is recorded as the tenant's own.
+        let recorded: Vec<String> = acme
+            .run(async {
+                let rows = laravel::db::manager()
+                    .default_connection()?
+                    .query("SELECT tenant_id FROM tenancy_identity")
+                    .select()
+                    .await?;
+                rows.iter()
+                    .map(|row| row.try_get::<String>(0))
+                    .collect::<laravel::Result<_>>()
+            })
+            .await?;
+        assert_eq!(recorded, [acme.id.to_string()]);
         // The migrations the dump records don't run again, and the database works.
         assert_eq!(acme.migrate().await?, 0);
         assert_eq!(acme.run(async { Project::query().count().await }).await?, 0);
@@ -372,6 +386,231 @@ async fn a_tenant_with_a_reserved_key_is_pointed_out(app: Application) -> larave
         .assert_output_contains("status")
         .assert_error_output_contains("have reserved keys")
         .assert_error_output_contains("or header: status.");
+
+    Ok(())
+}
+
+/// Runs `sql` on the tenant's database.
+async fn on_tenant(tenant: &Tenant, sql: &'static str) -> laravel::Result<()> {
+    tenant
+        .run(async {
+            laravel::db::manager()
+                .default_connection()?
+                .query(sql)
+                .statement()
+                .await
+                .map(drop)
+        })
+        .await
+}
+
+/// Leaves the tenant's projects migration to run again, over a table that's still there, so it
+/// fails.
+async fn break_migrations(tenant: &Tenant) -> laravel::Result<()> {
+    on_tenant(
+        tenant,
+        "DELETE FROM migrations WHERE migration LIKE '%projects%'",
+    )
+    .await
+}
+
+/// Takes the tenant's projects table away with its migration, so migrating builds it again.
+async fn unmigrate(tenant: &Tenant) -> laravel::Result<()> {
+    on_tenant(tenant, "DROP TABLE projects").await?;
+    on_tenant(
+        tenant,
+        "DELETE FROM migrations WHERE migration LIKE '%projects%'",
+    )
+    .await
+}
+
+/// Whether the tenant's projects migration has run.
+async fn has_projects(tenant: &Tenant) -> laravel::Result<bool> {
+    let rows = tenant
+        .run(async {
+            laravel::db::manager()
+                .default_connection()?
+                .query("SELECT COUNT(*) FROM migrations WHERE migration LIKE '%projects%'")
+                .select()
+                .await
+        })
+        .await?;
+    let count: i64 = rows.first().expect("a count").try_get(0)?;
+
+    Ok(count == 1)
+}
+
+#[laravel::test(app = common::create)]
+async fn a_rollout_stops_when_a_tenant_tried_first_fails(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let canary = common::tenant("canary").await?;
+    let globex = common::tenant("globex").await?;
+    let initech = common::tenant("initech").await?;
+    break_migrations(&canary).await?;
+    unmigrate(&globex).await?;
+    unmigrate(&initech).await?;
+
+    app.command("tenants:migrate --first canary --chunk 1 --force")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("weren't migrated");
+
+    // Nobody after the tenant tried first was touched.
+    assert!(!has_projects(&globex).await?);
+    assert!(!has_projects(&initech).await?);
+
+    // Once it's fixed, the same rollout reaches everyone.
+    on_tenant(&canary, "DROP TABLE projects").await?;
+    app.command("tenants:migrate --first canary --chunk 1 --force")
+        .await
+        .assert_successful();
+    for tenant in [&canary, &globex, &initech] {
+        assert!(has_projects(tenant).await?);
+    }
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_rollout_stops_after_the_first_group_with_a_failure(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let fine = common::tenant("fine").await?;
+    let broken = common::tenant("broken").await?;
+    let waiting = common::tenant("waiting").await?;
+    unmigrate(&fine).await?;
+    break_migrations(&broken).await?;
+    unmigrate(&waiting).await?;
+
+    app.command("tenants:migrate --tenant fine --tenant broken --tenant waiting --chunk 2 --force")
+        .await
+        .assert_exit_code(1);
+
+    // The group with the failure ran in full, and the group after it didn't run.
+    assert!(has_projects(&fine).await?);
+    assert!(!has_projects(&waiting).await?);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_rollout_refuses_a_first_tenant_it_wouldnt_migrate(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+    common::tenant("globex").await?;
+    unmigrate(&acme).await?;
+
+    // A typo, or a tenant the run leaves out, would otherwise send the migration to everyone
+    // without trying it anywhere first.
+    app.command("tenants:migrate --first acmee --force")
+        .await
+        .assert_exit_code(1);
+    app.command("tenants:migrate --first acme --skip-tenant acme --force")
+        .await
+        .assert_exit_code(1);
+    app.command("tenants:migrate --chunk 0 --force")
+        .await
+        .assert_exit_code(2);
+    assert!(!has_projects(&acme).await?);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn tenants_run_runs_a_command_as_each_tenant_in_turn(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+    let globex = common::tenant("globex").await?;
+
+    let output = app
+        .command("tenants:run projects:report -- --add Rocket")
+        .await
+        .assert_successful()
+        .output()
+        .to_owned();
+
+    // Each run saw only its own tenant's database.
+    assert!(
+        output.contains(r#"report Some("acme") [Rocket]"#),
+        "{output}"
+    );
+    assert!(
+        output.contains(r#"report Some("globex") [Rocket]"#),
+        "{output}"
+    );
+    assert_eq!(acme.run(common::names()).await?, ["Rocket"]);
+    assert_eq!(globex.run(common::names()).await?, ["Rocket"]);
+    assert!(tenancy::central(common::names()).await?.is_empty());
+
+    // The tenants can be named or skipped as with any `tenants:*` command.
+    let output = app
+        .command("tenants:run projects:report --skip-tenant acme")
+        .await
+        .assert_successful()
+        .output()
+        .to_owned();
+    assert!(!output.contains("acme"), "{output}");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn tenants_run_carries_on_past_a_tenant_that_fails_and_reports_it(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    common::tenant("acme").await?;
+    common::tenant("globex").await?;
+
+    let run = app
+        .command("tenants:run projects:report -- --fail-for acme")
+        .await;
+    run.assert_exit_code(1)
+        .assert_error_output_contains("acme: exited with 3.")
+        .assert_error_output_contains("globex: done.");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn tenants_run_refuses_commands_it_wasnt_given_and_arguments_they_dont_take(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    common::tenant("acme").await?;
+
+    // Only a command registered for it: `migrate:fresh` run for each tenant would be a disaster.
+    app.command("tenants:run migrate:fresh")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("tenant_command");
+    // Arguments are checked before the command runs for anyone.
+    app.command("tenants:run projects:report -- --no-such-option")
+        .await
+        .assert_exit_code(1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_command_that_runs_until_stopped_cant_be_run_for_each_tenant() -> laravel::Result<()> {
+    let app = common::create_from(common::configure_providing(
+        common::bare_provider().tenant_command::<common::projects_watch>(),
+    ));
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("runs until it's stopped"),
+        "{error:#}"
+    );
 
     Ok(())
 }

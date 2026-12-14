@@ -85,7 +85,32 @@ pub(crate) async fn sweep_server(server: &Connection, configured: &str) -> Resul
         if is_stale(&name, configured) {
             let name = name.replace(quote, &format!("{quote}{quote}"));
             let sql = format!("DROP DATABASE IF EXISTS {quote}{name}{quote}{force}");
-            server.query(AssertSqlSafe(sql)).statement().await?;
+            // One that another account made, which this one may not drop, is left for that
+            // account's next run: a server left untidy is no reason to fail a test.
+            let _ = server.query(AssertSqlSafe(sql)).statement().await;
+        }
+    }
+
+    // The roles that `TENANCY_DATABASE_USERS` and `TENANCY_SCHEMA_ROLES` made for them. A role
+    // that still owns something in a database that's left is kept, as is one this account may not
+    // drop.
+    if quote == '"' {
+        for row in server
+            .query("SELECT rolname FROM pg_roles")
+            .select()
+            .await?
+            .iter()
+        {
+            let name: String = row.try_get(0)?;
+            if is_stale(&name, configured) {
+                let name = name.replace('"', "\"\"");
+                for sql in [
+                    format!("DROP OWNED BY \"{name}\""),
+                    format!("DROP ROLE IF EXISTS \"{name}\""),
+                ] {
+                    let _ = server.query(AssertSqlSafe(sql)).statement().await;
+                }
+            }
         }
     }
 

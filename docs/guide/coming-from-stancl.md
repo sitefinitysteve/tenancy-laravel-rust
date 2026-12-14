@@ -51,6 +51,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | Scout integration | Default `database` search engine, which [queries tenant tables directly](/guide/search) |
 | `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) route handler |
 | `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
+| `PermissionControlledPostgreSQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL 15+ |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
 | `SyncMaster`, `Syncable` | [`impl tenancy::Synced`](/guide/syncing) on the central model and optional [`Hooks` guards](/guide/syncing#guarding-the-copy-model) on `TenantModel` |
@@ -85,8 +86,12 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `BelongsToTenant` | `tenancy::rows::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` and `TENANCY_SCHEMA_USERS` | Environment variables instead of a manager class. With roles alone, connections switch to the tenant's role with `SET ROLE`; add users to sign in as it, as stancl does |
 | `PermissionControlledMySQLDatabaseManager` | `TENANCY_DATABASE_USERS` | Same pattern for MySQL |
+| `PermissionControlledPostgreSQLDatabaseManager` | `TENANCY_DATABASE_USERS` | The same setting on PostgreSQL 15+: each tenant's database gets a login role of its own, with a password derived from `APP_KEY` |
 | `putDownForMaintenance()`, `createPending()` | `MaintenanceMode`, `HasPending` | Opt-in traits on your model, enabled on `TenancyServiceProvider`, matching Laravel Rust's opt-in model traits |
-| `UserImpersonation::makeResponse` | `tenancy::impersonation::redeem` | Returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself |
+| `UserImpersonation::makeResponse` | `tenancy::impersonation::sign_in::<User>`, or `redeem` | `sign_in` is a ready-made route handler; `redeem` returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself |
+| `Events\DatabaseCreated`, `DatabaseMigrated`, `DatabaseDeleted` | `tenancy::events::DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | Generic over your tenant model, dispatched after the work in the central context. No job pipelines: call `create_database()` yourself |
+| `TenantMaintenanceModeEnabled`, `...Disabled` | `MaintenanceModeEnabled`, `MaintenanceModeDisabled` | Dispatched by `tenants:down` and `tenants:up` |
+| `tenants:run` | `tenants:run` with `.tenant_command::<..>()` | Runs only commands you register on the provider, since Laravel Rust has no way to run a command by name |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
 | `--tenants=` | `--tenant` (repeatable) | One tenant per flag, matching Laravel Rust CLI conventions |
 | `$centralUser->tenants()` | `user.attached_tenants()` | An app-declared `#[belongs_to_many] tenants` would shadow a trait method named `tenants` |
@@ -115,7 +120,14 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 
 - Single-database tenancy on MySQL and SQLite: requires global model scopes, which Laravel Rust does not have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) handle this at the database layer.
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
-- `tenants:run`: Laravel Rust starts every console command in its own central context, so one command cannot re-dispatch another command inside a tenant scope. [Write a custom command](/guide/commands#writing-a-command-of-your-own) that flattens `tenancy::console::Tenants` for `--tenant` / `--skip-tenant` and calls `tenant.run(..)` instead.
+- `tenants:run` for any command: only commands you [register](/guide/commands#tenants-run) can be run for each tenant, since Laravel Rust can't run a command by its name.
+- Job pipelines behind the events: listeners run where the event is dispatched, so dispatch a job from one.
+- Queued event listeners: a package's events are dispatched in the central context and can't be queued yet.
+- Mail settings for each tenant: keep a sender address in [tenant settings](/guide/tenants#settings) and set it on each message yourself.
+- Backups and restore: Laravel Rust 0.3 gives a package no database dump that includes data.
+- Stopping an impersonation without logging out: an admin who [impersonates](/guide/impersonation) a user stays signed in as them until they log out.
+- Closing tenants with [shared tables](/guide/isolation-modes#shared-tables): a closed tenant's key would be free before its rows were deleted, so `.closing_tenants` is refused with `TENANCY_ISOLATION=rows`.
+- A cache store that prefixes every key for you: Laravel Rust's `cache::memo()` keys aren't prefixed by the store, so a memo read on both sides of identification would cross from central to tenant. Use `tenancy::cache::key`.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
 - Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.3 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

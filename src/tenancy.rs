@@ -101,6 +101,10 @@ pub struct Tenancy {
     pub(crate) synced: Vec<crate::sync::Resource>,
     /// The tenant connections' copy tables found to have a unique index on their link column.
     pub(crate) linked: Mutex<std::collections::HashSet<String>>,
+    /// The application's commands `tenants:run` may run, from `TenancyServiceProvider::tenant_command`.
+    pub(crate) tenant_commands: Vec<crate::run::TenantCommand>,
+    /// Whether tenants have settings, from `TenancyServiceProvider::settings`.
+    pub(crate) settings: bool,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -146,6 +150,8 @@ impl Tenancy {
             role_checked: OnceLock::new(),
             synced: Vec::new(),
             linked: Mutex::default(),
+            tenant_commands: Vec::new(),
+            settings: false,
         }
     }
 
@@ -633,28 +639,32 @@ impl Tenancy {
         }
     }
 
-    /// With `TENANCY_DATABASE_USERS`, the MySQL user that the tenant's database `database`, on the
-    /// server at `url`, is reached as, and its password. `None` without the setting.
+    /// With `TENANCY_DATABASE_USERS`, the MySQL user or PostgreSQL role that the tenant's database
+    /// `database`, on the server at `url`, is reached as, and its password. `None` without the
+    /// setting. `id` is the tenant's primary key.
     ///
-    /// The user is named after the database. Its password is a signature of that name under
-    /// `APP_KEY`, so it's the same every time it's worked out, and nothing has to store it.
+    /// The user is named after the database. Its password is a signature under `APP_KEY`, so it's
+    /// the same every time it's worked out, and nothing has to store it. A PostgreSQL role's is a
+    /// signature of the tenant's primary key too, so a later tenant given the key gets another.
     ///
     /// # Errors
     ///
-    /// Returns an error for a server that isn't MySQL or MariaDB, a name longer than a MySQL user
-    /// name may be, or an application without `APP_KEY`.
+    /// Returns an error for a server that isn't MySQL, MariaDB, or PostgreSQL, a name longer than
+    /// a user name may be, or an application without `APP_KEY`.
     pub(crate) fn database_user(
         &self,
         url: &str,
         database: &str,
+        id: &str,
     ) -> Result<Option<(String, String)>> {
         if !self.config.database_users {
             return Ok(None);
         }
-        if !(url.starts_with("mysql:") || url.starts_with("mariadb:")) {
+        let postgres = url.starts_with("postgres:") || url.starts_with("postgresql:");
+        if !(postgres || url.starts_with("mysql:") || url.starts_with("mariadb:")) {
             return Err(laravel::Error::msg(format!(
-                "`TENANCY_DATABASE_USERS` gives each tenant a MySQL or MariaDB user of its own, and \
-                     the database `{database}` is on another kind of server"
+                "`TENANCY_DATABASE_USERS` gives each tenant a MySQL, MariaDB, or PostgreSQL user of \
+                     its own, and the database `{database}` is on another kind of server"
             )));
         }
         // The package resets the password of the user it names, and drops it with the database, so
@@ -664,8 +674,8 @@ impl Tenancy {
         let prefix = &self.config.database_prefix;
         if prefix.is_empty() {
             return Err(laravel::Error::msg(
-                "`TENANCY_DATABASE_USERS` names each tenant's MySQL user after its database, so it needs a \
-                 `TENANCY_DATABASE_PREFIX` to keep those users apart from every other account",
+                "`TENANCY_DATABASE_USERS` names each tenant's MySQL user or PostgreSQL role after its database, so it \
+                 needs a `TENANCY_DATABASE_PREFIX` to keep those apart from every other account",
             ));
         }
         let signed_in = [url, self.central_url()?].map(user_of);
@@ -675,10 +685,25 @@ impl Tenancy {
                 || signed_in.contains(&Some(database)))
         {
             return Err(laravel::Error::msg(format!(
-                "`{database}` can't name a tenant's MySQL user: with `TENANCY_DATABASE_USERS`, a tenant's \
+                "`{database}` can't name a tenant's MySQL user or PostgreSQL role: with `TENANCY_DATABASE_USERS`, a tenant's \
                      database starts with `TENANCY_DATABASE_PREFIX` (`{prefix}`), and isn't an account \
                      your application signs in as"
             )));
+        }
+        if postgres {
+            // PostgreSQL's limit on the length of a name, which a tenant's database already keeps to.
+            if database.len() > 63 {
+                return Err(laravel::Error::msg(format!(
+                    "`{database}` is too long to name a PostgreSQL role, which has 63 characters at most"
+                )));
+            }
+            let password = derived_password(
+                "TENANCY_DATABASE_USERS",
+                b"tenancy database role:",
+                &[database, id],
+            )?;
+
+            return Ok(Some((database.to_owned(), password)));
         }
         // MySQL's limit on the length of a user name.
         if database.len() > 32 {
@@ -781,10 +806,11 @@ impl Tenancy {
                         "`{database}` is the central database, so it can't be a tenant's too"
                     )));
                 }
-                let url = match self.database_user(self.server_url(tenant)?, &database)? {
-                    Some((user, password)) => with_credentials(&url, &user, &password)?,
-                    None => url,
-                };
+                let url =
+                    match self.database_user(self.server_url(tenant)?, &database, &tenant.id)? {
+                        Some((user, password)) => with_credentials(&url, &user, &password)?,
+                        None => url,
+                    };
                 config.source = Source::Url(url);
 
                 Ok(config)
@@ -1233,7 +1259,10 @@ impl Tenancy {
             // apart there.
             return Ok(());
         }
-        self.refuse_central(tenant, database, pool.as_ref()).await
+        self.refuse_central(tenant, database, pool.as_ref()).await?;
+        // Last, once the database is known not to be the central one: it has to say it's this
+        // tenant's, and not a database a deleted tenant with the key left behind.
+        self.confirm(tenant, database, pool.as_ref()).await
     }
 
     /// Refuses a tenant whose database has a table, or a view, with your tenants table's name:
@@ -1256,7 +1285,10 @@ impl Tenancy {
         let found = if let Some(pool) = pool {
             // In a context of its own, so the check never joins a transaction the caller has
             // open on the tenant's connection.
-            let check = self.has_tenants_table(pool, isolation, database);
+            let check = crate::scope::inspecting(
+                pool.name(),
+                self.has_tenants_table(pool, isolation, database),
+            );
             match Context::current() {
                 Some(context) => Box::pin(framework::fresh(&context).scope(check)).await,
                 None => check.await,

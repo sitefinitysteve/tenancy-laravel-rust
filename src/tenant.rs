@@ -7,7 +7,9 @@ use std::sync::Arc;
 use laravel::Result;
 use laravel::db::Value;
 use laravel::model::{Column, IntoEager, Model, ModelList};
+use laravel::time::Timestamp;
 
+use crate::events::{Announce, Happened};
 use crate::tenancy::Tenancy;
 use crate::{framework, scope};
 
@@ -393,8 +395,7 @@ pub trait TenantOperations: Tenantable {
         async move {
             let tenancy = Tenancy::resolve().await;
             tenancy.refuse_reserved(&tenant.key)?;
-            tenancy.create_database(&tenant).await?;
-            tenancy.migrate(&tenant, |_| {}).await?;
+            tenancy.build(&tenant).await?;
 
             Ok(())
         }
@@ -421,6 +422,16 @@ pub trait TenantOperations: Tenantable {
         let tenant = Entry::of(self);
 
         async move { Tenancy::resolve().await.drop_database(&tenant).await }
+    }
+
+    /// The tenant's own [settings](crate::settings), which you can read and write from anywhere,
+    /// without running as the tenant:
+    ///
+    /// ```ignore
+    /// acme.settings().put("plan", "pro").await?;
+    /// ```
+    fn settings(&self) -> crate::settings::Settings {
+        crate::settings::Settings::of(Some(framework::key_text(self)))
     }
 
     /// Returns the URL of `path` on the tenant's domain: its [own](Tenantable::domain), or its
@@ -484,6 +495,56 @@ pub trait TenantOperations: Tenantable {
         }
     }
 
+    /// Closes the tenant once `after` has passed: `tenants:prune` then deletes its row and drops
+    /// its database. Until then it works as before, and [`reopen`](Self::reopen) keeps it.
+    ///
+    /// ```ignore
+    /// use laravel::time::ToSpan;
+    ///
+    /// let closes_at = tenant.close_in(30.days()).await?;
+    /// ```
+    ///
+    /// Closing a tenant that's already closing moves the time. It returns when the tenant
+    /// closes, to the second, and sets it on the model too.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn on
+    /// [`closing_tenants`](crate::TenancyServiceProvider::closing_tenants), when `after` is
+    /// negative, when the tenant was deleted, as by `tenants:prune`, and when the row can't be
+    /// written.
+    fn close_in(
+        &mut self,
+        after: laravel::time::Span,
+    ) -> impl Future<Output = Result<Timestamp>> + Send {
+        async move {
+            let at = crate::closing::when(after)?;
+            crate::closing::close_at(self, at).await?;
+
+            Ok(at)
+        }
+    }
+
+    /// Stops the tenant from closing, and returns whether it was closing.
+    ///
+    /// ```ignore
+    /// if !tenant.reopen().await? {
+    ///     // It wasn't closing, or `tenants:prune` got to it first.
+    /// }
+    /// ```
+    ///
+    /// It waits for a `tenants:prune` that's deleting the tenant at that moment, and then
+    /// returns `false`: the tenant is gone.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn on
+    /// [`closing_tenants`](crate::TenancyServiceProvider::closing_tenants), and when the row
+    /// can't be written.
+    fn reopen(&mut self) -> impl Future<Output = Result<bool>> + Send {
+        crate::closing::reopen(self)
+    }
+
     /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
     /// Only a tenant whose database is fully built is handed out.
     ///
@@ -537,8 +598,15 @@ impl<T: Tenantable> TenantOperations for T {}
 
 /// The error for a command or method that needs an ability the provider hasn't turned on.
 pub(crate) fn not_turned_on(method: &str, used_by: &str) -> laravel::Error {
+    // A method that takes an argument is named with an example of one.
+    let call = if method.contains('(') {
+        method.to_owned()
+    } else {
+        format!("{method}()")
+    };
+
     laravel::Error::msg(format!(
-        "add `.{method}()` to `TenancyServiceProvider` to use `{used_by}`"
+        "add `.{call}` to `TenancyServiceProvider` to use `{used_by}`"
     ))
 }
 
@@ -653,8 +721,16 @@ pub(crate) struct Catalog {
     pub maintain: Option<fn(String, bool) -> Boxed<()>>,
     /// The pool of pending tenants, when the provider turns it on.
     pub pending: Option<Pending>,
+    /// Closing tenants, when the provider turns them on.
+    pub closing: Option<crate::closing::Closing>,
+    /// The column of the application's model that holds when a tenant closes, as a
+    /// [`ClosesAt`](crate::closing::ClosesAt).
+    pub closes_at: Option<Arc<dyn Any + Send + Sync>>,
     /// Deletes the row of the tenant with the key.
     pub delete: fn(String) -> Boxed<()>,
+    /// Reads the tenant whose primary key, as text, is the one given, ready to have an event
+    /// dispatched about it.
+    pub announcer: fn(String) -> Boxed<Option<Announce>>,
     /// The URL of the path given on the current tenant's domain, or `None` when the tenant the
     /// current work runs as can't be found.
     pub url: fn(String) -> Boxed<Option<String>>,
@@ -676,6 +752,7 @@ pub(crate) struct Abilities<T> {
     pub pending: Option<fn(&T) -> bool>,
     pub maintain: Option<fn(String, bool) -> Boxed<()>>,
     pub pool: Option<Pending>,
+    pub closes_at: Option<crate::closing::ClosesAt<T>>,
     pub find_with: Option<Load<T>>,
 }
 
@@ -686,6 +763,7 @@ impl<T> Default for Abilities<T> {
             pending: None,
             maintain: None,
             pool: None,
+            closes_at: None,
             find_with: None,
         }
     }
@@ -698,6 +776,7 @@ impl<T> Clone for Abilities<T> {
             pending: self.pending,
             maintain: self.maintain,
             pool: self.pool,
+            closes_at: self.closes_at,
             find_with: self.find_with.clone(),
         }
     }
@@ -804,7 +883,8 @@ async fn maintain<T: MaintenanceMode>(key: String, down: bool) -> Result<()> {
         )));
     }
 
-    Ok(())
+    let happened = if down { Happened::Down } else { Happened::Up };
+    crate::events::dispatch(tenant, happened).await
 }
 
 impl Catalog {
@@ -849,6 +929,12 @@ impl Catalog {
             }),
             maintain: abilities.maintain,
             pending: abilities.pool,
+            closing: abilities
+                .closes_at
+                .map(|_| crate::closing::Closing::of::<T>()),
+            closes_at: abilities
+                .closes_at
+                .map(|column| Arc::new(column) as Arc<dyn Any + Send + Sync>),
             delete: |key| {
                 Box::pin(async move {
                     let tenant = find::<T>(key.clone()).await?.ok_or_else(|| {
@@ -856,6 +942,16 @@ impl Catalog {
                     })?;
 
                     scope::central(framework::delete(tenant)).await
+                })
+            },
+            announcer: |id| {
+                Box::pin(async move {
+                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+                        return Ok(None);
+                    };
+                    let tenant = scope::central(framework::find::<T>(key)).await?;
+
+                    Ok(tenant.map(crate::events::announce))
                 })
             },
             url: |path| {

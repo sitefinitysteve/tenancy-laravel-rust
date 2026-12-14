@@ -1,5 +1,59 @@
 # Upgrading
 
+## To 0.17 from 0.16
+
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-17-from-0-16) for a prompt you can paste into it.
+
+### Record whose each database is
+
+**Impact:** High.
+
+Each tenant's database now records which tenant it belongs to, and a tenant whose database doesn't say runs nowhere: `run`, `tenants:migrate`, and `drop_database()` refuse it with an error naming `tenants:adopt`. Databases made by earlier versions don't say yet. After you deploy 0.17, and before tenants take traffic, run:
+
+```shell
+laravel tenants:adopt --force
+```
+
+It records each tenant's existing database as its own. Run it only once you're sure each tenant's database is really its own: one that a deleted tenant left behind under the same key would be adopted too. See [Whose database it is](/guide/tenants#whose-database-it-is). New tenants need nothing: `create_database()` records it.
+
+### A role for each tenant on PostgreSQL
+
+**Impact:** Low.
+
+`TENANCY_DATABASE_USERS` now works on PostgreSQL 15 or later too, with `database` isolation: each tenant's connection signs in as a role of its own. It's off by default. An application that turned it on with PostgreSQL in 0.16 failed to boot; it now boots. Before you turn it on, check that your application's role owns each tenant's database, and that no role but yours may create in the `public` schema of your central database: `create_database()` refuses otherwise. See [A role for each tenant on PostgreSQL](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql).
+
+### Tenant connections kept from a tenant's work
+
+**Impact:** Low.
+
+A query on a tenant's connection that doesn't come from that tenant's work is now refused with an error: a connection handle or model kept from one tenant's request and used by another, by central work, or by a raw `tokio::spawn` task. Run that work as the tenant with `run`. See [How tenants are kept apart](/guide/isolation).
+
+The application also refuses to boot if one of your own database connections has a name that starts with `tenant_` and contains `#`, the names the package gives tenants' connections. Rename it.
+
+### SQLite `ATTACH` on a tenant's connection
+
+**Impact:** Low.
+
+On SQLite, a tenant's connection now refuses `ATTACH`, `DETACH`, and `VACUUM INTO`, which reach other database files. If tenant work attached another file on purpose, read that data through its own connection instead. See [How tenants are kept apart](/guide/isolation).
+
+### Impersonation redirects and stored tokens
+
+**Impact:** Low.
+
+An impersonation token now only sends its bearer to a path on the tenant's domain. `token(&tenant, user_id, "https://...")`, or a path that starts with `//`, now returns an error: pass a path such as `/dashboard`. The tokens table now keeps a hash of each token instead of the token, with no change to the table. Tokens made before you deploy, which live a minute, stop working. See [User impersonation](/guide/impersonation).
+
+### The `_tenant` query parameter
+
+**Impact:** Low.
+
+[Signed URLs for one tenant](/guide/files-and-urls#signed-urls-for-one-tenant) name their tenant in a `_tenant` query parameter. A request to a tenant that carries `_tenant` naming any other tenant now gets a `403`. So does a request on a central domain that carries `_tenant` and reaches no tenant: a route that identifies tenants by header, or any central route that doesn't identify one by path. If your own URLs use a parameter called `_tenant`, rename it. The application refuses to boot when `APP_SIGNED_URL_IGNORE` lists `_tenant`.
+
+### New commands
+
+**Impact:** Low.
+
+The package now registers `tenants:run`, `tenants:check`, `tenants:close`, `tenants:reopen`, and `tenants:prune`. If your application has commands with those names, rename yours. `tenants:prune` is only scheduled when you turn on [closing tenants](/guide/tenants#closing-tenants).
+
 ## To 0.16 from 0.15
 
 0.16 adds settings you turn on when you want them, and needs no changes to most applications.
@@ -28,7 +82,7 @@ To name impersonators, a tokens table made with `table!` before 0.16 needs an `i
 
 ## To 0.15 from 0.14
 
-Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent) for a prompt you can paste into it.
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-15-from-0-14) for a prompt you can paste into it.
 
 ### Laravel Rust 0.3
 

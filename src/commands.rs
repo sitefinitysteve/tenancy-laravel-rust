@@ -96,12 +96,23 @@ fn migrated(ran: usize) -> String {
 /// Run the tenant migrations that haven't run yet, for every tenant or the ones you name.
 ///
 /// A tenant whose database doesn't exist yet gets one first.
+///
+/// Roll a risky migration out in stages with `--first` and `--chunk`: `--first acme` migrates
+/// `acme` before anyone else, and `--chunk 50` migrates the rest 50 at a time. The rollout stops at
+/// the first stage that has a failure, and the tenants after it are left as they were.
 #[command("tenants:migrate")]
 pub async fn migrate(
     #[command(flatten)] tenants: Tenants,
     /// How many tenants to migrate at the same time.
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
+    /// Migrate this tenant before the rest, and stop if it fails. Repeat the option to name
+    /// several.
+    #[arg(long = "first", value_name = "KEY")]
+    first: Vec<String>,
+    /// Migrate the rest this many at a time, and stop after the first group that has a failure.
+    #[arg(long, value_name = "COUNT", value_parser = clap::value_parser!(u32).range(1..))]
+    chunk: Option<u32>,
     /// Seed each tenant's database afterwards, with the default seeder.
     #[arg(long)]
     seed: bool,
@@ -118,27 +129,102 @@ pub async fn migrate(
     let seeder = (seed || seeder.is_some())
         .then(|| crate::framework::find_seeder(&seeders, seeder.as_deref()))
         .transpose()?;
+    let mut rest = tenants.entries(&tenancy).await?;
+    // Each tenant named with `--first` must be one this run migrates: a typo would otherwise
+    // send the migration to everyone without the tenant meant to try it first.
+    let mut stages = Vec::new();
+    for key in &first {
+        if stages
+            .iter()
+            .flatten()
+            .any(|tenant: &Entry| tenant.key == *key)
+        {
+            continue;
+        }
+        let Some(at) = rest.iter().position(|tenant| tenant.key == *key) else {
+            return Err(laravel::abort_with(
+                404,
+                format!("there's no tenant `{key}` among the tenants this run migrates"),
+            ));
+        };
+        stages.push(vec![rest.remove(at)]);
+    }
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+    match chunk {
+        Some(size) => stages.extend(rest.chunks(size as usize).map(<[Entry]>::to_vec)),
+        None if !rest.is_empty() => stages.push(rest),
+        None => {}
+    }
+
+    let mut outcomes = Vec::new();
+    let mut stages = stages.into_iter();
+    for stage in stages.by_ref() {
+        // One tenant's failure doesn't stop the others in its stage, so each tenant's outcome is
+        // collected.
+        let done = task::map(stage, concurrency.max(1), async |tenant| {
+            let outcome = async {
+                let ran = tenancy.build(&tenant).await?;
+                if let Some(seeder) = seeder {
+                    tenancy.seed(&tenant, seeder).await?;
+                }
+
+                Ok(migrated(ran))
+            }
+            .await;
+
+            Ok::<_, laravel::Error>((tenant.key, outcome))
+        })
+        .await?;
+        let failed = done.iter().any(|(_, outcome)| outcome.is_err());
+        outcomes.extend(done);
+        if failed {
+            break;
+        }
+    }
+    let skipped: Vec<String> = stages.flatten().map(|tenant| tenant.key).collect();
+    let code = report(outcomes, console);
+    if !skipped.is_empty() {
+        console.warn(format!(
+            "The rollout stopped, so these tenants weren't migrated: {}",
+            skipped.join(", ")
+        ));
+    }
+
+    Ok(code)
+}
+
+/// Record that each tenant's existing database is its own, once, after upgrading to a version of
+/// the package that records it.
+///
+/// A tenant runs only on a database that says it's the tenant's. Databases made before the
+/// package recorded it say nothing, so each is adopted here. Only adopt databases you know are
+/// their tenants': one a deleted tenant left behind under the same name would be adopted too.
+#[command("tenants:adopt")]
+pub async fn adopt(
+    #[command(flatten)] tenants: Tenants,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
     if !confirmed(force, console).await? {
         return Ok(1);
     }
     let tenants = tenants.entries(&tenancy).await?;
-
-    // One tenant's failure doesn't stop the others, so each tenant's outcome is collected.
-    let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
-        let outcome = async {
-            tenancy.create_database(&tenant).await?;
-            let ran = tenancy.migrate(&tenant, |_| {}).await?;
-            if let Some(seeder) = seeder {
-                tenancy.seed(&tenant, seeder).await?;
+    let mut outcomes = Vec::new();
+    for tenant in tenants {
+        let outcome = tenancy.adopt(&tenant).await.map(|adopted| {
+            if adopted {
+                "adopted its database.".to_owned()
+            } else {
+                "its database was its own already.".to_owned()
             }
-
-            Ok(migrated(ran))
-        }
-        .await;
-
-        Ok::<_, laravel::Error>((tenant.key, outcome))
-    })
-    .await?;
+        });
+        outcomes.push((tenant.key, outcome));
+    }
 
     Ok(report(outcomes, console))
 }
@@ -174,8 +260,7 @@ pub async fn fresh(
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
         let outcome = async {
             tenancy.drop_database(&tenant).await?;
-            tenancy.create_database(&tenant).await?;
-            let ran = tenancy.migrate(&tenant, |_| {}).await?;
+            let ran = tenancy.build(&tenant).await?;
             // The rebuilt database lost the tenant's synced copies, which its attachments still
             // say it has.
             if !tenancy.synced.is_empty() {
@@ -383,8 +468,7 @@ pub async fn pending_create(
         }
         let outcome = async {
             tenancy.refuse_reserved(&tenant.key)?;
-            tenancy.create_database(&tenant).await?;
-            let ran = tenancy.migrate(&tenant, |_| {}).await?;
+            let ran = tenancy.build(&tenant).await?;
 
             Ok::<_, laravel::Error>(format!("created, {}", migrated(ran)))
         }
@@ -393,9 +477,24 @@ pub async fn pending_create(
         // removed. `pull_pending` never hands out one that isn't built in the meantime.
         let outcome = match outcome {
             Err(error) => {
-                let _ = tenancy.drop_database(&tenant).await;
-                let _ = (tenancy.catalog.delete)(tenant.key.clone()).await;
-                Err(error.context("the tenant couldn't be built, so it was removed"))
+                // Claimed first, as `tenants:pending-clear` claims it: a listener may have failed
+                // after the database was built, and a sign-up may have been given the tenant
+                // since. That customer's tenant is never deleted under them.
+                match (pool.claim)(tenant.key.clone()).await {
+                    Ok(true) => {
+                        // Quietly: no listener was told the database was ready. The row goes
+                        // first, as the claimed tenant is no longer pending.
+                        let _ = (tenancy.catalog.delete)(tenant.key.clone()).await;
+                        let _ = tenancy.drop_database_then(&tenant, None).await;
+                        Err(error.context("the tenant couldn't be built, so it was removed"))
+                    }
+                    Ok(false) => Err(error.context(
+                        "the tenant couldn't be built, but it was given out since, so it was kept",
+                    )),
+                    Err(claim) => Err(error.context(format!(
+                        "the tenant couldn't be built, and couldn't be claimed to be removed: {claim}"
+                    ))),
+                }
             }
             built => built,
         };
@@ -436,15 +535,20 @@ pub async fn pending_clear(
             if !(pool.claim)(tenant.key.clone()).await? {
                 return Ok("claimed since, so kept.".to_owned());
             }
+            // Read before its row goes, so `DatabaseDropped` still carries it.
+            let announce = tenancy.drop_announcer(&tenant).await?;
             // The row goes first. Claimed, the tenant is no longer pending, and would take
             // requests for as long as its row outlived its database.
             (tenancy.catalog.delete)(tenant.key.clone()).await?;
-            tenancy.drop_database(&tenant).await.map_err(|error| {
-                error.context(format!(
-                    "`{}` was deleted, but its database is still there",
-                    tenant.key
-                ))
-            })?;
+            tenancy
+                .drop_database_then(&tenant, announce)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "`{}` was deleted, but its database is still there",
+                        tenant.key
+                    ))
+                })?;
 
             Ok("deleted.".to_owned())
         }
@@ -453,6 +557,254 @@ pub async fn pending_clear(
     }
 
     Ok(report(outcomes, console))
+}
+
+/// Delete the tenants whose closing time has come, with their databases.
+///
+/// Turn closing tenants on with `.closing_tenants(Tenant::closes_at)` on
+/// `TenancyServiceProvider`, which also schedules this command hourly.
+#[command("tenants:prune")]
+pub async fn prune(
+    /// List the tenants that would be deleted, and delete nothing.
+    #[arg(long)]
+    dry_run: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let closing = tenancy
+        .catalog
+        .closing
+        .ok_or_else(|| not_turned_on("closing_tenants(Tenant::closes_at)", "tenants:prune"))?;
+    let now = laravel::now().timestamp();
+    let due = (closing.due)(now).await?;
+    if due.is_empty() {
+        console.info("No tenant is due to close.");
+
+        return Ok(0);
+    }
+    if dry_run {
+        for (tenant, at) in &due {
+            console.line(format!(
+                "{} closed at {at}, and would be deleted.",
+                tenant.key
+            ));
+        }
+
+        return Ok(0);
+    }
+
+    let mut outcomes = Vec::new();
+    for (tenant, _) in due {
+        let outcome = async {
+            // Read before its row goes, so `DatabaseDropped` still carries it.
+            let announce = tenancy.drop_announcer(&tenant).await?;
+            // The row is deleted only if the tenant is still due, so one reopened since the list
+            // was read is kept. And it goes first: a tenant whose database outlived its row is
+            // nobody's, while one whose row outlived its database would still take requests.
+            if !(closing.delete_if_due)(tenant.id.clone(), now).await? {
+                return Ok("no longer due: reopened, moved or deleted since.".to_owned());
+            }
+            tenancy
+                .drop_database_then(&tenant, announce)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "`{}` was deleted, but its database is still there",
+                        tenant.key
+                    ))
+                })?;
+
+            Ok("deleted.".to_owned())
+        }
+        .await;
+        outcomes.push((tenant.key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Close tenants after a while: `tenants:prune` deletes them, with their databases, once it has
+/// passed.
+#[command("tenants:close")]
+pub async fn close(
+    /// The key of a tenant to close. Repeat it for more.
+    #[arg(long = "tenant", value_name = "KEY", required = true)]
+    keys: Vec<String>,
+    /// How long until they close, such as `30d` or `12h`.
+    #[arg(long = "in", value_name = "SPAN")]
+    after: laravel::time::Span,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let closing = tenancy
+        .catalog
+        .closing
+        .ok_or_else(|| not_turned_on("closing_tenants(Tenant::closes_at)", "tenants:close"))?;
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+    let at = crate::closing::when(after)?;
+
+    let mut outcomes = Vec::new();
+    for key in keys {
+        let outcome = match (closing.close)(key.clone(), at).await {
+            Ok(true) => Ok(format!("closes at {at}.")),
+            Ok(false) => Err(laravel::abort_with(
+                404,
+                format!("there's no tenant `{key}`"),
+            )),
+            Err(error) => Err(error),
+        };
+        outcomes.push((key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Keep tenants that were closing.
+#[command("tenants:reopen")]
+pub async fn reopen(
+    /// The key of a tenant to reopen. Repeat it for more.
+    #[arg(long = "tenant", value_name = "KEY", required = true)]
+    keys: Vec<String>,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let closing = tenancy
+        .catalog
+        .closing
+        .ok_or_else(|| not_turned_on("closing_tenants(Tenant::closes_at)", "tenants:reopen"))?;
+
+    let mut outcomes = Vec::new();
+    for key in keys {
+        let outcome = (closing.reopen)(key.clone()).await.map(|reopened| {
+            if reopened {
+                "reopened."
+            } else {
+                "wasn't closing."
+            }
+            .to_owned()
+        });
+        outcomes.push((key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Run one of your commands once for each tenant, as that tenant, one tenant after another.
+///
+/// Register the command with `.tenant_command::<..>()` on `TenancyServiceProvider` first. Pass
+/// its own arguments after `--`: `laravel tenants:run digest:send --tenant acme -- --dry-run`.
+#[command("tenants:run")]
+pub async fn run(
+    /// The command to run, as it's named.
+    #[arg(value_name = "COMMAND")]
+    command: String,
+    #[command(flatten)] tenants: Tenants,
+    /// The command's own arguments and options, after `--`.
+    #[arg(last = true, value_name = "ARGS")]
+    args: Vec<String>,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some(registered) = tenancy
+        .tenant_commands
+        .iter()
+        .find(|registered| registered.name == command)
+        .cloned()
+    else {
+        let names: Vec<&str> = tenancy
+            .tenant_commands
+            .iter()
+            .map(|registered| registered.name.as_str())
+            .collect();
+        let known = if names.is_empty() {
+            "none are registered".to_owned()
+        } else {
+            format!("those registered are {}", names.join(", "))
+        };
+        return Err(laravel::Error::msg(format!(
+            "`{command}` isn't a command `tenants:run` may run: register it with \
+             `.tenant_command::<..>()` on `TenancyServiceProvider` ({known})"
+        )));
+    };
+    let mut args = args;
+    args.insert(0, command.clone());
+    // Arguments the command doesn't take are refused before it runs for anyone.
+    (registered.check)(&args)?;
+    let tenants = tenants.entries(&tenancy).await?;
+
+    let mut outcomes = Vec::new();
+    for tenant in tenants {
+        console.info(format!("{}: running `{command}`", tenant.key));
+        let outcome = async {
+            let bound = tenancy.bound(&tenant).await?;
+            match crate::scope::enter(bound, (registered.run)(args.clone(), console)).await? {
+                0 => Ok("done.".to_owned()),
+                code => Err(laravel::Error::msg(format!("exited with {code}."))),
+            }
+        }
+        .await;
+        outcomes.push((tenant.key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Check your tenants and their databases for problems, without changing anything.
+///
+/// Exits with `1` when it finds a problem that lets one tenant reach another's data or keeps a
+/// tenant from working. Warnings don't change the exit code.
+#[command("tenants:check")]
+pub async fn check(
+    /// Print what was found as JSON, for scripts.
+    #[arg(long)]
+    json: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let report = tenancy.check().await;
+    let failed = report
+        .findings
+        .iter()
+        .any(|finding| finding.level == crate::check::Level::Fail);
+    if json {
+        let json = serde_json::json!({
+            "ok": !failed,
+            "tenants": report.tenants,
+            "findings": report.findings,
+        });
+        console.line(serde_json::to_string_pretty(&json)?);
+
+        return Ok(u8::from(failed));
+    }
+
+    for finding in &report.findings {
+        let line = match &finding.tenant {
+            Some(tenant) => format!("{tenant}: {} [{}]", finding.message, finding.code),
+            None => format!("{} [{}]", finding.message, finding.code),
+        };
+        match finding.level {
+            crate::check::Level::Fail => console.error(line),
+            crate::check::Level::Warn => console.warn(line),
+        }
+    }
+    if report.findings.is_empty() {
+        console.success(format!(
+            "Checked {} tenant(s): no problems found.",
+            report.tenants
+        ));
+    } else if !failed {
+        console.info(format!(
+            "Checked {} tenant(s): only warnings.",
+            report.tenants
+        ));
+    }
+
+    Ok(u8::from(failed))
 }
 
 /// Dump a tenant's database schema, so new tenants' databases are built from it.
