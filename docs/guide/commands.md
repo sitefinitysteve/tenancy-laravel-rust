@@ -125,6 +125,8 @@ Its own arguments go after `--`. They're checked once, before any tenant runs. E
 
 A command that runs until it's stopped, such as a queue worker, can't be registered: the application refuses to boot. So can't a name that starts with `tenants:`.
 
+A command marked [`isolated`](https://github.com/laravel/rust-framework/blob/0.x/docs/console.md#isolatable-commands) takes its lock once for each tenant, with the tenant in the lock's name. While a run is still going for `acme`, another `tenants:run` skips `acme` with Laravel's `The [reports:send] command is already running.` and runs the command for every other tenant. A skipped tenant counts as a success, unless the command's isolation gives another exit code. `tenants:run` refuses `--isolated` for an `isolatable` command, as an unknown option: mark the command `isolated` instead.
+
 ## `tenants:check`
 
 Checks your setup, your tenants and their databases for problems, and changes nothing:
@@ -143,6 +145,7 @@ It looks for:
 - with [`TENANCY_DATABASE_USERS`](/guide/isolation-modes) on PostgreSQL, a tenant's role that's allowed to connect to your central database. MySQL users and schema roles aren't checked, nor what a role could do once connected
 - with [shared tables](/guide/isolation-modes), a database role that bypasses row-level security
 - databases or schemas named like a tenant's that no tenant claims, such as one a deleted tenant left behind
+- settings or synced-record memberships under a primary key no tenant has, such as a deleted tenant's, or a ULID still in uppercase from before Laravel Rust 0.4 (a warning)
 
 A problem that could let one tenant reach another's data, or keeps a tenant from working, exits with `1`. A warning, such as pending migrations, a leftover database, or a role that may connect to central, doesn't change the exit code. Run it in CI or after a deploy. `--json` prints `{ "ok", "tenants", "findings" }`, with a `level`, `code`, `tenant` and `message` for each finding. Passwords in URLs are hidden.
 

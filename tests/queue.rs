@@ -390,3 +390,125 @@ async fn jobs_for_two_tenants_on_one_worker_each_link_to_their_own_tenant() -> l
     })
     .await
 }
+
+/// Records which tenant it ran as and for which product. Unique per product: `keyed` puts the
+/// tenant in its unique ID with `tenancy::cache::key`, as the queues guide says to.
+#[derive(Queueable)]
+pub struct Reindex {
+    product: i64,
+    keyed: bool,
+}
+
+#[job(unique_for = 1.hours())]
+impl Reindex {
+    fn unique_id(&self) -> String {
+        if self.keyed {
+            tenancy::cache::key(&self.product.to_string())
+        } else {
+            self.product.to_string()
+        }
+    }
+
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+        create!(Project {
+            name: format!("reindexed {} as {name}", self.product)
+        })
+        .await?;
+
+        Ok(())
+    }
+}
+
+/// Has each tenant dispatch `Reindex` for product 5, works the queue, and returns what each
+/// tenant has recorded.
+async fn reindex(
+    app: &Application,
+    tenants: [&common::Tenant; 2],
+    keyed: bool,
+) -> laravel::Result<(Vec<String>, Vec<String>)> {
+    for tenant in tenants {
+        tenant
+            .run(async { Reindex { product: 5, keyed }.dispatch().await.map(drop) })
+            .await?;
+    }
+    app.command("queue:work --stop-when-empty").await;
+
+    Ok((
+        tenants[0].run(names()).await?,
+        tenants[1].run(names()).await?,
+    ))
+}
+
+#[laravel::test]
+async fn a_unique_job_keyed_with_the_tenants_cache_key_runs_for_each_tenant() -> laravel::Result<()>
+{
+    // A store every tenant shares, as Redis is.
+    let app = common::configure_with([("QUEUE_CONNECTION", "database"), ("CACHE_STORE", "memory")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = [&tenant("acme").await?, &tenant("globex").await?];
+
+        let (acme, globex) = reindex(&app, tenants, true).await?;
+        assert_eq!(acme, ["reindexed 5 as acme"]);
+        assert_eq!(globex, ["reindexed 5 as globex"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_unique_job_not_keyed_with_the_tenant_is_dropped_for_another_tenant()
+-> laravel::Result<()> {
+    let app = common::configure_with([("QUEUE_CONNECTION", "database"), ("CACHE_STORE", "memory")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = [&tenant("acme").await?, &tenant("globex").await?];
+
+        // Laravel's lock is named after the job and its unique ID alone, so `acme`'s job holds
+        // it, and `globex`'s dispatch is ignored. This is why the guide says to key it.
+        let (acme, globex) = reindex(&app, tenants, false).await?;
+        assert_eq!(acme, ["reindexed 5 as acme"]);
+        assert!(globex.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenants_unique_job_lets_go_of_its_lock_when_locks_are_kept_centrally()
+-> laravel::Result<()> {
+    // The database store keeps a tenant's values in the tenant's database. A unique job's lock is
+    // taken there when the tenant dispatches it, but the worker lets go of it from the central
+    // context. With the store's locks on the central connection, both happen in one place.
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_LOCK_CONNECTION", "central"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = [&tenant("acme").await?, &tenant("globex").await?];
+
+        let (acme, globex) = reindex(&app, tenants, true).await?;
+        assert_eq!(acme, ["reindexed 5 as acme"]);
+        assert_eq!(globex, ["reindexed 5 as globex"]);
+
+        // The first jobs let go of their locks, so the next ones run too.
+        let (acme, globex) = reindex(&app, tenants, true).await?;
+        assert_eq!(acme, ["reindexed 5 as acme", "reindexed 5 as acme"]);
+        assert_eq!(globex, ["reindexed 5 as globex", "reindexed 5 as globex"]);
+
+        Ok(())
+    })
+    .await
+}

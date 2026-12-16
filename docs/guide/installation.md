@@ -3,8 +3,51 @@
 This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-This package supports every Laravel Rust `0.3` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.4` will need a new release of this package.
+This package supports every Laravel Rust `0.4` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.5` will need a new release of this package.
 :::
+
+## Set up with a coding agent
+
+To add tenancy to an application you already have, you can paste this prompt into your coding agent at the application's root instead of following the steps below by hand. It has the agent read this guide, ask you the choices only you can make, wire the package in, and prove with a test that two tenants can't see each other's data.
+
+```text
+Add multi-tenancy to this Laravel Rust application with the tenancy-laravel-rust crate. Follow these steps in order. Never run commands against production or staging databases, never edit secrets in .env files, and never print secrets or credentials.
+
+0. Read before you write.
+   Read https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation, https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation (what the package guarantees, and the list under "What's yours to do"), and the pages they link to for each step you take. Check the laravel-rust version in Cargo.toml: the package needs the Laravel Rust minor version named at the top of the installation guide. If the app is on another one, stop and tell the human. Use only APIs those pages and the installed crates' docs show; don't guess from Laravel PHP or stancl/tenancy.
+
+1. Ask the human, before changing anything:
+   - How tenants are kept apart: a database for each tenant (the default, and the only choice on SQLite or MySQL), a PostgreSQL schema for each tenant, or shared tables with row-level security (PostgreSQL). Link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes.
+   - How a request finds its tenant: subdomain (acme.example.com), path (/acme/...), or both. Link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification.
+   - Which existing tables belong to each tenant and which stay central (users, billing, and so on). Suggest a split from the models and migrations you find, and wait for their answer.
+
+2. Wire the package in, following the installation guide:
+   - Add `tenancy = { package = "tenancy-laravel-rust", version = "<the version the guide shows>" }` and run `cargo build`.
+   - Create the tenant model and its central migration, and give the tenant key's column a unique index.
+   - Register `TenancyServiceProvider` with the tenant migrations, and move the tables the human chose into database/migrations/tenant/.
+   - Set the TENANCY_* settings for the choices in step 1 in .env.example (not .env), with the names the docs give.
+
+3. Go through "What's yours to do" on the isolation page, item by item, against this codebase:
+   - Jobs that touch tenant data get `TenantAware` and take IDs, not models.
+   - Cache, Redis, file paths, and broadcast channels on shared stores get the tenant in the name (`tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, `tenancy::broadcast::channel`).
+   - Unique jobs and login throttles get the tenant in their keys.
+   - Routes that use a header to find the tenant are authorized for it.
+   For each item, change the code or say why it doesn't apply.
+
+4. Prove it with tests, following https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing:
+   - Create two tenants and write a row as each.
+   - Read as each, by request and with `tenant.run(..)`, and assert each sees only its own row.
+   - Assert the central database has none of those rows.
+   - Run a queued job as one tenant, and assert it wrote only to that tenant.
+   Run `cargo build`, `cargo clippy --all-targets`, and `cargo test`.
+
+5. Report back to the human:
+   - The choices from step 1.
+   - Each file changed.
+   - Each "What's yours to do" item, and what you did about it.
+   - The settings to add to .env in every environment, without values.
+   - The test results, and anything you weren't sure of.
+```
 
 ## Add the package
 

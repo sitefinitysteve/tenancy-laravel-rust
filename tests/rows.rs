@@ -730,3 +730,88 @@ async fn a_deleted_tenants_late_write_never_reaches_the_next_owner_of_its_key()
     })
     .await
 }
+
+#[laravel::test]
+async fn a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync")
+        .with_env("TENANCY_DROP_WAIT", "1")
+        .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // Work as `acme` that's between queries: it holds no connection, so the pool would let
+        // it go, but it could take one again, and its row would outlive the delete.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let busy = acme.run(async {
+            create!(Project { name: "Before" }).await?;
+            let _ = started.send(());
+            let _ = finished.await;
+            create!(Project { name: "After" }).await.map(drop)
+        });
+        let dropped = async {
+            let _ = waiting.await;
+            let first = acme.drop_database().await;
+            let _ = finish.send(());
+
+            first
+        };
+        // Work that starts as `acme` while the drop is under way is refused.
+        let refused = async {
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            acme.try_run(names()).await
+        };
+        let (busy, first, refused) = futures_util::join!(busy, dropped, refused);
+
+        let error = first.expect_err("the drop waits for the work, and gives up");
+        assert!(
+            format!("{error:#}").contains("TENANCY_DROP_WAIT"),
+            "{error:#}"
+        );
+        let error = refused.expect_err("no work starts as a tenant that's being dropped");
+        assert!(format!("{error:#}").contains("being deleted"), "{error:#}");
+        // Its pool was withdrawn when the drop began, so its next query failed.
+        assert!(busy.is_err());
+        assert_eq!(acme.run(names()).await?, ["Rocket", "Before"]);
+
+        acme.drop_database().await?;
+        assert!(acme.run(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_cant_be_dropped_from_its_own_work() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        let error = acme
+            .run(async {
+                create!(Project { name: "Rocket" }).await?;
+                acme.drop_database().await
+            })
+            .await
+            .expect_err("a tenant's own work can't drop it");
+
+        assert!(format!("{error:#}").contains("its own work"), "{error:#}");
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+        Ok(())
+    })
+    .await
+}

@@ -43,7 +43,7 @@ use crate::tenancy::Tenancy;
 use crate::tenant::{Entry, Tenantable};
 
 /// The central table that records which tenants each synced record belongs to.
-const TABLE: &str = "tenant_resources";
+pub(crate) const TABLE: &str = "tenant_resources";
 
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
@@ -794,7 +794,9 @@ async fn dispatch_after_commit(deliveries: Vec<Delivery>, returned: bool) -> Res
 /// date, the change isn't kept either, and the error is returned. Inside one, the copy follows
 /// once the transaction commits, and a copy that can't be made then is left to a job.
 async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Result<u64> {
-    if in_transaction().await? {
+    // Asked of the central connection, which `change` runs on and records the attachment on. A
+    // transaction open on another connection, such as a tenant's, isn't this one's to join.
+    if db::in_transaction()? {
         let changed = record(delivery.clone()).await?;
         if changed > 0 {
             db::after_commit(move || async move {
@@ -819,6 +821,8 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
     // inside this transaction, a central context, and the tenant's, and the caller may be deep in
     // other work already. The task shares the caller's context, which has no transaction open.
     let changed = laravel::task::spawn(async move {
+        // Held until the copy is made, so the pool it opened stays open for it.
+        let _bound = prebind(&delivery).await;
         db::transaction(async |_| {
             let changed = record(delivery.clone()).await?;
             if changed > 0 {
@@ -834,20 +838,23 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
     changed.unwrap_or_else(|error| Err(laravel::Error::msg(format!("syncing stopped: {error}"))))
 }
 
-/// Whether the current work has a database transaction open. After-commit work runs at once when
-/// there's none, which is how this tells.
-async fn in_transaction() -> Result<bool> {
-    let ran = Arc::new(AtomicBool::new(false));
-    db::after_commit({
-        let ran = Arc::clone(&ran);
-        move || async move {
-            ran.store(true, Ordering::SeqCst);
-            Ok(())
-        }
-    })
-    .await?;
+/// Binds the delivery's tenant before the central transaction that records the change opens, so
+/// the slow part of binding, the tenant's checks and any wait for room under
+/// `TENANCY_MAX_OPEN_TENANTS`, happens without the central database's write lock held. The copy
+/// binds again inside, and finds this pool open and checked; who the tenant is and whether it's
+/// attached are still decided there, under the attachment's lock.
+///
+/// `None` when the tenant can't be bound now, which the copy finds out again, and decides about.
+async fn prebind(delivery: &Delivery) -> Option<scope::Bound> {
+    let tenancy = Tenancy::resolve().await;
+    let tenant = (tenancy.catalog.find)(delivery.tenant_key.clone())
+        .await
+        .ok()??;
+    if !scope::same_id(&delivery.tenant_id, &tenant.id, tenant.ulid) {
+        return None;
+    }
 
-    Ok(!ran.load(Ordering::SeqCst))
+    tenancy.bound(&tenant).await.ok()
 }
 
 /// Brings one tenant's copy of one record up to date, now.
@@ -971,7 +978,7 @@ async fn reconcile(
 /// for the tenant the attachment was made for, and no database is touched for it.
 async fn identify(tenancy: &Tenancy, key: &str, id: &str) -> Result<Option<Entry>> {
     let by_key = (tenancy.catalog.find)(key.to_owned()).await?;
-    if let Some(tenant) = by_key.filter(|tenant| tenant.id == id) {
+    if let Some(tenant) = by_key.filter(|tenant| scope::same_id(id, &tenant.id, tenant.ulid)) {
         return Ok(Some(tenant));
     }
 

@@ -30,6 +30,7 @@ impl Tenancy {
         };
         let mut server = ConnectionConfig::new(tenant_url(url, database)?);
         server.max_connections = 1;
+        server.password_provider = self.password_provider_for(url)?;
 
         db::manager().connect(server)
     }
@@ -43,6 +44,7 @@ impl Tenancy {
     fn unheard_server(&self, url: &str) -> Result<(DatabaseManager, Connection)> {
         let mut server = ConnectionConfig::new(tenant_url(url, "information_schema")?);
         server.max_connections = 1;
+        server.password_provider = self.password_provider_for(url)?;
         let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
         let connection = manager.connect(server)?;
 
@@ -484,6 +486,7 @@ impl Tenancy {
         let verifier = scram_verifier(password, laravel::str::random(16).as_bytes())?;
         let mut config = ConnectionConfig::new(tenant_url(url, "postgres")?);
         config.max_connections = 1;
+        config.password_provider = self.password_provider_for(url)?;
         let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
         let unheard = manager.connect(config)?;
         let sql = format!(
@@ -543,14 +546,29 @@ impl Tenancy {
     async fn drop_only(&self, tenant: &Entry) -> Result<()> {
         self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        if self.isolation()? == Isolation::Rows {
+        let isolation = self.isolation()?;
+        // With shared tables or a schema, the drop waits for every piece of the tenant's work to
+        // end, and the work asking for it would be waiting for itself. A database of its own is
+        // dropped from under it instead, which ends what it's still doing there.
+        if matches!(isolation, Isolation::Rows | Isolation::Schema) && scope::runs_as(&tenant.key) {
+            return Err(laravel::Error::msg(format!(
+                "the tenant `{}` can't be deleted from its own work: delete it from central work, \
+                 such as a central request, a job that isn't `TenantAware`, or a command",
+                tenant.key
+            )));
+        }
+        // No new work binds to the tenant until the drop is over, so nothing starts writing
+        // while its data goes.
+        let _mark = self.mark_dropping(&tenant.key);
+        if isolation == Isolation::Rows {
             // The work still under way finishes first. Otherwise a transaction that commits after
             // the rows are deleted would leave rows behind, which a new tenant given the key
             // would take for its own.
             self.release(&tenant.key).await?;
-            let bound = self.bound(tenant).await?;
+            let bound = self.bound_to_drop(tenant).await?;
             let deleted = scope::enter(bound, rows::delete_all()).await;
-            self.disconnect(&tenant.key);
+            // The pool opened to delete the rows is closed the same way, once that's done.
+            self.release(&tenant.key).await?;
 
             return deleted;
         }

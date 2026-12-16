@@ -325,11 +325,13 @@ pub trait TenantOperations: Tenantable {
     /// # Panics
     ///
     /// Panics outside the application, when the application doesn't register
-    /// [`TenancyServiceProvider`](crate::TenancyServiceProvider), and when the tenant's key isn't
-    /// made of lowercase letters, digits, `-`, and `_`.
+    /// [`TenancyServiceProvider`](crate::TenancyServiceProvider), when the tenant's key isn't
+    /// made of lowercase letters, digits, `-`, and `_`, and when the tenant can't run, as while
+    /// it's being dropped. [`try_run`](Self::try_run) returns those errors instead.
     fn run<F>(&self, future: F) -> impl Future<Output = F::Output> + Send
     where
         F: Future + Send,
+        F::Output: Send,
     {
         let tenant = Entry::of(self);
 
@@ -362,6 +364,7 @@ pub trait TenantOperations: Tenantable {
     fn try_run<F>(&self, future: F) -> impl Future<Output = Result<F::Output>> + Send
     where
         F: Future + Send,
+        F::Output: Send,
     {
         let tenant = Entry::of(self);
 
@@ -652,6 +655,8 @@ pub(crate) struct Entry {
     pub key: String,
     /// The tenant's primary key, as text.
     pub id: String,
+    /// Whether the tenant model's primary key is a ULID, whose text names it in either case.
+    pub ulid: bool,
     pub database: Option<String>,
     pub server: Option<String>,
     pub down: bool,
@@ -677,6 +682,7 @@ impl Entry {
         Self {
             key: tenant.tenant_key(),
             id: framework::key_text(tenant),
+            ulid: framework::keyed_by_ulid::<T>(),
             database: T::database()
                 .column_name()
                 .and_then(|column| text_of(tenant, column)),

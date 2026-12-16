@@ -346,7 +346,8 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
 
     // A token made for a deleted tenant names its primary key, which the tenant that took its
     // key doesn't have.
-    let theirs = found.tenant == tenant.key && found.tenant_id == tenant.id;
+    let theirs = found.tenant == tenant.key
+        && crate::scope::same_id(&found.tenant_id, &tenant.id, tenant.ulid);
 
     if !theirs
         || found.tenant_id.is_empty()

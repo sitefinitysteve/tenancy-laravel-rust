@@ -46,6 +46,10 @@ A request, job, or `run` block is bound to one tenant for its whole life, throug
 - [`a_transaction_stays_in_its_own_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_panic_or_a_cancelled_future_leaves_no_tenant_behind`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_body_read_after_the_request_reads_the_tenants_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_finish_callback_from_a_tenants_request_runs_as_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_finish_callback_runs_where_it_was_registered`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_finish_callback_from_a_tenants_job_runs_as_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenant_signed_up_during_a_central_request_gets_a_database_of_its_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_streamed_response_reads_the_tenants_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`an_applications_global_middleware_runs_as_the_requests_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`the_current_tenant_follows_the_scope`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/scope.rs)
@@ -120,6 +124,7 @@ It works because every connection pool a tenant opens gets a name no pool had be
 - [`nothing_reaches_central_data_without_saying_so`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/central.rs) (strict mode)
 - [`a_job_that_says_nothing_reaches_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/central.rs) (strict mode)
 - [`a_name_isnt_shared_by_work_that_says_nowhere`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/central.rs) (strict mode)
+- [`a_transaction_built_outside_a_tenants_work_reaches_no_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/central.rs) (strict mode)
 
 ## No tenant gets central, system, or another tenant's database
 
@@ -128,6 +133,9 @@ It works because every connection pool a tenant opens gets a name no pool had be
 - [`a_database_that_becomes_a_copy_of_the_central_one_is_refused_when_its_next_checked`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenant_whose_database_cant_be_checked_doesnt_run`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`no_two_tenants_can_share_a_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`the_central_password_provider_is_never_asked_for_a_tenants_own_server`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/scope.rs) (PostgreSQL and MySQL)
+- [`with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL schemas)
+- [`with_a_schema_a_tenant_cant_be_dropped_from_its_own_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL schemas)
 - [`no_two_tenants_can_run_under_one_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_replica_thats_behind_cant_hide_the_tenant_a_database_belongs_to`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`no_tenant_can_be_given_a_connection_the_application_configures`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -181,6 +189,8 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_value_is_unique_within_a_tenant_and_not_across_them`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
 - [`a_row_cant_refer_to_another_tenants_row`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
 - [`a_unique_index_or_foreign_key_that_spans_tenants_is_refused`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+- [`a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+- [`a_tenant_cant_be_dropped_from_its_own_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
 
 ## Requests find the right tenant, and only it
 
@@ -251,9 +261,11 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_rollout_stops_when_a_tenant_tried_first_fails`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`a_rollout_stops_after_the_first_group_with_a_failure`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`a_rollout_refuses_a_first_tenant_it_wouldnt_migrate`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`tenants_run_takes_an_isolated_commands_lock_for_each_tenant_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`two_tenants_given_one_database_fail_the_check`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
 - [`a_database_no_tenant_has_and_missing_migrations_are_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
 - [`the_check_changes_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs): not even an empty SQLite file
+- [`settings_no_tenant_owns_are_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
 
 ## Jobs, workflows, and synced records
 
@@ -266,6 +278,11 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_failed_hook_can_run_as_the_jobs_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_queue_that_would_follow_a_tenants_connection_stops_the_application`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_job_that_names_a_tenant_without_its_primary_key_doesnt_run`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_unique_job_keyed_with_the_tenants_cache_key_runs_for_each_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_unique_job_not_keyed_with_the_tenant_is_dropped_for_another_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_tenants_unique_job_lets_go_of_its_lock_when_locks_are_kept_centrally`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_ulid_recorded_in_uppercase_still_names_its_tenant_and_no_other_key_bends`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/src/scope.rs)
+- [`an_attach_waiting_for_room_holds_up_no_central_writes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/sync.rs)
 - [`work_that_names_a_tenant_without_its_primary_key_isnt_taken_for_central`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_workflow_waits_in_the_central_database_and_its_steps_run_as_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_tenant_finds_only_its_own_workflow_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)

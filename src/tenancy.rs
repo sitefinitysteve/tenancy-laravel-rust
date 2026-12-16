@@ -63,7 +63,12 @@ pub struct Tenancy {
     generations: AtomicU64,
     /// The pools of tenants being dropped that may still have work using them, by tenant key.
     /// Kept until that work is done, so a drop that's tried again waits for it too.
-    closing: Mutex<HashMap<String, Vec<db::Connection>>>,
+    closing: Mutex<HashMap<String, Vec<Closing>>>,
+    /// The tenant keys being dropped, each with how many drops of it are under way. No new work
+    /// binds to a key while it's here, so nothing starts writing while the tenant's data goes.
+    /// Added to only with `connected` held, so work is either bound already, and counted in its
+    /// pool's leases, or sees the mark.
+    dropping: Mutex<HashMap<String, usize>>,
     /// One lock for each tenant key whose check is under way, so work that arrives meanwhile
     /// waits for that check instead of running one of its own.
     checking: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -135,6 +140,7 @@ impl Tenancy {
             generations: AtomicU64::new(0),
             checking: Mutex::default(),
             closing: Mutex::default(),
+            dropping: Mutex::default(),
             distrusted: Mutex::default(),
             uses: AtomicU64::new(0),
             reserved: Arc::default(),
@@ -631,6 +637,20 @@ impl Tenancy {
         Ok(config)
     }
 
+    /// The central connection's password provider, for a connection of the package's own to the
+    /// server at `url`, when that's the central server. A tenant's server of its own is signed in
+    /// to with the credentials in its URL, and never given the central login's password.
+    pub(crate) fn password_provider_for(
+        &self,
+        url: &str,
+    ) -> Result<Option<laravel::config::database::PasswordProvider>> {
+        if url == self.central_url()? {
+            return Ok(self.central.1.password_provider.clone());
+        }
+
+        Ok(None)
+    }
+
     /// The URL of the server the tenant's database is on: the tenant's own, or the central one.
     pub(crate) fn server_url<'a>(&'a self, tenant: &'a Entry) -> Result<&'a str> {
         match &tenant.server {
@@ -772,6 +792,8 @@ impl Tenancy {
                     let url = tenant_url(self.central_url()?, central)?;
                     let password = self.schema_password(&database, &tenant.id)?;
                     config.source = Source::Url(with_credentials(&url, &database, &password)?);
+                    // The tenant's role signs in with its own password, never the central one.
+                    config.password_provider = None;
                     // Every connection makes sure it's the tenant's role, in the central database,
                     // before it's used, so a connection that signed in as anyone else, or to
                     // another database, never runs the tenant's work.
@@ -808,8 +830,23 @@ impl Tenancy {
                 }
                 let url =
                     match self.database_user(self.server_url(tenant)?, &database, &tenant.id)? {
-                        Some((user, password)) => with_credentials(&url, &user, &password)?,
-                        None => url,
+                        Some((user, password)) => {
+                            // The tenant's user signs in with its own password, never the
+                            // central one.
+                            config.password_provider = None;
+                            with_credentials(&url, &user, &password)?
+                        }
+                        // A server of the tenant's own is signed in to with the credentials in
+                        // its URL. The central connection's password provider would be asked for
+                        // a password there, and could hand the central one to another server, so
+                        // it's kept only for a server that's the central one, as the package's
+                        // own connections to it are.
+                        None => {
+                            if let Some(server) = &tenant.server {
+                                config.password_provider = self.password_provider_for(server)?;
+                            }
+                            url
+                        }
                     };
                 config.source = Source::Url(url);
 
@@ -827,7 +864,13 @@ impl Tenancy {
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
     pub(crate) async fn bound(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant)).await
+        Box::pin(self.bind_entry(tenant, false)).await
+    }
+
+    /// The tenant's binding for the drop that's deleting its rows, which binds while the tenant
+    /// is marked as being dropped, when no other work may.
+    pub(crate) async fn bound_to_drop(&self, tenant: &Entry) -> Result<Bound> {
+        Box::pin(self.bind_entry(tenant, true)).await
     }
 
     /// The tenant's binding, with its connection registered. The connection opens on its first
@@ -836,7 +879,7 @@ impl Tenancy {
     /// # Errors
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
-    async fn bind_entry(&self, tenant: &Entry) -> Result<Bound> {
+    async fn bind_entry(&self, tenant: &Entry, dropping: bool) -> Result<Bound> {
         let key = &tenant.key;
         self.prepare().await?;
         let database = self.database(key, tenant.database.as_deref())?;
@@ -878,7 +921,10 @@ impl Tenancy {
         let deadline = tokio::time::Instant::now() + wait;
         let mut room = None;
         loop {
-            if let Some(bound) = self.bind_at(tenant, &place, waits, &mut room).await? {
+            if let Some(bound) = self
+                .bind_at(tenant, &place, waits, dropping, &mut room)
+                .await?
+            {
                 return Ok(bound);
             }
             self.wait_for_room(tenant, &place, deadline).await?;
@@ -896,6 +942,7 @@ impl Tenancy {
         tenant: &Entry,
         place: &(String, Option<String>),
         waits: bool,
+        dropping: bool,
         room: &mut Option<Room>,
     ) -> Result<Option<Bound>> {
         let key = &tenant.key;
@@ -913,6 +960,9 @@ impl Tenancy {
                     .connected
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
+                if !dropping {
+                    self.refuse_while_dropping(key)?;
+                }
                 let since = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
                 let open = connected
                     .get_mut(key.as_str())
@@ -935,6 +985,7 @@ impl Tenancy {
                         return Ok(Some(Bound {
                             key: key.to_owned(),
                             id: tenant.id.clone(),
+                            ulid: tenant.ulid,
                             _lease: Lease::of(&open.leased),
                             connection: open.connection.clone(),
                         }));
@@ -990,6 +1041,9 @@ impl Tenancy {
                     > since
             };
             if !distrusted {
+                if !dropping {
+                    self.refuse_while_dropping(key)?;
+                }
                 break connected;
             }
             drop(connected);
@@ -1065,6 +1119,7 @@ impl Tenancy {
         Ok(Some(Bound {
             key: key.to_owned(),
             id: tenant.id.clone(),
+            ulid: tenant.ulid,
             connection: open.connection.clone(),
             _lease: lease,
         }))
@@ -1475,7 +1530,10 @@ impl Tenancy {
             let pools = closing.entry(key.to_owned()).or_default();
             if let Some(open) = connected.remove(key) {
                 if let Ok(pool) = db::connection(&open.connection) {
-                    pools.push(pool);
+                    pools.push(Closing {
+                        pool,
+                        leased: Arc::clone(&open.leased),
+                    });
                 }
                 self.forget(&open);
             }
@@ -1484,10 +1542,18 @@ impl Tenancy {
         };
         self.disconnect(key);
 
+        // Laravel Rust's pool can still hand out a connection that a query was taking as it
+        // closed. With shared tables or a schema, that late write would reach what a new tenant
+        // given the key takes for its own, so the drop also waits for every piece of work bound
+        // to the tenant to end: work that's bound to nothing can't take a connection.
+        let leases = matches!(self.isolation()?, Isolation::Rows | Isolation::Schema);
         let wait = Duration::from(self.config.drop_wait);
         let closed = async {
-            for pool in &pools {
-                pool.close().await;
+            for closing in &pools {
+                closing.pool.close().await;
+            }
+            if leases {
+                unleased(&pools).await;
             }
         };
         if tokio::time::timeout(wait, closed).await.is_err() {
@@ -1501,6 +1567,44 @@ impl Tenancy {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .remove(key);
+
+        Ok(())
+    }
+
+    /// Marks the tenant's key as being dropped until the returned guard is dropped. Work that
+    /// isn't bound to the tenant already is refused meanwhile.
+    pub(crate) fn mark_dropping(&self, key: &str) -> DroppingMark<'_> {
+        let _connected = self
+            .connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        *self
+            .dropping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(key.to_owned())
+            .or_default() += 1;
+
+        DroppingMark {
+            tenancy: self,
+            key: key.to_owned(),
+        }
+    }
+
+    /// Refuses work for a tenant whose key is being dropped.
+    fn refuse_while_dropping(&self, key: &str) -> Result<()> {
+        if self
+            .dropping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .contains_key(key)
+        {
+            // A request gets a `503`, as it would while the tenant is down for maintenance.
+            return Err(laravel::abort_with(
+                503,
+                format!("the tenant `{key}` is being deleted, so it can't run"),
+            ));
+        }
 
         Ok(())
     }
@@ -1520,6 +1624,52 @@ impl Tenancy {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         found.retain(|_, (tenant, _)| tenant.key != key);
         self.forgotten.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// A pool of a tenant being dropped, and the count of the work still bound to it.
+#[derive(Clone)]
+struct Closing {
+    pool: db::Connection,
+    leased: Arc<AtomicUsize>,
+}
+
+/// Returns once no work is bound to any of `pools`.
+async fn unleased(pools: &[Closing]) {
+    loop {
+        // Listened for before looking, so a lease let go of in between still wakes it.
+        let freed = crate::scope::freed().notified();
+        let mut freed = std::pin::pin!(freed);
+        freed.as_mut().enable();
+        if pools
+            .iter()
+            .all(|closing| closing.leased.load(Ordering::SeqCst) == 0)
+        {
+            return;
+        }
+        freed.await;
+    }
+}
+
+/// Keeps a tenant's key marked as being dropped, from [`Tenancy::mark_dropping`].
+pub(crate) struct DroppingMark<'a> {
+    tenancy: &'a Tenancy,
+    key: String,
+}
+
+impl Drop for DroppingMark<'_> {
+    fn drop(&mut self) {
+        let mut dropping = self
+            .tenancy
+            .dropping
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(count) = dropping.get_mut(&self.key) {
+            *count -= 1;
+            if *count == 0 {
+                dropping.remove(&self.key);
+            }
+        }
     }
 }
 

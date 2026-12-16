@@ -70,6 +70,20 @@ Calling `run` for the tenant you are already in is a no-op, so none of these app
 
 ::: tip Build queries inside the block
 Write `tenant.run(async { db::query!("...").select().await })` so the query is constructed inside the `async` block. `db::query!` binds its connection when built, so a query constructed outside the block and awaited inside it will still run against the caller's database.
+
+`db::transaction` does the same. `tenant.run(db::transaction(async |tx| { .. }))` opens the transaction on the caller's database, not the tenant's, and anything you run through `tx` goes there too. Call it inside the block:
+
+```rust
+tenant.run(async {
+    db::transaction(async |tx| {
+        // ...
+    })
+    .await
+})
+.await?;
+```
+
+With [strict mode](/guide/central#strict-mode) on, the first form fails instead, since the caller's central context has no default database.
 :::
 
 Loaded model instances also remember which connection they came from. If you load a `Project` under one tenant and update it inside another tenant's `run` block, it saves back to the original tenant's database.

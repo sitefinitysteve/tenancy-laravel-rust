@@ -43,7 +43,6 @@ step "Bumping $current to $version"
 perl -pi -e "s/^version = \"\Q$current\E\"/version = \"$version\"/" Cargo.toml
 perl -pi -e "s/(package = \"tenancy-laravel-rust\", version = \")[0-9.]+(\")/\${1}$requirement\${2}/" \
     README.md docs/guide/installation.md
-(cd example-app && cargo check --quiet)
 git --no-pager diff --stat
 
 step "Checking the code"
@@ -52,7 +51,7 @@ cargo clippy --all-targets --quiet -- -D warnings
 cargo test --quiet
 
 step "Committing and pushing"
-git add Cargo.toml README.md docs/guide/installation.md example-app/Cargo.lock
+git add Cargo.toml README.md docs/guide/installation.md
 git commit --quiet -m "Version $version"
 git push --quiet origin main
 sha="$(git rev-parse HEAD)"

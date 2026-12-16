@@ -192,6 +192,7 @@ impl Tenancy {
         if isolation != Isolation::Rows {
             self.find_orphans(isolation, &claimed, &mut findings).await;
         }
+        find_unowned_records(&tenants, &mut findings).await;
 
         Report {
             tenants: tenants.len(),
@@ -378,6 +379,57 @@ impl Tenancy {
                 server.close().await;
                 names
             }
+        }
+    }
+}
+
+/// Warns about the package's own central records of tenants, their settings and the records
+/// synced to them, that name a primary key no tenant has. They're no tenant's, so nothing reads
+/// them: rows a deleted tenant left, or ULIDs recorded in uppercase before Laravel Rust 0.4, which
+/// now gives them in lowercase.
+async fn find_unowned_records(tenants: &[Entry], findings: &mut Vec<Finding>) {
+    let ids: BTreeSet<&str> = tenants.iter().map(|tenant| tenant.id.as_str()).collect();
+    for table in [crate::settings::TABLE, crate::sync::TABLE] {
+        let recorded = crate::scope::central(async {
+            if !db::manager()
+                .default_connection()?
+                .schema()
+                .has_table(table)
+                .await?
+            {
+                return Ok(Vec::new());
+            }
+            db::table(table).pluck::<String>("tenant_id").await
+        })
+        .await;
+        let recorded = match recorded {
+            Ok(recorded) => recorded,
+            Err(error) => {
+                findings.push(Finding::warn(
+                    "records-unreadable",
+                    None,
+                    format!("`{table}` couldn't be read: {error}"),
+                ));
+                continue;
+            }
+        };
+        let unowned: BTreeSet<&str> = recorded
+            .iter()
+            .map(String::as_str)
+            .filter(|id| !ids.contains(id))
+            .collect();
+        if !unowned.is_empty() {
+            findings.push(Finding::warn(
+                "records-unowned",
+                None,
+                format!(
+                    "`{table}` has rows for {} primary keys no tenant has, so nothing reads them: rows a \
+                     deleted tenant left, or ULIDs still in uppercase from before Laravel Rust 0.4. \
+                     Lowercase those (see the upgrade guide), and delete the rest once you're sure \
+                     they're no one's",
+                    unowned.len()
+                ),
+            ));
         }
     }
 }

@@ -65,6 +65,45 @@ async fn nothing_reaches_central_data_without_saying_so() -> laravel::Result<()>
 }
 
 #[laravel::test]
+async fn a_transaction_built_outside_a_tenants_work_reaches_no_database() -> laravel::Result<()> {
+    let app = application([]);
+
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+
+        // `db::transaction` takes its connection when it's called. Called outside the tenant's
+        // work, it takes the one work starts with, which in strict mode doesn't exist, so
+        // nothing written through it can land in the central database.
+        let outside = acme
+            .run(db::transaction(async |tx| {
+                db::query!(tx, "insert into projects (name, created_at, updated_at) values ('Stray', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+                    .insert()
+                    .await
+            }))
+            .await;
+        assert!(outside.is_err());
+        assert!(tenancy::central(names()).await?.is_empty());
+
+        // Called inside, it's the tenant's.
+        acme.run(async {
+            db::transaction(async |tx| {
+                db::query!(tx, "insert into projects (name, created_at, updated_at) values ('Rocket', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)")
+                    .insert()
+                    .await
+            })
+            .await
+        })
+        .await?;
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert!(tenancy::central(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn only_a_central_domain_runs_the_central_application() -> laravel::Result<()> {
     let app = application([]);
 
@@ -225,6 +264,24 @@ async fn a_name_isnt_shared_by_work_that_says_nowhere() -> laravel::Result<()> {
             acme.run(async { tenancy::cache::key("report") }).await,
             format!("tenant:acme:{}:report", acme.id)
         );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_finish_callback_from_a_central_request_runs_centrally() -> laravel::Result<()> {
+    let app = application([]);
+
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+
+        // Laravel runs a request's finish callbacks after its middleware has returned, where, in
+        // strict mode, nothing is central any more.
+        app.post("/central/finish").await.assert_ok();
+
+        assert_eq!(tenancy::central(names()).await?, ["finished centrally"]);
 
         Ok(())
     })

@@ -578,6 +578,34 @@ async fn tenants_run_carries_on_past_a_tenant_that_fails_and_reports_it(
 }
 
 #[laravel::test(app = common::create)]
+async fn tenants_run_takes_an_isolated_commands_lock_for_each_tenant_apart(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = common::tenant("acme").await?;
+    common::tenant("globex").await?;
+
+    // Another run of the command holds acme's lock, as Laravel names it, with the tenant in front.
+    let lock = acme
+        .run(async {
+            laravel::cache::lock(
+                &tenancy::cache::key("framework/command:14:projects:tally"),
+                1.hours(),
+            )
+        })
+        .await?;
+    assert!(acme.run(lock.acquire()).await?);
+
+    let run = app.command("tenants:run projects:tally").await;
+    run.assert_successful()
+        .assert_output_contains("The [projects:tally] command is already running.")
+        .assert_output_contains("tally Some(\"globex\")")
+        .assert_output_missing("tally Some(\"acme\")");
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn tenants_run_refuses_commands_it_wasnt_given_and_arguments_they_dont_take(
     app: Application,
 ) -> laravel::Result<()> {

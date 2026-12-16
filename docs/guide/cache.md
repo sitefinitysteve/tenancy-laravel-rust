@@ -33,7 +33,7 @@ let report: Option<Report> = cache::get(&key).await?;
 
 Inside the `acme` tenant whose primary key is `7`, this returns `tenant:acme:7:report`. In the central context, it returns `report` unchanged. Use the same helper for [atomic lock](https://laravel.com/rust/docs/cache#atomic-locks) names.
 
-These stores aren't prefixed for you. A store that prefixed every key on its own would have to wrap your Redis or memory store, and Laravel Rust 0.3 gives a package no way to wrap another store with its locks intact. Worse, `cache::memo()` remembers values by the key you pass, before any store sees it: with the prefix only in the store, a value memoized on one side of tenant identification would be handed to the other side, central to tenant or tenant to central. `tenancy::cache::key` puts the tenant in the key you pass, so a memo never crosses. Call it yourself.
+These stores aren't prefixed for you. A store that prefixed every key on its own would have to wrap your Redis or memory store, and Laravel Rust 0.4 gives a package no way to wrap another store with its locks intact. Worse, `cache::memo()` remembers values by the key you pass, before any store sees it: with the prefix only in the store, a value memoized on one side of tenant identification would be handed to the other side, central to tenant or tenant to central. `tenancy::cache::key` puts the tenant in the key you pass, so a memo never crosses. Call it yourself.
 
 The primary key is in the name so that a new tenant given a deleted tenant's key starts with an empty cache, instead of reading what the old tenant left behind.
 
@@ -63,6 +63,8 @@ A few built-in Laravel features store state in your default cache store using ke
 
 - Password reset tokens are keyed by user ID. If two tenants both have a user with ID `1`, a reset token issued for one tenant would be accepted by the other.
 - Rate limits and debounced jobs share counters unless you prefix their keys. For route rate limiting, use the package's [`Throttle`](/guide/central#rate-limits) middleware, which handles this automatically.
+- Login throttles (`auth.attempt(..).throttle(..)`) count by email and IP alone, so a login at one tenant clears the count at another. See [Login attempts](/guide/central#login-attempts).
+- Unique jobs lock by job name and `unique_id` alone. See [Unique jobs](/guide/queues#unique-jobs).
 
 Because the database cache store keeps these tables inside each tenant's own database, use `CACHE_STORE=database` whenever tenants have their own `users` table.
 

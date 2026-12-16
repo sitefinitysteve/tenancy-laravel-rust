@@ -25,7 +25,6 @@ It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl
 | `src/testing/` | Helpers the package ships for *applications'* tests (tenant databases of their own, `for_tenant`). |
 | `tests/` | The package's integration tests. `tests/common/mod.rs` builds the test app. |
 | `docs/` | The VitePress docs site, published to GitHub Pages on every push to `main` that touches `docs/`. |
-| `example-app/` | A real Laravel Rust app that uses this checkout (`path = ".."`). It has its own `AGENTS.md`. Follow that file when you work inside `example-app/`. |
 
 ## Commands
 
@@ -63,7 +62,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 4. **No tenant may reach central or system data.** Name validation in `src/tenancy.rs` refuses the central database (however its URL is spelled), system databases, `public` and other system schemas, and over-long or malformed keys. New ways to name a database, schema, role or connection need the same checks.
 5. **Queues live in the central database.** `TenantAware` carries the tenant's key *and* primary key, so a job never runs as a later tenant that reused the key. Don't weaken that check.
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
-7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** Keeping it to one file is what lets `Cargo.toml` accept every `0.3` release (`>=0.3.0, <0.4`), so a Laravel Rust patch release needs no release here. CI runs every job on `0.3.0` and on the newest release, and runs daily so a new release is tested even when nothing here changed. If a new patch release fails CI, fix `src/framework.rs` (or lower the upper bound) and release promptly. Supporting `0.4` is a deliberate change: check that file, read the framework's `docs/upgrade.md`, run the full matrix, and move the range. Every minor release before 1.0 can break the public API, so never widen the range past the next minor.
+7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** Keeping it to one file is what lets `Cargo.toml` accept every `0.4` release (`>=0.4.0, <0.5`), so a Laravel Rust patch release needs no release here. CI runs every job on `0.4.0` and on the newest release, and runs daily so a new release is tested even when nothing here changed. If a new patch release fails CI, fix `src/framework.rs` (or lower the upper bound) and release promptly. Supporting `0.5` is a deliberate change: check that file, read the framework's `docs/upgrade.md`, run the full matrix, and move the range. Every minor release before 1.0 can break the public API, so never widen the range past the next minor.
 
 `docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources). If you add, change or remove a guarantee, update both.
 
@@ -99,4 +98,4 @@ Write docs the way the existing pages are written: short, plain sentences, secon
 - Don't guess. Look up config keys, env vars, Laravel Rust APIs and file paths in the code, in `Cargo.toml`, or in the installed framework's docs. Never guess from Laravel PHP or other Rust frameworks. If you can't verify something, say so.
 - Don't create branches. Don't commit or push unless asked. When you do commit, write the message as plain sentences that say what changed and why, like the existing history ("Limit how many tenants keep a connection pool, add try_run, ...").
 - Report what you ran honestly: which backends the tests ran on, what failed, and what you skipped.
-- Don't commit `.env` files or database files. `Cargo.lock` is not committed at the root, because this is a library. The example app's lockfile *is* committed.
+- Don't commit `.env` files or database files. `Cargo.lock` is not committed, because this is a library.

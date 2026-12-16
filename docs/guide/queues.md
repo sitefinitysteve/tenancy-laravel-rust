@@ -146,6 +146,34 @@ Laravel tracks debounced jobs in your cache under keys that do not include the t
 - On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
 - On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked against the central database when the worker runs, so debouncing does not work. Use a shared cache store for debounced jobs.
 
+## Unique jobs
+
+A [unique job](https://github.com/laravel/rust-framework/blob/0.x/docs/queues.md#unique-jobs) (`#[job(unique)]` or `#[job(unique_for = ..)]`) takes a cache lock named after the job and its `unique_id`, with no tenant in the name. Two tenants that each dispatch `Reindex { product: 5 }` would share one lock, and the second tenant's job would be dropped without an error. Put the tenant in the ID with `tenancy::cache::key`:
+
+```rust
+#[job(unique_for = 1.hours())]
+impl Reindex {
+    fn unique_id(&self) -> String {
+        tenancy::cache::key(&self.product.to_string())
+    }
+
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        // ...
+    }
+}
+```
+
+Laravel works out the ID when the job is dispatched, inside the tenant, including for jobs in a chain. In the central context the ID stays as it is.
+
+Where the lock is kept matters too:
+
+- On a store every tenant shares, such as Redis, keying the ID is all you need.
+- On the database cache store in `database` or `schema` isolation, the lock is taken in the tenant's database when the tenant dispatches the job, but the worker lets go of it from the central context, so it's never released. The tenant's next dispatch is dropped until `unique_for` runs out, or for good with plain `unique`. Keep the store's locks on your central connection with `DB_CACHE_LOCK_CONNECTION=central` (your central connection's name), or use a shared store for the cache. Either way, every tenant's locks then share one place, so name your own locks with `tenancy::cache::key` too.
+
 ## Workflows
 
 Laravel Rust's [workflows](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md) advance on your queue workers, so their runs are kept where the workers look: the provider pins every `database` workflow store to your central connection, as it does the jobs table. Keep the `laravel::workflow::tables!()` migration in `database/migrations`, not in `database/migrations/tenant`.
@@ -169,7 +197,7 @@ Workers cannot tell whether a workflow's steps ran as their tenant, so they do n
 
 Every tenant's runs share the central tables, along with their wait tokens (including `inbox_for` and `claim`) and `unique` keys. Because two tenants can each have an expense `42`, a plain token like `expenses.42.decision` would collide across tenants: one tenant's resume or webhook could resume another tenant's run, and a `unique` start would return the other tenant's run.
 
-The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.3 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
+The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.4 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
 
 - `tenancy::workflow::start(workflow)` returns Laravel's `PendingStart` with `tenant` and `tenant_id` attributes set when called as a tenant (leaving central runs untagged). Chain `.on_queue(..)`, `.unique(..)`, and the rest of the start as usual.
 - `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `name` unchanged in the central context. Use it for `run.wait_for(..)`, `laravel::workflow::resume(..)`, and `.unique(..)` keys.

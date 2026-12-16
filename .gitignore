@@ -1,6 +1,6 @@
 # Rust
 target/
-# The package is a library, so its lockfile is not committed. The example app's is.
+# The package is a library, so its lockfile is not committed.
 /Cargo.lock
 
 # Environment files and local overrides

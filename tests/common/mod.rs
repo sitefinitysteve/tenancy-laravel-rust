@@ -436,6 +436,7 @@ pub fn provider() -> TenancyServiceProvider<Tenant> {
     bare_provider()
         .sync::<Account>()
         .tenant_command::<projects_report>()
+        .tenant_command::<projects_tally>()
         .settings()
         .closing_tenants(Tenant::closes_at)
 }
@@ -459,6 +460,15 @@ pub async fn projects_report(
     } else {
         0
     })
+}
+
+/// Prints the tenant it runs as. Only one of it runs at a time.
+#[laravel::console::command("projects:tally", isolated)]
+pub async fn projects_tally(console: &mut laravel::console::Console) -> laravel::Result<()> {
+    let (key, _) = here();
+    console.line(format!("tally {key:?}"));
+
+    Ok(())
 }
 
 /// A command that runs until it's stopped, which `tenants:run` can't run for each tenant.
@@ -637,6 +647,21 @@ fn routes(route: &mut Router) {
         route
             .get("/signed/{project}", signed_project)
             .middleware(laravel::http::middleware::ValidateSignature);
+        route.post("/finish", async || -> laravel::Result<&'static str> {
+            // Once the request is done, records which tenant the callback ran as, in whichever
+            // database it reaches.
+            laravel::context::on_finish(async || {
+                let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+                create!(Project {
+                    name: format!("finished as {name}")
+                })
+                .await?;
+
+                Ok(())
+            });
+
+            Ok("Finishing")
+        });
         route.post("/record", async || -> laravel::Result<&'static str> {
             RecordTenant.dispatch().await?;
 
@@ -683,6 +708,31 @@ fn routes(route: &mut Router) {
         route.get("/central/projects", async || -> laravel::Result<String> {
             Ok(names().await?.join(","))
         });
+        route.post("/central/finish", async || {
+            laravel::context::on_finish(async || {
+                create!(Project {
+                    name: "finished centrally"
+                })
+                .await?;
+
+                Ok(())
+            });
+
+            "Finishing"
+        });
+        // Signs a tenant up from a central request: its database is made and migrated, and its
+        // first project written, all inside the request, as an application's sign-up page does.
+        route.post(
+            "/central/sign-up/{slug}",
+            async |Params(slug): Params<String>| -> laravel::Result<&'static str> {
+                let tenant = tenant(&slug).await?;
+                tenant
+                    .run(async { create!(Project { name: "signed up" }).await })
+                    .await?;
+
+                Ok("Signed up")
+            },
+        );
         route.get("/central/recall", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()
         });
@@ -756,6 +806,31 @@ impl RecordTenant {
             name: format!("ran as {name}")
         })
         .await?;
+
+        Ok(())
+    }
+}
+
+/// Registers a finish callback that records which tenant it ran as.
+#[derive(Queueable)]
+pub struct FinishLater;
+
+#[job]
+impl FinishLater {
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        laravel::context::on_finish(async || {
+            let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+            create!(Project {
+                name: format!("job finished as {name}")
+            })
+            .await?;
+
+            Ok(())
+        });
 
         Ok(())
     }

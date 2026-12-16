@@ -309,7 +309,7 @@ pub async fn database() -> laravel::Result<()> {
 }
 ```
 
-The [example app's seeder](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/example-app/database/seeders/mod.rs) does this for three tenants.
+A seeder runs in one transaction, and a user attached inside a transaction gets their copy only once it commits. When the seeder goes on to change those copies, as the role above does, attach inside `db::after_commit(async move || { .. })`.
 
 To check one tenant, call `is_attached_to`:
 

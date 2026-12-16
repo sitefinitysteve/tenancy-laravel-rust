@@ -22,7 +22,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Closing tenants | ❌ | ✅ | 🟡 | [`close_in`](/guide/tenants#closing-tenants) and `reopen`; an hourly `tenants:prune` deletes due tenants with their databases |
 | Staged migration rollouts | ❌ | ✅ | ✅ | [`tenants:migrate --first acme --chunk 50`](/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure |
 | Signed URLs for one tenant | ❌ | ✅ | ✅ | [`tenancy::url::signed_route`](/guide/files-and-urls#signed-urls-for-one-tenant) signs the tenant's primary key into the URL |
-| Backups and restore | ❌ | ❌ | 🟡 | Not here yet: Laravel Rust 0.3 gives a package no dump that includes data |
+| Backups and restore | ❌ | ❌ | 🟡 | Not here yet: Laravel Rust 0.4 gives a package no dump that includes data |
 | **Tenants** | | | | |
 | Tenant model | ✅ | ✅ | ✅ | Your own model with [`impl Tenantable`](/guide/tenants) |
 | `data` column, virtual attributes | ✅ | ➖ | ➖ | Your model uses ordinary typed columns |
@@ -51,7 +51,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Create and drop tenant databases | ✅ | ✅ | ✅ | `create_database()`, `drop_database()` |
 | Hardened tenant connections | ✅ | ✅ | ✅ | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), that another tenant already uses, or that records another tenant as its owner, is refused before its first use. [Checked again](/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0` |
 | Block SQLite `ATTACH` | ✅ | ✅ | ✅ | Always on: a tenant's SQLite connection [refuses](/guide/isolation#whats-guaranteed) `ATTACH`, `DETACH` and `VACUUM INTO`, and only those statements, so a column named `attach` still works |
-| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | ❌ | Not supported: Laravel Rust 0.3 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](/guide/commands#tenants-drop) first |
+| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | ❌ | Not supported: Laravel Rust 0.4 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](/guide/commands#tenants-drop) first |
 | **Identification and routes** | | | | |
 | By subdomain | ✅ | ✅ | ✅ | Enabled automatically |
 | By custom domain | ✅ | ✅ | ✅ | [`find_by_domain`](/guide/identification#a-domain-of-the-tenants-own) |
@@ -99,7 +99,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Testing helpers | ✅ | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](/guide/testing) |
 | Resource syncing | ✅ | 🟡 | 🟡 | [One-way syncing](/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | 🟡 | Route [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |
-| Inertia | ✅ | ✅ | ✅ | Used in the [example app](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/example-app) |
+| Inertia | ✅ | ✅ | ✅ | Works as it is: pages render inside the tenant's request |
 | Telescope tags | ✅ | ➖ | ➖ | No Telescope in Laravel Rust |
 
 ## The jonobuilds column

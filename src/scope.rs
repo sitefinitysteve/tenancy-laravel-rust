@@ -31,6 +31,8 @@ pub(crate) struct Bound {
     pub key: String,
     /// The tenant's primary key, which no later tenant has, even one given the same key.
     pub id: String,
+    /// Whether the tenant model's primary key is a ULID, whose text names it in either case.
+    pub ulid: bool,
     pub connection: String,
     /// Held for as long as any work is bound to the tenant, so its connection stays open.
     pub _lease: Arc<Lease>,
@@ -85,6 +87,16 @@ pub(crate) fn holds_tenant() -> bool {
     WORKING.try_with(|()| ()).is_ok()
         || Context::current()
             .is_some_and(|context| held(&context).is_some() || holding(&context).is_some())
+}
+
+/// Whether the current work is bound to the tenant `key`, or runs inside work that is, as
+/// `tenancy::central` does inside the tenant's request.
+pub(crate) fn runs_as(key: &str) -> bool {
+    Context::current().is_some_and(|context| {
+        held(&context)
+            .or_else(|| holding(&context))
+            .is_some_and(|bound| bound.key == key)
+    })
 }
 
 /// Set on the context `central` makes for work that holds a tenant's pool: the binding that
@@ -235,6 +247,32 @@ pub(crate) fn nameable(id: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
 }
 
+/// Whether a primary key read back from where it was recorded (a database's record of whose it
+/// is, a job, a session, a token) is `id`, the tenant's primary key now.
+///
+/// A ULID is the same ULID in either case. Laravel Rust 0.3 wrote them in uppercase and 0.4
+/// writes them in lowercase, and reads either as the same key, so one recorded before an
+/// upgrade still names its tenant. That holds only when `ulid` says the tenant model's key is a
+/// `laravel::str::Ulid`: a text key that merely looks like one is another tenant's in another
+/// case. Every other key has to match exactly.
+pub(crate) fn same_id(recorded: &str, id: &str, ulid: bool) -> bool {
+    recorded == id
+        || (ulid && is_ulid(recorded) && is_ulid(id) && recorded.eq_ignore_ascii_case(id))
+}
+
+/// Whether `text` is a ULID, in either case: 26 characters of Crockford's base 32, the first no
+/// higher than `7`.
+fn is_ulid(text: &str) -> bool {
+    text.len() == 26
+        && text.starts_with(|first: char| ('0'..='7').contains(&first))
+        && text.bytes().all(|byte| {
+            matches!(
+                byte.to_ascii_uppercase(),
+                b'0'..=b'9' | b'A'..=b'H' | b'J' | b'K' | b'M' | b'N' | b'P'..=b'T' | b'V'..=b'Z'
+            )
+        })
+}
+
 /// Binds the request's context to `bound` for the rest of its life, then runs the rest of the
 /// request on the tenant's connection.
 ///
@@ -250,7 +288,9 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
     // A tenant's signed URL names its tenant by primary key. Brought to another tenant, or to a
     // later tenant given the same key, it's refused, whatever its signature says.
     let named = crate::url::tenants_named(request.uri().query());
-    if !named.is_empty() && named != [bound.id.as_str()] {
+    if !named.is_empty()
+        && !matches!(named.as_slice(), [only] if same_id(only, &bound.id, bound.ulid))
+    {
         return Err(laravel::abort_with(
             403,
             "this link was signed for another tenant",
@@ -271,7 +311,7 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
         .scope(
             (),
             db::using_connection(bound.connection, async {
-                let response = next.run(request).await;
+                let response = framework::finishing(next.run(request)).await;
 
                 // The response's body can be read after this middleware returns, by code that's no
                 // longer on the tenant's connection. Reading it in this context keeps a body that
@@ -296,7 +336,7 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
             return future.await;
         }
 
-        return db::using_connection(bound.connection, future).await;
+        return db::using_connection(bound.connection, framework::finishing(future)).await;
     }
 
     let fresh = framework::fresh(&context);
@@ -311,7 +351,11 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
 
     // On the heap, like every future that starts a context: a few of them nested, each holding
     // the next, would otherwise outgrow a thread's stack.
-    Box::pin(fresh.scope(WORKING.scope((), db::using_connection(connection, future)))).await
+    Box::pin(fresh.scope(WORKING.scope(
+        (),
+        db::using_connection(connection, framework::finishing(future)),
+    )))
+    .await
 }
 
 /// Runs `future` in the central context: on the application's default connection, as no tenant.
@@ -351,7 +395,11 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     hidden.remove(HIDDEN);
     hidden.remove(HIDDEN_ID);
     framework::restore_values(&fresh, logged, hidden);
-    Box::pin(fresh.scope(db::using_connection(central_connection(), future))).await
+    Box::pin(fresh.scope(db::using_connection(
+        central_connection(),
+        framework::finishing(future),
+    )))
+    .await
 }
 
 tokio::task_local! {
@@ -422,7 +470,9 @@ pub(crate) fn check_query(connection: &str) -> laravel::Result<()> {
 /// about it changes.
 pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
     db::using_connection(central_connection(), async {
-        let response = next.run(request).await;
+        // Its finish callbacks run here, on the central connection, rather than after this
+        // middleware returns, where nothing is central.
+        let response = framework::finishing(next.run(request)).await;
 
         framework::read_body_in_current_context(response)
     })
@@ -431,7 +481,7 @@ pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::nameable;
+    use super::{nameable, same_id};
 
     #[test]
     fn a_primary_key_goes_in_a_name_only_when_it_cant_be_mistaken_for_another() {
@@ -456,6 +506,30 @@ mod tests {
             long.as_str(),
         ] {
             assert!(!nameable(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_ulid_recorded_in_uppercase_still_names_its_tenant_and_no_other_key_bends() {
+        // Laravel Rust 0.3 recorded this ULID in uppercase; 0.4 gives it in lowercase.
+        let (old, new) = ("01KCJ5VQ7XG3M2N8P4R6T9W0YZ", "01kcj5vq7xg3m2n8p4r6t9w0yz");
+        assert!(same_id(old, new, true));
+        assert!(same_id("7", "7", false));
+
+        // A text key that only looks like a ULID is another tenant's in another case.
+        assert!(!same_id(old, new, false));
+
+        for (recorded, id) in [
+            // Another ULID.
+            ("01KCJ5VQ7XG3M2N8P4R6T9W0YZ", "01kcj5vq7xg3m2n8p4r6t9w0ya"),
+            // Text that isn't a ULID matches only exactly, even for a ULID-keyed model.
+            ("AbC", "abc"),
+            ("01KCJ5VQ7XG3M2N8P4R6T9W0YZZ", "01kcj5vq7xg3m2n8p4r6t9w0yzz"),
+            ("81KCJ5VQ7XG3M2N8P4R6T9W0YZ", "81kcj5vq7xg3m2n8p4r6t9w0yz"),
+            ("01KCJ5VQ7XG3M2N8P4R6T9W0YU", "01kcj5vq7xg3m2n8p4r6t9w0yu"),
+            ("", "0"),
+        ] {
+            assert!(!same_id(recorded, id, true), "{recorded} {id}");
         }
     }
 }

@@ -424,7 +424,12 @@ async fn workers_running_at_once_run_each_job_as_its_tenant() -> laravel::Result
 #[laravel::test]
 async fn tenants_deleted_and_recreated_under_load_never_reach_each_other() -> laravel::Result<()> {
     // Keys are given to new tenants while other work runs, and while the old tenants' work may
-    // still be in flight.
+    // still be in flight. With a schema, a drop waits for such work to end instead, and gives up
+    // if it doesn't, so the old work can never be in flight:
+    // `with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`.
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
+        return Ok(());
+    }
     let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "3")]);
 
     app.scope(async || {

@@ -559,13 +559,18 @@ async fn a_tenants_transaction_doesnt_hold_central_work(app: Application) -> lar
     let ada = account("Ada").await?;
 
     // The tenant's transaction is on the tenant's database. The attachment is central, so it
-    // stands, along with its copy, whatever the tenant's transaction does.
+    // stands, along with its copy, whatever the tenant's transaction does. `db::transaction`
+    // takes its connection when it's called, so it's called inside the tenant's work: called
+    // outside, it would open a central transaction instead.
     let rolled_back = acme
-        .run(db::transaction(async |_| {
-            ada.attach(&globex).await?;
+        .run(async {
+            db::transaction(async |_| {
+                ada.attach(&globex).await?;
 
-            Err::<(), _>(laravel::abort(500))
-        }))
+                Err::<(), _>(laravel::abort(500))
+            })
+            .await
+        })
         .await;
 
     assert!(rolled_back.is_err());
@@ -775,6 +780,56 @@ async fn syncing_works_in_a_test_that_refreshes_the_database() -> laravel::Resul
 
         ada.detach(&acme).await?;
         assert!(copies(&acme).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_attach_waiting_for_room_holds_up_no_central_writes() -> laravel::Result<()> {
+    // Room for one tenant's pool, and work that waits for room rather than going past it.
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "5"),
+    ]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let ada = account("Ada").await?;
+
+        // `globex`'s work holds the only room while `ada` is attached to `acme`, so the attach
+        // waits for it.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let busy = globex.run(async {
+            let _ = started.send(());
+            let _ = finished.await;
+        });
+        let attached = async {
+            let _ = waiting.await;
+            ada.attach(&acme).await
+        };
+        // Meanwhile another central write goes ahead. On SQLite, an attach that waited inside its
+        // central transaction would hold the database's only write lock all that time.
+        let written = async {
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            let written =
+                tokio::time::timeout(std::time::Duration::from_secs(2), account("Bob")).await;
+            let _ = finish.send(());
+
+            written
+        };
+        let ((), attached, written) = futures_util::join!(busy, attached, written);
+
+        written
+            .expect("a central write waited for the attach")
+            .map(drop)?;
+        attached?;
+        assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
+        assert!(copies(&globex).await?.is_empty());
 
         Ok(())
     })

@@ -91,7 +91,7 @@ pub async fn as_tenant<T>(future: impl Future<Output = laravel::Result<T>>) -> l
                  be told from a later tenant with that key, and doesn't run"
         )));
     };
-    if dispatcher != tenant.id {
+    if !scope::same_id(&dispatcher, &tenant.id, tenant.ulid) {
         return Err(laravel::Error::msg(format!(
             "the tenant `{key}` that dispatched this job or started this workflow run no longer exists: \
                  another tenant has its key now"

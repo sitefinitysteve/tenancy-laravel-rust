@@ -250,7 +250,9 @@ impl Tenancy {
         config.max_connections = 1;
         config.read = None;
         config.write = None;
-        config.source = Source::Url(tenant_url(self.server_url(tenant)?, database)?);
+        let server = self.server_url(tenant)?;
+        config.password_provider = self.password_provider_for(server)?;
+        config.source = Source::Url(tenant_url(server, database)?);
 
         Ok((db::manager().connect(config)?, Place::Current))
     }
@@ -272,7 +274,9 @@ impl Tenancy {
         let (connection, place) = self.identity_connection(tenant, database)?;
         let claimed = async {
             match read(&connection, place).await? {
-                Identity::Of(id) if id == tenant.id => Ok(false),
+                Identity::Of(id) if crate::scope::same_id(&id, &tenant.id, tenant.ulid) => {
+                    Ok(false)
+                }
                 Identity::Empty => self.add(tenant, database, &connection, place).await,
                 Identity::Unmarked if made => self.add(tenant, database, &connection, place).await,
                 found => Err(self.not_its_own(tenant, database, &found)),
@@ -319,7 +323,9 @@ impl Tenancy {
         let (connection, place) = self.identity_connection(tenant, &database)?;
         let adopted = async {
             match read(&connection, place).await? {
-                Identity::Of(id) if id == tenant.id => Ok(false),
+                Identity::Of(id) if crate::scope::same_id(&id, &tenant.id, tenant.ulid) => {
+                    Ok(false)
+                }
                 Identity::Of(id) => Err(self.not_its_own(tenant, &database, &Identity::Of(id))),
                 Identity::Empty | Identity::Unmarked => {
                     write(&connection, place, &tenant.id).await.map(|()| true)
@@ -375,7 +381,7 @@ impl Tenancy {
             ))
         })?;
         match found {
-            Identity::Of(id) if id == tenant.id => Ok(()),
+            Identity::Of(id) if crate::scope::same_id(&id, &tenant.id, tenant.ulid) => Ok(()),
             found => Err(self.not_its_own(tenant, database, &found)),
         }
     }
@@ -396,7 +402,7 @@ impl Tenancy {
                 tenant.key
             ))
         })? {
-            Identity::Of(id) if id == tenant.id => Ok(()),
+            Identity::Of(id) if crate::scope::same_id(&id, &tenant.id, tenant.ulid) => Ok(()),
             Identity::Empty => Ok(()),
             found => Err(self.not_its_own(tenant, database, &found)),
         }

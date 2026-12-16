@@ -202,3 +202,28 @@ async fn the_check_changes_nothing(app: Application) -> laravel::Result<()> {
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn settings_no_tenant_owns_are_warned_about(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    // One of `acme`'s settings, and one under a primary key no tenant has, as a deleted tenant's,
+    // or a ULID still in uppercase from before Laravel Rust 0.4, would be.
+    tenancy::central(async {
+        for id in [acme.id.to_string().as_str(), "01KCJ5VQ7XG3M2N8P4R6T9W0YZ"] {
+            db::table("tenant_settings")
+                .insert(db::values! { tenant_id: id, name: "plan", value: "\"pro\"" })
+                .await?;
+        }
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    let (ok, found) = findings(&app).await;
+    // Nothing reads them, so no tenant can reach them: it's only a warning.
+    assert!(ok, "{found:?}");
+    assert!(has(&found, "warn", "records-unowned", None), "{found:?}");
+
+    Ok(())
+}

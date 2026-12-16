@@ -124,10 +124,10 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - Job pipelines behind the events: listeners run where the event is dispatched, so dispatch a job from one.
 - Queued event listeners: a package's events are dispatched in the central context and can't be queued yet.
 - Mail settings for each tenant: keep a sender address in [tenant settings](/guide/tenants#settings) and set it on each message yourself.
-- Backups and restore: Laravel Rust 0.3 gives a package no database dump that includes data.
+- Backups and restore: Laravel Rust 0.4 gives a package no database dump that includes data.
 - Stopping an impersonation without logging out: an admin who [impersonates](/guide/impersonation) a user stays signed in as them until they log out.
 - Closing tenants with [shared tables](/guide/isolation-modes#shared-tables): a closed tenant's key would be free before its rows were deleted, so `.closing_tenants` is refused with `TENANCY_ISOLATION=rows`.
 - A cache store that prefixes every key for you: Laravel Rust's `cache::memo()` keys aren't prefixed by the store, so a memo read on both sides of identification would cross from central to tenant. Use `tenancy::cache::key`.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
-- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.3 dispatches no event before it drops tables, so run `tenants:drop` first.
+- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.4 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

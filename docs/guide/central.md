@@ -83,3 +83,21 @@ If you call `laravel::rate_limit` directly, prefix the key with `tenancy::cache:
 ```rust
 let key = tenancy::cache::key(&format!("login:{}", user.id));
 ```
+
+### Login attempts
+
+Laravel's `auth.attempt(..).throttle(limit)` counts attempts under `login:{email}|{ip}`, with no tenant in the name. With the database cache store in `database` or `schema` isolation, that count is kept in the tenant's own database, so it's fine. On a store every tenant shares, such as Redis, or with `rows` isolation, two tenants with a user `ada@example.com` share one count. A successful login at one tenant then clears the count at the other: someone who can sign in to their own tenant with that email can keep guessing the password at yours.
+
+On a shared store, count login attempts yourself, with the tenant in the key. This is Laravel's [clearing attempts](https://github.com/laravel/rust-framework/blob/0.x/docs/rate-limiting.md#clearing-attempts) example, with `tenancy::cache::key` added:
+
+```rust
+let key = tenancy::cache::key(&format!(
+    "login:{}|{}",
+    login.email.ascii().to_lowercase(),
+    login.request().ip()
+));
+
+rate_limit::attempt(&key, Limit::per_minute(5)).await??;
+auth.attempt(&login.email, &login.password).await?;
+rate_limit::clear(&key).await?;
+```

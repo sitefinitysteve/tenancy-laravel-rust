@@ -166,6 +166,12 @@ pub(crate) fn key_text<M: laravel::model::Model>(model: &M) -> String {
     M::META.key.get(model).to_string()
 }
 
+/// Whether `M`'s primary key is a `laravel::str::Ulid`. Any other key, even text that happens to
+/// look like a ULID, is told apart by case.
+pub(crate) fn keyed_by_ulid<M: laravel::model::Model>() -> bool {
+    std::any::TypeId::of::<M::Key>() == std::any::TypeId::of::<laravel::str::Ulid>()
+}
+
 /// Matches `model`'s row by its primary key.
 pub(crate) fn is_row_of<M: laravel::model::Model>(model: &M) -> laravel::db::Condition {
     M::META.key.eq(M::META.key.get(model).clone())
@@ -195,6 +201,56 @@ pub(crate) fn set_value<M, T>(column: laravel::model::Column<M, T>, model: &mut 
 /// Deletes `model`'s row.
 pub(crate) async fn delete<M: laravel::model::Model>(model: M) -> Result<()> {
     laravel::model::__delete(model).await
+}
+
+/// Runs `future` in the current context with a finish queue of its own, then runs the
+/// `context::on_finish` callbacks `future` registered, still in this context and on its database
+/// connection.
+///
+/// Laravel runs a request's finish callbacks once the whole request is done, after the tenant's
+/// middleware has returned to the central connection, and never runs the ones registered in a
+/// context the package made itself. Run this way, a callback a tenant registers runs as that
+/// tenant, and one registered in central work runs centrally. When `future` is dropped before it
+/// finishes, its callbacks are dropped without running, as Laravel drops a cancelled request's.
+pub(crate) fn finishing<F: Future>(future: F) -> impl Future<Output = F::Output> {
+    // On the heap from the start, so the future that holds this one holds a pointer: a few
+    // futures that start a context, nested, each holding the next, would otherwise outgrow a
+    // thread's stack.
+    let future = Box::pin(future);
+
+    async move {
+        let Some(context) = Context::current() else {
+            return future.await;
+        };
+        let context = context.with_own_finish();
+        let mut unfinished = Unfinished(Some(context.clone()));
+        let output = Box::pin(context.clone().scope(future)).await;
+        unfinished.0 = None;
+
+        if let Some(drain) = context.finish() {
+            // On a task of its own, which starts from the top of a thread's stack: the work ran
+            // deep inside the request's middleware. The task shares the context, and the drain
+            // puts itself back in it, on its database connection.
+            if let Err(error) = laravel::task::spawn(drain).await {
+                laravel::report(laravel::Error::msg(format!(
+                    "the work's finish callbacks stopped: {error}"
+                )));
+            }
+        }
+
+        output
+    }
+}
+
+/// Drops the unrun finish callbacks of work that was dropped before it finished.
+struct Unfinished(Option<Context>);
+
+impl Drop for Unfinished {
+    fn drop(&mut self) {
+        if let Some(context) = self.0.take() {
+            context.close_finish();
+        }
+    }
 }
 
 /// Returns `response` with a body that's read in the current context, on its database connection.

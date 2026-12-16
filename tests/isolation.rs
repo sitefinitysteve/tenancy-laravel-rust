@@ -3741,6 +3741,11 @@ async fn a_tenant_finds_only_its_own_workflow_runs() -> laravel::Result<()> {
 async fn work_still_running_when_its_tenant_is_deleted_never_reaches_the_next_owner_of_the_key(
     app: Application,
 ) -> laravel::Result<()> {
+    // With a schema, the drop waits for such work to end instead, and gives up if it doesn't:
+    // `with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`.
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
+        return Ok(());
+    }
     app.command("migrate --force").await.assert_successful();
     let first = tenant("acme").await?;
     first
@@ -3925,4 +3930,184 @@ async fn a_tenant_given_a_deleted_tenants_key_inherits_nothing_left_under_its_na
         Ok(())
     })
     .await
+}
+
+/// Registers a finish callback that records, once the current work is done, which tenant it ran
+/// as, in whichever database it reaches.
+fn record_on_finish(label: &'static str) {
+    laravel::context::on_finish(move || async move {
+        let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+        create!(Project {
+            name: format!("{label} finished as {name}")
+        })
+        .await?;
+
+        Ok(())
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn a_finish_callback_from_a_tenants_request_runs_as_that_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    // Laravel runs a request's finish callbacks once the whole request is done, after the
+    // tenant's middleware has returned to the central database.
+    app.post("/finish").for_tenant(&acme).await.assert_ok();
+
+    assert_eq!(acme.run(names()).await?, ["finished as acme"]);
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_finish_callback_runs_where_it_was_registered(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+
+    acme.run(async {
+        record_on_finish("acme's run");
+        tenancy::central(async { record_on_finish("central inside acme") }).await;
+        globex
+            .run(async { record_on_finish("globex inside acme") })
+            .await;
+    })
+    .await;
+
+    assert_eq!(acme.run(names()).await?, ["acme's run finished as acme"]);
+    assert_eq!(
+        globex.run(names()).await?,
+        ["globex inside acme finished as globex"]
+    );
+    assert_eq!(names().await?, ["central inside acme finished as central"]);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_finish_callback_from_a_tenants_job_runs_as_that_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    acme.run(async { common::FinishLater.dispatch().await.map(drop) })
+        .await?;
+
+    assert_eq!(acme.run(names()).await?, ["job finished as acme"]);
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_signed_up_during_a_central_request_gets_a_database_of_its_own(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+
+    // Making and migrating a database inside a request is the deepest work the package does in
+    // one: it once overflowed a debug build's stack in an application's sign-up page.
+    app.post("/central/sign-up/acme").await.assert_ok();
+
+    let acme = Tenant::query()
+        .filter(Tenant::slug.eq("acme"))
+        .first_or_fail()
+        .await?;
+    assert!(acme.run(names()).await?.contains(&"signed up".to_owned()));
+    assert!(names().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write()
+-> laravel::Result<()> {
+    // A late write to a dropped schema would reach the schema a new tenant given the key gets. A
+    // database of its own is dropped from under its work instead.
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_DROP_WAIT", "1")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+
+        // Work as `acme` that's between queries: it holds no connection, so the pool would let
+        // it go, but it could take one again at any moment.
+        let (started, waiting) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let busy = acme.run(async {
+            create!(Project { name: "Before" }).await?;
+            let _ = started.send(());
+            let _ = finished.await;
+            create!(Project { name: "After" }).await.map(drop)
+        });
+        let dropped = async {
+            let _ = waiting.await;
+            let first = acme.drop_database().await;
+            let _ = finish.send(());
+
+            first
+        };
+        // Work that starts as `acme` while the drop is under way is refused.
+        // The drop starts as soon as `Before` is written, and waits a second for the work.
+        let refused = async {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            acme.try_run(names()).await
+        };
+        let (busy, first, refused) = futures_util::join!(busy, dropped, refused);
+
+        let error = first.expect_err("the drop waits for the work, and gives up");
+        assert!(
+            format!("{error:#}").contains("TENANCY_DROP_WAIT"),
+            "{error:#}"
+        );
+        let error = refused.expect_err("no work starts as a tenant that's being dropped");
+        assert!(format!("{error:#}").contains("being deleted"), "{error:#}");
+        // Its pool was withdrawn when the drop began, so the work's next query failed rather
+        // than writing, and the schema is as the drop found it.
+        assert!(busy.is_err());
+        assert_eq!(acme.run(names()).await?, ["Rocket", "Before"]);
+
+        // With the work done, it goes ahead.
+        acme.drop_database().await?;
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn with_a_schema_a_tenant_cant_be_dropped_from_its_own_work(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+
+    // It would wait for itself to finish. It's refused at once instead, and nothing goes.
+    let started = std::time::Instant::now();
+    let error = acme
+        .run(async {
+            create!(Project { name: "Rocket" }).await?;
+            acme.drop_database().await
+        })
+        .await
+        .expect_err("a tenant's own work can't drop it");
+
+    assert!(format!("{error:#}").contains("its own work"), "{error:#}");
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+    Ok(())
 }

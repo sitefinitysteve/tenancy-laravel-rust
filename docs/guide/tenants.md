@@ -116,8 +116,10 @@ acme.drop_database().await?;     // drops the database and all of its data
 
 `drop_database()` closes the tenant's connection pool first, so no new work starts on it, then waits for work that's still using the tenant's database, such as an open transaction or a streamed export, before it deletes anything. It waits up to `TENANCY_DROP_WAIT` seconds (default: `30`). If the work isn't done by then, nothing is dropped and `drop_database()` returns an error, so you can try again. That way a late write from a deleted tenant can't land in a database, schema, or set of rows that a new tenant later gets under the same key.
 
+No new work starts as the tenant while the drop is under way. With `rows` or `schema` isolation, the drop waits for every piece of the tenant's work to end, so it's refused from the tenant's own work, which would wait for itself: call it from central work instead.
+
 ::: warning
-Laravel Rust 0.3's pool can still hand out a connection that a query was taking just as the pool closed. Stop a tenant's work before you delete it, and don't reuse its key straight away. See [Isolation](/guide/isolation).
+Work in other processes isn't seen. Laravel Rust's pool (0.3 and 0.4) can still hand it a connection that a query was taking just as the pool closed. Stop a tenant's work before you delete it, and don't reuse its key straight away. See [Isolation](/guide/isolation).
 :::
 
 `create_database()` is idempotent. If the tenant's database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).

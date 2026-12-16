@@ -433,7 +433,9 @@ fn began_with(session: &Session, owner: Owner, tenant: Option<&Bound>) -> bool {
     };
 
     key.as_deref() == Some(tenant.key.as_str())
-        && session.get::<String>(owner.id).as_deref() == Some(tenant.id.as_str())
+        && session
+            .get::<String>(owner.id)
+            .is_some_and(|id| crate::scope::same_id(&id, &tenant.id, tenant.ulid))
 }
 
 /// Replaces the request's session, which began somewhere else, with a new, empty one.

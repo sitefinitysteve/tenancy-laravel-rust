@@ -36,7 +36,7 @@ use crate::scope;
 use crate::tenancy::Tenancy;
 use crate::tenant::not_turned_on;
 
-const TABLE: &str = "tenant_settings";
+pub(crate) const TABLE: &str = "tenant_settings";
 
 /// The longest a setting's name may be.
 const MAX_NAME: usize = 191;

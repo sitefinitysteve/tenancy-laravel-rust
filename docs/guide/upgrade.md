@@ -1,5 +1,83 @@
 # Upgrading
 
+## To 0.18 from 0.17
+
+0.18 moves to Laravel Rust 0.4, and supports the features 0.4 adds that would otherwise cross tenants.
+
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-18-from-0-17) for a prompt you can paste into it.
+
+### Laravel Rust 0.4
+
+**Impact:** High.
+
+0.18 works with Laravel Rust 0.4 releases only. Update both together, keeping your features:
+
+```toml
+laravel-rust = { version = "0.4", features = ["database-postgres"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.18" }
+```
+
+Then follow Laravel Rust's own [upgrade guide](https://github.com/laravel/rust-framework/blob/0.x/docs/upgrade.md#v0-4-0). Do the same to your tenant migrations as to your central ones, such as the validation rules that now take an array. Users who chose "remember me" sign in once more when their sessions end, as Laravel's guide says.
+
+### `run` and `try_run` need a `Send` result
+
+**Impact:** Low.
+
+`Tenant::run` and `try_run` now require the future's output to be `Send`, because it's held while the tenant's [finish callbacks](#finish-callbacks-run-as-their-tenant) run. A block that returns an `Rc` or a `MutexGuard` no longer compiles: return owned data instead.
+
+### ULID primary keys
+
+**Impact:** Medium, for tenant models keyed by `laravel::str::Ulid`. Nothing for any other key.
+
+Laravel Rust 0.4 writes ULIDs in lowercase where 0.3 wrote them in uppercase, so a tenant's primary key reads in lowercase from now on. Laravel's guide has you lowercase the keys you stored, in a migration. Do that for your tenants table, then for the package's own central tables, which record tenants' primary keys too:
+
+```sql
+UPDATE tenant_settings SET tenant_id = lower(tenant_id);
+UPDATE tenant_resources SET tenant_id = lower(tenant_id);
+```
+
+Run the second only if you [sync resources](/guide/syncing). If a synced central model is keyed by a ULID as well, lowercase `resource_id` there too, and the column on each tenant's copy that links it back.
+
+The package still recognizes the uppercase ULIDs it recorded before the upgrade, so these need nothing from you: each tenant's database record (`tenancy_identity`), jobs waiting in the queue, sessions, impersonation tokens, and signed URLs. `tenants:check` warns about settings and memberships still in uppercase. Some names are made from the primary key, though, and now come out in lowercase:
+
+- **Files.** `tenancy::storage::path` gives `tenants/acme/01kc.../` now. On a disk that tells case apart, such as S3 or a Linux file system, move each tenant's folder to its lowercase name.
+- **Cache and Redis.** Keys from `tenancy::cache::key` and `tenancy::redis::key`, and `Throttle` counts, start empty once.
+- **Channels.** `tenancy::broadcast::channel` names change: pages open during the deploy subscribe to the new names when they reload.
+- **Workflows.** A run waiting for a token made with `tenancy::workflow::token` before the deploy waits for the uppercase token, and a token made now doesn't match it, and `tenancy::workflow::find` doesn't return runs started before the deploy. Let tenants' workflow runs finish before you deploy.
+
+### Finish callbacks run as their tenant
+
+**Impact:** Low.
+
+Laravel Rust 0.4 adds `laravel::context::on_finish`. A callback registered in a tenant's request, job, or `run` block runs as that tenant when that work ends, before the response is sent or `run` returns. Laravel alone would run a request's callbacks after the tenant's middleware had returned, on the central connection, and never run those registered in `run`. See [How tenants are kept apart](/guide/isolation#what-s-guaranteed).
+
+### Unique jobs and login throttles
+
+**Impact:** Low.
+
+Two features new in Laravel Rust 0.4 name their locks and counts without a tenant:
+
+- A [unique job](/guide/queues#unique-jobs)'s lock: put the tenant in `unique_id` with `tenancy::cache::key`. With the database cache store in `database` or `schema` isolation, also set `DB_CACHE_LOCK_CONNECTION` to your central connection, or the lock is never let go of.
+- `auth.attempt(..).throttle(..)`: on a cache store every tenant shares, or with `rows` isolation, count attempts yourself. See [Login attempts](/guide/central#login-attempts).
+
+### `db::transaction` outside `run`
+
+**Impact:** Low.
+
+`db::transaction(..)` takes its connection when it's called, not when it's awaited, in Laravel Rust 0.3 and 0.4 alike. Built outside `acme.run(..)` and awaited inside it, it runs on the connection outside, usually your central one. On SQLite, Laravel Rust 0.4 starts every transaction with `BEGIN IMMEDIATE`, so such a transaction now also holds your central database's write lock. Build it inside: `acme.run(async { db::transaction(..).await })`. See [Running code as a tenant](/guide/running-as-a-tenant).
+
+### Deleting a tenant
+
+**Impact:** Medium with `rows` or `schema` isolation. Low otherwise.
+
+While `drop_database()` runs, no new work starts as that tenant: a request for it gets a `503`, a job fails and is retried, `run` panics, and `try_run` returns an error. With `rows` or `schema` isolation, the drop now also waits for every piece of the tenant's work to end, within `TENANCY_DROP_WAIT`, and is refused from the tenant's own work, such as a "delete my account" route on the tenant's domain. Delete tenants from central work: a central request, a job without `TenantAware`, or a command. See [Creating and dropping](/guide/tenants#creating-and-dropping).
+
+### Isolated commands in `tenants:run`
+
+**Impact:** Low.
+
+A command marked `isolated` that you run with [`tenants:run`](/guide/commands#tenants-run) now takes its lock for each tenant apart, so a run still going for one tenant skips only that tenant.
+
 ## To 0.17 from 0.16
 
 Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-17-from-0-16) for a prompt you can paste into it.

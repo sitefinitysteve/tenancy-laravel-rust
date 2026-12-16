@@ -4,6 +4,57 @@ Each version with changes you have to make has a prompt here. Copy the one for t
 
 If you prefer to apply the changes yourself, or want the full details for each change, see the [upgrade guide](/guide/upgrade).
 
+## To 0.18 from 0.17
+
+This one also moves the application to Laravel Rust `0.4`. The prompt has your agent apply Laravel's own upgrade steps, then the package's, and tell you what's left for deploy. Applications whose tenants are keyed by ULIDs have a data migration to review. The agent writes it but never runs it against production.
+
+```text
+Upgrade this application from tenancy-laravel-rust 0.17 to 0.18 and Laravel Rust 0.4. Follow these steps in order. Never run migrations or SQL against production or staging databases, never move files in production storage, never edit secrets in .env files, and never print secrets or credentials. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade#to-0-18-from-0-17 for full details.
+
+0. Find the current versions.
+   Read the tenancy-laravel-rust and laravel-rust versions in Cargo.toml and Cargo.lock.
+   - If tenancy-laravel-rust is older than 0.17, stop here. Apply the earlier sections of https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade in order first (their prompts are further down https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent), and ask the human before going further.
+   - If it's 0.17, continue with step 1.
+
+1. Upgrade to Laravel Rust 0.4 and bump tenancy to 0.18.
+   - In Cargo.toml, change laravel-rust to "0.4" (keeping its existing features) and tenancy-laravel-rust to "0.18" (typically `tenancy = { package = "tenancy-laravel-rust", version = "0.18" }`), then run `cargo update -p laravel-rust -p tenancy-laravel-rust`.
+   - Follow Laravel Rust's own upgrade guide for 0.4: read docs/upgrade.md bundled with the installed laravel-rust crate (in ~/.cargo/registry/src/*/laravel-rust-0.4.*/docs/upgrade.md) and apply every step that applies. Search tenant migrations (database/migrations/tenant/) and tenant code as well as central code: validation rules that now take an array (`one_of`, `not_one_of`, `contains`, `doesnt_contain`), fields or methods named `load_where`, `TypesenseEngine {` literals, and `Ulid` usage.
+   - Tell the human that users who chose "remember me" will sign in once more when their sessions end (a Laravel 0.4 change).
+
+2. Fix `run` and `try_run` blocks that return something not `Send`.
+   `tenant.run(..)` and `tenant.try_run(..)` now need the block's result to be `Send`. Run `cargo build`; for each error at a `run` or `try_run` call about `Send`, change the block to return owned data (no `Rc`, `RefCell` borrow, or `MutexGuard`).
+
+3. Move `db::transaction` inside tenant work.
+   Search for `.run(db::transaction(`, `.try_run(db::transaction(`, and other places where a `db::transaction(..)` future is made outside `run`, `try_run`, `for_tenant`, or `tenancy::central` and awaited inside it. It takes its connection when it's called, so it runs on the outer connection. Change each to `tenant.run(async { db::transaction(..).await })`.
+
+   Also, if TENANCY_ISOLATION is rows or schema, search for `drop_database(` and `tenants:drop` called from a tenant's own work (a route on the tenant's domain, a `TenantAware` job, or inside `run`). Those are now refused: move them to central work (a central route, a job without `TenantAware`, or a command), and report each to the human.
+
+4. Key unique jobs and login throttles by tenant.
+   - Search for `#[job(unique` and `unique_for`. For each job that also has `TenantAware`, make `unique_id` return `tenancy::cache::key(..)` around its ID. If the app uses the database cache store (CACHE_STORE=database in .env.example or config) with TENANCY_ISOLATION=database or schema, tell the human to set DB_CACHE_LOCK_CONNECTION to the central connection's name in every environment (read .env.example and config only; don't print .env values). See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues#unique-jobs.
+   - Search for `.throttle(` on `auth.attempt`. If the cache store is shared by all tenants (Redis, or anything with TENANCY_ISOLATION=rows), replace it with the rate-limit example at https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/central#login-attempts. With the database cache store and database or schema isolation, leave it.
+
+5. Check for ULID tenant primary keys.
+   Find the tenant model (the type given to TenancyServiceProvider). If its primary key is a `Ulid` (`laravel::str::Ulid`, or `ulid::Ulid` before this upgrade):
+   - Write the migration Laravel's upgrade guide describes for the tenants table and every column that references it.
+   - In the same central migration, lowercase the package's records: `UPDATE tenant_settings SET tenant_id = lower(tenant_id)` if the app uses tenancy settings, and `UPDATE tenant_resources SET tenant_id = lower(tenant_id)` if it syncs resources (`tenancy::sync`). If a synced central model is ULID-keyed too, also lowercase `tenant_resources.resource_id` and the copy model's link column in a tenant migration. Skip any table that doesn't exist.
+   - Search for `tenancy::storage::path`. If tenant files are on a disk that tells case apart (S3, or local storage on Linux), tell the human each tenant's folder `tenants/<key>/<ULID>/` must be renamed to the lowercase ULID in every environment. Don't move files yourself.
+   - Search for `tenancy::workflow::`. If the app uses it, tell the human to let tenants' workflow runs finish before deploying: runs waiting for a token made before the deploy won't resume, and `tenancy::workflow::find` won't return runs started before it.
+   - Tell the human that tenant cache and Redis keys, Throttle counts, and broadcast channel names start fresh once, and that `laravel tenants:check` warns about settings or memberships still in uppercase after the migration.
+   - Run the migration only against a local development database that's clearly not production.
+   If the key isn't a ULID, skip this step.
+
+6. Verify and report back.
+   - Run `cargo build`, `cargo clippy --all-targets`, and `cargo test`.
+   - Report back to the human:
+     - The laravel-rust and tenancy-laravel-rust versions upgraded from and to.
+     - Each file changed, and each Laravel 0.4 upgrade step applied.
+     - Any `run`/`try_run` blocks changed (step 2) and transactions moved (step 3).
+     - Unique jobs and login throttles changed, and whether DB_CACHE_LOCK_CONNECTION must be set (step 4).
+     - For ULID keys: the migration written, and the storage folders and workflow runs to deal with before deploy (step 5).
+     - The "remember me" sign-in note.
+     - Build, clippy, and test results, plus any open questions or manual steps left before deploy.
+```
+
 ## To 0.17 from 0.16
 
 0.17 records in each tenant's database which tenant it belongs to. Databases made by earlier versions don't say yet, and a tenant whose database doesn't say can't run, so `tenants:adopt` has to run once in every environment after you deploy. The prompt has your agent find what needs changing and tell you what to run where. It never runs `tenants:adopt` against production itself.

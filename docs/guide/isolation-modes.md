@@ -258,6 +258,12 @@ The application refuses to start with `TENANCY_OPEN_TENANT_WAIT` set and `TENANC
 
 If you run many active tenants at once, you can also put a connection pooler like PgBouncer in session mode in front of PostgreSQL.
 
+### Short-lived passwords
+
+Laravel Rust 0.4 lets a connection sign in with a password that expires, such as an RDS IAM token, through a [`password_provider`](https://github.com/laravel/rust-framework/blob/0.x/docs/database.md#short-lived-passwords) on its config. Give your central connection one, and tenants' connections to the same server, as the same user, use it too: each tenant's pool asks it for a password whenever it opens a connection, and so do `create_database()`, `drop_database()`, and the package's checks.
+
+A tenant that signs in as anyone else never gets it. A tenant with a [server of its own](/guide/tenants#a-database-server-of-the-tenant-s-own) signs in with the credentials in that server's URL, and tenants with users of their own (`TENANCY_DATABASE_USERS`, `TENANCY_SCHEMA_USERS`) sign in with the passwords the package gives them. Your provider is never asked for them, so your central login's password never goes to another server.
+
 ### Loops over every tenant
 
 A tenant's pool counts toward the limit whether a request, a job, or a scheduled loop opened it. A loop over every tenant in your web process closes the idle pools your web requests were using, and they reopen, and are checked again, the next time they're needed. Run scheduled loops and queue workers in processes of their own: each process has its own pools and its own limit. Count every process when you compare `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` with your server's `max_connections`.

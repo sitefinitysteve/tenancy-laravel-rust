@@ -40,6 +40,7 @@ export default defineConfig({
           { text: 'The central application', link: '/guide/central' },
           { text: 'How tenants are kept apart', link: '/guide/isolation' },
           { text: 'The tests behind each guarantee', link: '/guide/proof' },
+          { text: "How it's built and checked", link: '/guide/how-its-built' },
           { text: 'Design decisions', link: '/guide/design' },
           { text: 'User impersonation', link: '/guide/impersonation' },
         ],

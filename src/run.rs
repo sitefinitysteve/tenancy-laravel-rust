@@ -44,5 +44,29 @@ fn run<'a, C: Command>(
     console: &'a mut Console,
 ) -> Pin<Box<dyn Future<Output = laravel::Result<u8>> + Send + 'a>> {
     // A command's `handle` takes it by value, so it's parsed again for each tenant.
-    Box::pin(async move { parse::<C>(&args)?.handle(console).await })
+    Box::pin(async move {
+        let command = parse::<C>(&args)?;
+        // Laravel takes an `isolated` command's lock around `handle` when it runs the command
+        // itself. Run here, the lock is taken the same way, with the tenant in its name, so one
+        // tenant's run doesn't stop another's.
+        let Some(isolation) = C::ISOLATION.filter(|isolation| isolation.by_default) else {
+            return command.handle(console).await;
+        };
+        let name = <C as clap::CommandFactory>::command().get_name().to_owned();
+        let mut key = format!("framework/command:{}:{name}", name.len());
+        if let Some(id) = command.isolatable_id() {
+            key.push(':');
+            key.push_str(&id);
+        }
+        let lock = laravel::cache::lock(
+            &crate::cache::key(&key),
+            command.isolation_lock_expires_at(),
+        )?;
+        if let Some(code) = lock.get(|| command.handle(console)).await? {
+            return Ok(code);
+        }
+        console.line(format!("The [{name}] command is already running."));
+
+        Ok(isolation.exit_code)
+    })
 }

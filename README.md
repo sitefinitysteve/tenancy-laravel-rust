@@ -28,7 +28,7 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 
 ## Installation
 
-The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.3` release.
+The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.4` release.
 
 ```toml
 # Cargo.toml
@@ -158,7 +158,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Closing tenants | ❌ | ✅ | 🟡 | [`close_in`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#closing-tenants) and `reopen`; an hourly `tenants:prune` deletes due tenants with their databases |
 | Staged migration rollouts | ❌ | ✅ | ✅ | [`tenants:migrate --first acme --chunk 50`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure |
 | Signed URLs for one tenant | ❌ | ✅ | ✅ | [`tenancy::url::signed_route`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#signed-urls-for-one-tenant) signs the tenant's primary key into the URL |
-| Backups and restore | ❌ | ❌ | 🟡 | Not here yet: Laravel Rust 0.3 gives a package no dump that includes data |
+| Backups and restore | ❌ | ❌ | 🟡 | Not here yet: Laravel Rust 0.4 gives a package no dump that includes data |
 | **Tenants** | | | | |
 | Tenant model | ✅ | ✅ | ✅ | Your own model with [`impl Tenantable`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants) |
 | `data` column, virtual attributes | ✅ | ➖ | ➖ | Your model uses ordinary typed columns |
@@ -187,7 +187,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Create and drop tenant databases | ✅ | ✅ | ✅ | `create_database()`, `drop_database()` |
 | Hardened tenant connections | ✅ | ✅ | ✅ | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), that another tenant already uses, or that records another tenant as its owner, is refused before its first use. [Checked again](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0` |
 | Block SQLite `ATTACH` | ✅ | ✅ | ✅ | Always on: a tenant's SQLite connection [refuses](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation#whats-guaranteed) `ATTACH`, `DETACH` and `VACUUM INTO`, and only those statements, so a column named `attach` still works |
-| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | ❌ | Not supported: Laravel Rust 0.3 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-drop) first |
+| Drop tenant DBs on `migrate:fresh` | ✅ | 🟡 | ❌ | Not supported: Laravel Rust 0.4 has no event before `migrate:fresh` drops tables; run [`tenants:drop`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-drop) first |
 | **Identification and routes** | | | | |
 | By subdomain | ✅ | ✅ | ✅ | Enabled automatically |
 | By custom domain | ✅ | ✅ | ✅ | [`find_by_domain`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification#a-domain-of-the-tenants-own) |
@@ -235,8 +235,12 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Testing helpers | ✅ | ✅ | ✅ | [`for_tenant` and `with_tenant_session`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing) |
 | Resource syncing | ✅ | 🟡 | 🟡 | [One-way syncing](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing) from central to attached tenants; `database` and `schema` isolation only (`rows` refused in v1); no soft-delete syncing yet |
 | Vite, `tenant_asset()` | ✅ | 🟡 | 🟡 | Route [`tenancy::storage::asset`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#serving-a-tenants-files) for tenant files; Vite builds shared app assets |
-| Inertia | ✅ | ✅ | ✅ | Used in the [example app](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/example-app) |
+| Inertia | ✅ | ✅ | ✅ | Works as it is: pages render inside the tenant's request |
 | Telescope tags | ✅ | ➖ | ➖ | No Telescope in Laravel Rust |
+
+## How it's built
+
+The package is written with AI coding agents, directed by its maintainer: Claude Opus 5.5 and Claude Fable 5.2 (Anthropic), GPT-6.3 Astra in Codex (OpenAI), and Gemini 4 Neon (Google). No other models are used. What protects your tenants is the test suite, not the models: every guarantee has a test, every fix ships with a test that fails without it, and the whole suite runs on SQLite, PostgreSQL, and MySQL. [How it's built and checked](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/how-its-built) has the details.
 
 ## What is in this repository
 
@@ -245,7 +249,6 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `src/` | The package. |
 | `tests/` | The package's tests, which run a small application with two or more tenants and check they never see each other's data. Run them with `cargo test`. |
 | `docs/` | The documentation site (VitePress). Run `npm install` then `npm run dev` inside it. |
-| `example-app/` | An application made with `laravel new example-app --rust`, with the React starter kit's sidebar, login, and settings pages ported onto it. Signed-in users switch between their tenants with a picker in the sidebar and create new ones. Each tenant has its own database, a team synced from the central users, and CSV exports that a queued job writes to the tenant's own folder. See [Running the example app](CONTRIBUTING.md#running-the-example-app). |
 
 ## Contributing
 
@@ -257,7 +260,7 @@ How to set up, test, and work on the package is in [CONTRIBUTING.md](CONTRIBUTIN
 > This is a community package. It is **not an official Laravel package**, it is not made by the Laravel team, and it is not affiliated with Laravel or with Tenancy for Laravel. The Laravel name and logo belong to Laravel Holdings Inc. and are used here only to say which framework this package is for.
 
 > [!WARNING]
-> Early software. Laravel Rust is in beta, and this package works with any `0.3` release. CI tests the oldest and the newest every day. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
+> Early software. Laravel Rust is in beta, and this package works with any `0.4` release. CI tests the oldest and the newest every day. A database per tenant is tested with SQLite, PostgreSQL 18, and MySQL 8.4. Shared tables and a schema per tenant are tested with PostgreSQL 18.
 
 ## License
 
