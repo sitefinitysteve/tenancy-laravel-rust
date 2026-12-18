@@ -856,15 +856,30 @@ async fn a_workflow_lookup_moved_to_another_tenant_while_it_reads_returns_an_err
         app.command("queue:work --stop-when-empty").await;
         let waiting = acme.run(async { token("decision") }).await;
 
-        // Each lookup starts as acme, which passes its check, and is left waiting on the store.
+        // Each lookup starts as acme, which passes its check, and is left waiting on the store. A
+        // fast store can answer on the first poll, which finishes the lookup as acme, so that one
+        // is built again until one is left waiting.
         let lookups = acme
             .run(async {
-                let lookups: [futures_util::future::BoxFuture<'static, _>; 2] =
-                    [find(id).boxed(), waiting_for(waiting).boxed()];
                 let mut started = Vec::new();
-                for mut lookup in lookups {
-                    let polled = futures_util::poll!(&mut lookup);
-                    assert!(polled.is_pending(), "the store answered before it was read");
+                for which in 0..2 {
+                    let waiting = waiting.clone();
+                    let build = move || -> futures_util::future::BoxFuture<'static, _> {
+                        if which == 0 {
+                            find(id).boxed()
+                        } else {
+                            waiting_for(waiting.clone()).boxed()
+                        }
+                    };
+                    let lookup = 'build: {
+                        for _ in 0..200 {
+                            let mut lookup = build();
+                            if futures_util::poll!(&mut lookup).is_pending() {
+                                break 'build lookup;
+                            }
+                        }
+                        panic!("the store always answered before it was read");
+                    };
                     started.push(lookup);
                 }
                 started
