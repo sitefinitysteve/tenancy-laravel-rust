@@ -4,6 +4,55 @@ Each version with changes you have to make has a prompt here. Copy the one for t
 
 If you prefer to apply the changes yourself, or want the full details for each change, see the [upgrade guide](/guide/upgrade).
 
+For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
+
+## To 0.19 from 0.18
+
+The prompt turns on strict mode and fixes the workflow starts that 0.19 refuses. Strict mode changes how central work runs, so the agent lists every change it makes for you to review.
+
+```text
+Upgrade this application from tenancy-laravel-rust 0.18 to 0.19. Follow these steps in order. Never run migrations or SQL against production or staging databases, never edit secrets in .env files, and never print secrets or credentials. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade#to-0-19-from-0-18 for full details.
+
+0. Find the current version.
+   Read the tenancy-laravel-rust version in Cargo.toml and Cargo.lock. If it's older than 0.18, stop and apply the earlier prompts on https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent first. If it's 0.18, change it to "0.19" and run `cargo update -p tenancy-laravel-rust`.
+
+1. Fix workflow starts and lookups.
+   Search for `tenancy::workflow::start`, `tenancy::workflow::find`, and `tenancy::workflow::waiting_for`. Each must be awaited as the same tenant that built it, or centrally if it was built centrally. Separate `run` blocks for the same tenant are fine. Where one is built as one tenant and awaited as another or centrally, move the build next to the await. Remove any `.attribute("tenant", ..)`, `.attribute("tenant_id", ..)` or `.attribute("tenancy.owner", ..)` on a start. Replace `laravel::workflow::PendingStart` in type annotations for these values with `tenancy::workflow::PendingStart`. Find code that reads `tenant_id` from a run's attributes: that attribute is gone, and `tenancy.owner` must not be read or set by the application. Runs started before 0.19 are no longer returned by `find` or `waiting_for`, so a handler that looks a run up before resuming it can't resume them. List the routes that look runs up, and tell the human that every unfinished run (pending, delayed, waiting, running, or holding a claimed token) must finish or be cancelled before the upgraded application takes workflow traffic, since an ordinary 0.19 resume could otherwise reach an old run. There's no safe way to keep them.
+   Central tokens are now prefixed `central:` too: find central code that resumes, waits for, or looks up a run with a token written by hand, and build it with `tenancy::workflow::token(..)` inside central work instead.
+
+1a. Check the tenant model's primary key.
+   If it's a `String` that can hold capital letters (not an integer, UUID or ULID), tell the human that each capital now goes in cache keys, Redis keys, storage paths, channel names and workflow tokens as `=` and the lowercase letter, so before deploying, with every worker and process that writes files stopped until the new version is running, such a tenant's files must be moved to their new directory, the directories of deleted tenants under `tenants/<key>/` with capitals in their name deleted or set aside (a later tenant could read them on a case-insensitive disk), and Redis keys kept without an expiry handled the same way. Its cache starts empty. Change nothing yourself.
+
+1b. Fix signed links.
+   Search for `tenancy::url::signed_route` and `tenancy::url::temporary_signed_route`. On a central domain (in jobs, commands and central requests, where links are built on APP_URL) each must point at a route that runs `IdentifyTenantByPath` outside the `api` group, or is in the `api` group with TENANCY_HEADER or TENANCY_ORIGIN set, or it now returns an error. Also list any route outside both the `web` and `api` groups that could answer a tenant-signed route's path, such as a catch-all or fallback: tenant links there are now refused. List each one that doesn't for the human; don't add middleware to a route without asking.
+
+1c. Check synced memberships on MySQL.
+   If the central database is MySQL or MariaDB (DB_CONNECTION and DATABASE_URL in .env.example) and a central migration calls `tenancy::sync::tables!()`, add a new central migration that changes the collation of `tenant_resources`, exactly as the "Synced memberships compare tenants exactly on MySQL" section of the upgrade guide shows. Don't run it. Tell the human to run it before or right after deploying, and that `tenants:check` fails with `attachments-ignore-case` until it has run. Skip this step on PostgreSQL and SQLite.
+
+1d. Rename tenants with `rename`.
+   If the provider calls `.sync::<..>()` or `.provision_with::<..>()`, search for `update!` of the tenant model that sets its route key (the column named by `route_key` in its `#[model(..)]`), and for updates of that column through `Tenant::query()`, `db::table(..)` or raw SQL. Replace each with `tenant.rename("new-key").await?`: an update that changes the route key now returns an error. If the tenant model implements `Tenantable::tenant_key` itself, or its database name comes from its key (no `Database::column` in `Tenantable::database()`), list those renames for the human instead of changing them, since the rename is refused, or moves the tenant to a database that doesn't exist yet.
+
+2. Turn on strict mode.
+   - Set TENANCY_STRICT=true in .env.example (not .env).
+   - In deploy scripts, CI, and docs, change `migrate` and `db:seed` for central migrations to pass `--database` with the central connection's name (DB_CONNECTION in .env.example).
+   - In each console command and scheduled task, wrap queries on central models or tables in `tenancy::central(async { .. }).await`. The built-in `tenants:*` commands need nothing.
+   - Give every queued job `TenantAware` (`fn middleware(&self) -> TenantAware`), central jobs included. Where tenant work dispatches a job meant to run centrally, wrap the dispatch in `tenancy::central(async { .. }).await`, or it runs as the tenant.
+   - In workflows, wrap every step that queries in `tenancy::queue::as_tenant(..)`.
+   - In tests, keep the same setting so tests enforce the same rules.
+
+2a. Don't turn on provisioning.
+   0.19 adds optional provisioning (`.provision_with::<R>()`). Don't add it during the upgrade. If the application already calls `provision_with`, tell the human that every existing tenant must be adopted with `laravel provisioning:adopt --tenant <key>` before the new version takes traffic.
+
+3. Run `cargo build`, `cargo clippy --all-targets`, and `cargo test`, and fix what fails.
+
+4. Report back to the human:
+   - Each workflow start or lookup you moved, the routes that look runs up, and each signed link that points at a route that can't identify its tenant.
+   - Each command, task, and job you changed for strict mode.
+   - The `tenant_resources` migration you added, if any, and that it must be run.
+   - That TENANCY_STRICT=true must be set in every environment's .env, and central migrations run with `--database <central connection>`.
+   - The test results.
+```
+
 ## To 0.18 from 0.17
 
 This one also moves the application to Laravel Rust `0.4`. The prompt has your agent apply Laravel's own upgrade steps, then the package's, and tell you what's left for deploy. Applications whose tenants are keyed by ULIDs have a data migration to review. The agent writes it but never runs it against production.

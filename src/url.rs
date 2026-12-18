@@ -5,10 +5,13 @@
 //! builds links on `APP_URL`, your central domain. [`to`] builds them on the domain of the tenant
 //! the work runs as, wherever it runs.
 
+use std::any::type_name;
+
 use laravel::Result;
 
+use crate::config::TenancyConfig;
 use crate::scope;
-use crate::tenancy::Tenancy;
+use crate::tenancy::{Tenancy, central_domains, host_of};
 
 /// The absolute URL of `path` on the domain of the tenant the current work runs as, as
 /// [`TenantOperations::url`](crate::TenantOperations::url) builds it, or on the central domain
@@ -65,12 +68,15 @@ pub(crate) const TENANT: &str = "_tenant";
 /// the rest go in the query string. Pass a model's route key, not the model.
 ///
 /// Outside a request, as in a queued job, Laravel builds the URL on `APP_URL`, as it does every
-/// URL. That's right for tenants identified by path or header, but not for one on its own domain
-/// or subdomain, whose request would come to another host than the one signed.
+/// URL. On a central domain like that, the route must identify its tenant, by its path with
+/// [`IdentifyTenantByPath`](crate::http::IdentifyTenantByPath) or by a header in the `api` group,
+/// or there'd be no telling which tenant the link was for, and it isn't made. A tenant on its own
+/// domain or subdomain signs its links during a request there.
 ///
 /// # Errors
 ///
-/// Returns an error in the central context, for a parameter named `_tenant`, and wherever
+/// Returns an error in the central context, for a parameter named `_tenant`, for a link on a
+/// central domain to a route that doesn't identify its tenant, and wherever
 /// `laravel::url::signed_route` does.
 ///
 /// # Panics
@@ -86,8 +92,9 @@ where
     V: laravel::url::RouteParam,
 {
     let (parameters, id) = tenant_parameters("tenancy::url::signed_route()", parameters)?;
+    let url = carries_tenant(laravel::url::signed_route(handler, parameters)?, &id)?;
 
-    carries_tenant(laravel::url::signed_route(handler, parameters)?, &id)
+    checked_where_brought(url, type_name::<H>())
 }
 
 /// A signed URL, as [`signed_route`] builds it, that stops working at `expiration`, as
@@ -112,10 +119,49 @@ where
 {
     let (parameters, id) = tenant_parameters("tenancy::url::temporary_signed_route()", parameters)?;
 
-    carries_tenant(
+    let url = carries_tenant(
         laravel::url::temporary_signed_route(handler, expiration, parameters)?,
         &id,
-    )
+    )?;
+
+    checked_where_brought(url, type_name::<H>())
+}
+
+/// `url`, once it's checked that a request bringing it will have its tenant identified. On a
+/// central domain only a route that identifies a tenant by its path, or by a header in the `api`
+/// group, can check that the link is its tenant's. A link to any other route there would be
+/// refused when used, so it isn't made: its handler might otherwise run before the refusal.
+fn checked_where_brought(url: String, handler: &str) -> Result<String> {
+    let config = laravel::config();
+    let config = config.section::<TenancyConfig>();
+    let central = central_domains(config);
+    // An `api` route identifies a tenant only by a header or `Origin`, when one is turned on.
+    let by_header = config.header.is_some() || config.origin;
+    let host = host_of(&url).trim_end_matches('.').to_ascii_lowercase();
+    if !central.contains(&host) {
+        return Ok(url);
+    }
+
+    let identified = crate::framework::with_routes(|routes| {
+        let mut handled = routes
+            .iter()
+            .filter(|route| route.handler == handler)
+            .peekable();
+
+        handled.peek().is_some()
+            && handled.all(|route| crate::http::identifies_tenant(route, by_header))
+    })
+    .unwrap_or(false);
+    if !identified {
+        return Err(laravel::Error::msg(format!(
+            "this link would be on a central domain, where `{handler}`'s route can't tell which \
+             tenant it was signed for: identify the tenant on that route with \
+             `IdentifyTenantByPath`, or put it in the `api` group with `TENANCY_HEADER` or \
+             `TENANCY_ORIGIN` set, or sign the link during a request to the tenant's own domain"
+        )));
+    }
+
+    Ok(url)
 }
 
 /// `url`, once it's checked to name the tenant `id` in its query string, and no other. A route

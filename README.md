@@ -30,6 +30,8 @@ Multi-tenancy for [Laravel Rust](https://laravel.com/rust/docs) applications, as
 
 The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates/tenancy-laravel-rust). Add it under the name `tenancy`, which is what the examples call it. It works with every Laravel Rust `0.4` release.
 
+[Install the agent skills](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/agent-skills) to have your coding agent add tenancy, upgrade the package or audit your application's isolation.
+
 ```toml
 # Cargo.toml
 [dependencies]
@@ -153,10 +155,10 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `tenants:sync` | ✅ | ❌ | ✅ | Reconciles [synced resources](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
 | `tenants:drop` | ✅ | ❌ | ✅ | Drops tenant databases or schemas from the CLI |
 | Reusable CLI tenant filter | ✅ | ❌ | 🟡 | [`tenancy::console::Tenants`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#writing-a-command-of-your-own) adds `--tenant` and `--skip-tenant`; jonobuilds only takes a single `--tenant` |
-| `tenants:check` | ✅ | ❌ | ✅ | [Checks](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-check) your tenants for shared keys or databases, leftover databases, PostgreSQL tenant roles that may connect to central, and pending migrations, and exits `1` on a problem that could leak |
+| `tenants:check` | ✅ | ❌ | ✅ | [Checks](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-check) your tenants for shared keys or databases, leftover databases, PostgreSQL tenant roles that may connect to central, pending migrations and shared cache stores, and exits `1` on a problem that could leak, or with `--require-migrated` until every tenant is migrated |
 | Tenant settings | ✅ | ❌ | ✅ | [`tenant.settings()`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#settings) and `tenancy::settings()`, kept by the tenant's primary key, so a later tenant given the key reads none |
 | Closing tenants | ✅ | ❌ | 🟡 | [`close_in`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#closing-tenants) / `reopen` with hourly `tenants:prune`; experimental in jonobuilds (tracked by key) |
-| Staged migration rollouts | ✅ | ❌ | ✅ | [`tenants:migrate --first acme --chunk 50`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure |
+| Staged migration rollouts | ✅ | ❌ | ✅ | [`tenants:migrate --first acme --chunk 50`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure, and `--plan` shows the stages first |
 | Signed URLs for one tenant | ✅ | ❌ | ✅ | [`tenancy::url::signed_route`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls#signed-urls-for-one-tenant) signs the tenant's primary key into the URL |
 | Backups and restore | ❌ | ❌ | 🟡 | Not here yet (Laravel Rust 0.4 has no data dump); jonobuilds has `tenants:backup` and experimental `tenants:restore` |
 | [**Tenants**](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants) | | | | |
@@ -168,7 +170,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Run code as central | ✅ | ✅ | ✅ | `tenancy::central(..)` |
 | Separate central connection | ✅ | ✅ | ✅ | Uses the default connection; [`TENANCY_STRICT`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/central#strict-mode) rejects unscoped work |
 | `initialize()`, `end()`, `reinitialize()` | ✅ | ✅ | ✅ | [`tenant.run(..)`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/running-as-a-tenant) does the same job as one scope. A global switch can't work here: requests run at the same time, so one tenant's switch would leak into another's request ([why](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/design)) |
-| Event system and job pipelines | 🟡 | ✅ | ✅ | Five DB and maintenance [events](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#events) carrying the tenant model, no job pipelines; v4 and jonobuilds have pipelines |
+| Event system and job pipelines | 🟡 | ✅ | ✅ | Five DB and maintenance [events](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#events) carrying the tenant model. A new tenant's setup can run as a resumable [provisioning](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/provisioning) workflow that keeps it closed until done, but there are no general job pipelines; v4 and jonobuilds have pipelines |
 | `Tenancy::$findWith` | ✅ | ✅ | ✅ | [`.find_with((Tenant::plan, Tenant::domains))`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#loading-relations-with-the-tenant) on `TenancyServiceProvider` |
 | Pending tenants | ✅ | ✅ | 🟡 | Opt-in [`HasPending`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#pending-tenants) with `pull_pending` and `tenants:pending-*` (no `--older-than-days`); jonobuilds doesn't support MySQL |
 | Maintenance mode for one tenant | ✅ | ✅ | ✅ | Opt-in [`MaintenanceMode`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#maintenance-mode) + `.maintenance_mode()`, typed `TenantDownForMaintenance` (`503`) |

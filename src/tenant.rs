@@ -2,16 +2,29 @@ use std::any::Any;
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 
 use laravel::Result;
-use laravel::db::Value;
+use laravel::db::{self, Value};
 use laravel::model::{Column, IntoEager, Model, ModelList};
 use laravel::time::Timestamp;
 
 use crate::events::{Announce, Happened};
 use crate::tenancy::Tenancy;
 use crate::{framework, scope};
+
+/// A route key column's value as the default [`Tenantable::tenant_key`] gives it, or `None` for
+/// a value that isn't text or an integer.
+pub(crate) fn route_key_text(value: &Value<'_>) -> Option<String> {
+    match value {
+        Value::Text(Some(key)) => Some(key.to_string()),
+        Value::SmallInteger(Some(key)) => Some(key.to_string()),
+        Value::Integer(Some(key)) => Some(key.to_string()),
+        Value::BigInteger(Some(key)) => Some(key.to_string()),
+        Value::UnsignedInteger(Some(key)) => Some(key.to_string()),
+        _ => None,
+    }
+}
 
 /// A model whose rows are your application's tenants.
 ///
@@ -35,6 +48,14 @@ use crate::{framework, scope};
 /// A tenant is known by its key, which is its route key unless you say otherwise: the `slug` above,
 /// or the primary key for a model without a `route_key`. The key names the tenant's database,
 /// appears in your logs, and is what a request's subdomain is matched against.
+///
+/// A tenant is told apart from every tenant before it by its primary key. Never give a new tenant
+/// a primary key an earlier tenant had, even after that tenant is deleted, and never change a
+/// tenant's primary key: a tenant with the primary key and key of a deleted one can't be told
+/// from it, and can be handed what it left behind. Use ULIDs, UUIDs, or an auto-incrementing key
+/// that never hands out a value twice. Delete tenants through the model, whose events take what's
+/// recorded under a tenant's primary key with it, and rename them with
+/// [`rename`](TenantOperations::rename).
 pub trait Tenantable: Model {
     /// The tenant's key: a short, stable name made of lowercase letters, digits, `-`, and `_`.
     /// No two tenants may have the same key: give its column a unique index. Two tenants found
@@ -56,13 +77,9 @@ pub trait Tenantable: Model {
                 )
             });
 
-        match (field.value)(self) {
-            Value::Text(Some(key)) => key.into_owned(),
-            Value::SmallInteger(Some(key)) => key.to_string(),
-            Value::Integer(Some(key)) => key.to_string(),
-            Value::BigInteger(Some(key)) => key.to_string(),
-            Value::UnsignedInteger(Some(key)) => key.to_string(),
-            _ => panic!(
+        match route_key_text(&(field.value)(self)) {
+            Some(key) => key,
+            None => panic!(
                 "`{}::{column}` can't be a tenant key: implement `Tenantable::tenant_key` to return one",
                 Self::META.name
             ),
@@ -286,12 +303,18 @@ pub trait HasPending: Tenantable {
     /// Returns the pending tenants, for [`pull_pending`](TenantOperations::pull_pending) and the
     /// `tenants:pending-*` commands.
     ///
-    /// By default it reads every tenant, and keeps those that [`is_pending`](Self::is_pending)
-    /// says are pending. With many tenants, implement it as a query that reads only those:
+    /// By default it reads every tenant from the central database's writer, and keeps those that
+    /// [`is_pending`](Self::is_pending) says are pending. With many tenants, implement it as a
+    /// query that reads only those. Read from the writer too, so a tenant made a moment ago isn't
+    /// missed while a replica catches up:
     ///
     /// ```ignore
     /// async fn only_pending() -> laravel::Result<Vec<Self>> {
-    ///     Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
+    ///     Tenant::query()
+    ///         .filter(Tenant::pending_since.is_not_null())
+    ///         .use_write_connection()
+    ///         .get()
+    ///         .await
     /// }
     /// ```
     ///
@@ -435,6 +458,139 @@ pub trait TenantOperations: Tenantable {
     /// ```
     fn settings(&self) -> crate::settings::Settings {
         crate::settings::Settings::of(Some(framework::key_text(self)))
+    }
+
+    /// Sets the tenant up in the background with your [recipe](crate::provisioning::Provision):
+    /// builds and migrates its database, runs the recipe's steps, then makes it ready. Until it's
+    /// ready, the tenant answers `404`, and no work runs as it.
+    ///
+    /// Call it centrally, ideally in the transaction that creates the tenant, so a rollback
+    /// leaves neither:
+    ///
+    /// ```ignore
+    /// let provisioning = tenancy::central(async {
+    ///     db::transaction(async |_| {
+    ///         let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
+    ///
+    ///         acme.provision().await
+    ///     })
+    ///     .await
+    /// })
+    /// .await?;
+    /// ```
+    ///
+    /// A tenant has one provisioning in its life. Calling this again returns it, and starts it
+    /// again if its start was lost. It returns an error in a tenant's work, including a job a
+    /// tenant dispatched without `TenantAware`.
+    ///
+    /// A value kept past its tenant's deletion gets an error here, where
+    /// [`provisioning`](Self::provisioning) answers `None`:
+    ///
+    /// ```ignore
+    /// assert!(tenant.provision().await.is_err());
+    /// assert!(tenant.provisioning().await?.is_none());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn provisioning on, in a tenant's work, when
+    /// the tenant's key is [reserved](crate::is_reserved), when the tenant was deleted since this
+    /// value was loaded, and when it changed since, such as a rename, a move to another database,
+    /// or its primary key given to another tenant: load it again. It also returns an error when
+    /// the provisioning under the tenant's primary key was recorded under another key or for
+    /// another database than the tenant has now: check it with `provisioning:adopt`.
+    ///
+    /// Inside a transaction, the provisioning starts once the transaction commits. If starting
+    /// it fails then, the transaction returns a `laravel::db::AfterCommitError` though the tenant
+    /// and its provisioning were saved. The scheduled commands pick it up: `provisioning:dispatch`
+    /// starts a run that wasn't saved, and `workflow:recover` wakes one that was saved but not
+    /// queued.
+    fn provision(&self) -> impl Future<Output = Result<crate::provisioning::Provisioning>> + Send {
+        let tenant = Entry::of(self);
+
+        // Boxed: it holds a central transaction, which callers often call it inside of.
+        Box::pin(crate::provisioning::provision(tenant))
+    }
+
+    /// The tenant's provisioning, or `None` for a tenant that has none, as one made before
+    /// provisioning was turned on, or one deleted since this value was loaded.
+    ///
+    /// ```ignore
+    /// let ready = acme.provisioning().await?.is_some_and(|provisioning| provisioning.is_ready());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn provisioning on, in a tenant's work, and
+    /// when the tenant changed since this value was loaded, such as a rename, a move to another
+    /// database, or its primary key given to another tenant: load it again.
+    fn provisioning(
+        &self,
+    ) -> impl Future<Output = Result<Option<crate::provisioning::Provisioning>>> + Send {
+        let tenant = Entry::of(self);
+
+        async move { crate::provisioning::of_tenant(&tenant).await }
+    }
+
+    /// Gives the tenant the key `key`, and takes what's recorded under its old key with it: its
+    /// provisioning, and its attachments of synced records.
+    ///
+    /// ```ignore
+    /// tenant.rename("acme-corp").await?;
+    /// ```
+    ///
+    /// The tenant's row stays locked until the rename is done, and the rename is refused unless
+    /// the row still has the key this value was loaded with. So a value kept past another rename,
+    /// or past its tenant's deletion, never renames a tenant it no longer describes, or hands it
+    /// what another left. The key is written with a query, what's recorded under the old key is
+    /// moved to it, and then the model is saved, so its `updating` hook runs and `Updated` is
+    /// dispatched as for any update. A listener that runs inside the transaction finds the
+    /// tenant's provisioning and attachments under the new key. Afterwards this value holds the
+    /// tenant as it's saved: with the key the hook gave it, if it gave another, and whatever else
+    /// the hook changed. A hook that puts the old key back renames nothing. The row has the
+    /// hook's key while its update is dispatched, before that key is checked, so a listener that
+    /// runs inside the transaction can't run as the tenant, build or drop its database, read its
+    /// provisioning, or attach or detach its records under any key but the one you asked for.
+    ///
+    /// The rename runs in a central transaction wherever you call it, a tenant's work included.
+    /// Inside a central transaction of yours it joins it, and your transaction decides: if it
+    /// rolls back, so does the rename, though this value keeps the new key (load the tenant
+    /// again), and a listener that runs after commit fails when your transaction commits, which
+    /// then returns its error.
+    ///
+    /// ```ignore
+    /// db::transaction(async |_| {
+    ///     tenant.rename("acme-corp").await?;
+    ///     update_billing(&tenant).await
+    /// })
+    /// .await?;
+    /// ```
+    ///
+    /// Rename tenants only this way. An update that changes the route key, such as
+    /// `update!(tenant { slug: "acme-corp" })`, can't tell which key the row had before it, so
+    /// with syncing or provisioning turned on it returns an error, and nothing is carried to the
+    /// new key. Inside a transaction the update is rolled back when you return that error.
+    ///
+    /// A database named from the tenant's key, as it is by default, gets a new name when the key
+    /// changes. With provisioning, the tenant is then closed until its database is moved there
+    /// and `provisioning:adopt` checks it. A database named in a column stays where it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error, and renames nothing, when the tenant was deleted or renamed since this
+    /// value was loaded (load it again), when `key` can't be a tenant key or is
+    /// [reserved](crate::is_reserved), when another tenant has it, when a provisioning or an
+    /// attachment that a tenant removed without its model's events left under the tenant's
+    /// primary key is recorded under `key`, when the model's route key is its primary key or
+    /// isn't text, when you implement [`tenant_key`](Tenantable::tenant_key) yourself, and when
+    /// the `updating` hook or an `Updated` listener that runs inside the transaction fails. The
+    /// same checks apply to a key the hook gives instead. Keep a unique index on the route key
+    /// column: the check for another tenant with the key can't stop two renames to it at once.
+    /// An `Updated` listener that runs once the transaction commits fails after the rename is
+    /// made: its error is returned, a [`laravel::db::AfterCommitError`], and this value holds the
+    /// renamed tenant.
+    fn rename(&mut self, key: &str) -> impl Future<Output = Result<()>> + Send {
+        Box::pin(rename(self, key.to_owned()))
     }
 
     /// Returns the URL of `path` on the tenant's domain: its [own](Tenantable::domain), or its
@@ -599,6 +755,276 @@ pub trait TenantOperations: Tenantable {
 
 impl<T: Tenantable> TenantOperations for T {}
 
+tokio::task_local! {
+    /// The primary key of each tenant [`rename`] is saving in this task, and the key it asked
+    /// for: its `Updated` event is the rename's own, made once the row was found locked with the
+    /// key the rename started from. A rename started by a listener of another's holds both.
+    static RENAMING: Vec<(String, String)>;
+}
+
+/// The renames under way in the current task.
+fn renaming() -> Vec<(String, String)> {
+    RENAMING.try_with(Clone::clone).unwrap_or_default()
+}
+
+/// Whether [`rename`] is saving the tenant whose primary key is `id`, in the current task.
+pub(crate) fn is_renaming(id: &str) -> bool {
+    renaming().iter().any(|(renaming, _)| renaming == id)
+}
+
+/// Refuses `tenant` under another key than the one [`rename`] asked for, while it saves the
+/// tenant in the current task: the model's `updating` hook may have given the row a key nothing
+/// has checked yet, such as one a removed tenant's provisioning or attachments are recorded
+/// under, and the tenant's own are under the key asked for. Only the rename's own task sees the
+/// row before it commits, so only its work, such as the model's `Updated` listeners, is refused.
+pub(crate) fn refuse_mid_rename(tenant: &Entry) -> Result<()> {
+    let asked = renaming()
+        .into_iter()
+        .find(|(id, key)| *id == tenant.id && *key != tenant.key)
+        .map(|(_, key)| key);
+    match asked {
+        Some(asked) => Err(laravel::Error::msg(format!(
+            "the tenant `{}` is being renamed to `{asked}`, so nothing runs for it under another \
+             key until the rename is done",
+            tenant.key
+        ))),
+        None => Ok(()),
+    }
+}
+
+fn cant_rename(key: &str, why: impl std::fmt::Display) -> laravel::Error {
+    laravel::Error::msg(format!("the tenant `{key}` can't be renamed: {why}"))
+}
+
+/// The error for a tenant whose key `Tenantable::tenant_key` builds, which a rename can't give.
+fn custom_key<T: TenantOperations>(key: &str) -> laravel::Error {
+    cant_rename(
+        key,
+        format!(
+            "`{}` builds its key in `Tenantable::tenant_key`, so it can't be given one",
+            T::META.name
+        ),
+    )
+}
+
+/// Moves what's recorded for the tenant whose primary key is `id` under the key `from` to `to`.
+async fn follow(tenancy: &Tenancy, id: &str, from: &str, to: &str) -> Result<()> {
+    if from == to {
+        return Ok(());
+    }
+    if tenancy.provisioning.is_some() {
+        crate::provisioning::follow_rename(id, from, to).await?;
+    }
+    if !tenancy.synced.is_empty() {
+        crate::sync::follow_rename(id, from, to).await?;
+    }
+
+    Ok(())
+}
+
+/// Refuses to give the tenant, whose own records are under `previous`, the key `key`, when a
+/// provisioning or an attachment is recorded for its primary key under `key`: one a tenant
+/// removed without its model's events left, which the new key would hand it.
+async fn refuse_reclaiming(
+    tenancy: &Tenancy,
+    loaded: &Entry,
+    previous: &str,
+    key: &str,
+) -> Result<()> {
+    let provisioned = tenancy.provisioning.is_some()
+        && crate::provisioning::claims(&loaded.id, previous, key).await?;
+    let synced =
+        !tenancy.synced.is_empty() && crate::sync::claims(&loaded.id, previous, key).await?;
+    if provisioned || synced {
+        return Err(cant_rename(
+            &loaded.key,
+            format!(
+                "what a tenant removed without its model's events left under this primary key is \
+                 recorded under `{key}`, which the new key would hand it"
+            ),
+        ));
+    }
+
+    Ok(())
+}
+
+async fn rename<T: TenantOperations>(tenant: &mut T, key: String) -> Result<()> {
+    let tenancy = Tenancy::resolve().await;
+    let loaded = Entry::of(tenant);
+    if T::META.route_key == T::META.key.name() {
+        return Err(cant_rename(
+            &loaded.key,
+            format!(
+                "`{}` has no route key, so its key is its primary key, which never changes",
+                T::META.name
+            ),
+        ));
+    }
+    if !crate::tenancy::is_key(&key) {
+        return Err(cant_rename(
+            &loaded.key,
+            format!(
+                "`{key}` can't be a tenant key: a key is made of lowercase letters, digits, `-`, \
+                 and `_`, and is at most 48 characters long"
+            ),
+        ));
+    }
+    if crate::tenancy::reserved(&tenancy.config, &key) {
+        return Err(cant_rename(&loaded.key, format!("`{key}` is reserved")));
+    }
+    // A listener of the tenant's own rename, which sees it under a key that isn't settled yet.
+    if is_renaming(&loaded.id) {
+        return Err(cant_rename(&loaded.key, "it's being renamed already"));
+    }
+    if tenancy.provisioning.is_some() {
+        crate::provisioning::settle_for(&loaded.id).await?;
+    }
+    let handle = tenant.clone();
+    // What the transaction saved, kept for an error that comes after it commits.
+    let committed: std::sync::Mutex<Option<T>> = std::sync::Mutex::new(None);
+    // Built inside the central context: a transaction takes its connection when it's built, and
+    // in a tenant's work the default connection is the tenant's. The tenant's row, locked, and
+    // every write below, would then be outside it, and an error would undo none of them.
+    let result =
+        scope::central(async {
+            db::transaction(async |_| {
+            let Some(before) = framework::locked_row(&handle).await? else {
+                return Err(cant_rename(&loaded.key, "it was deleted"));
+            };
+            // Checked against the row, locked: a value kept past another rename, or one loaded for a
+            // tenant removed since, whose primary key another tenant was given, would otherwise
+            // rename that tenant, and hand it what's recorded under the key the value has.
+            let previous = before.tenant_key();
+            if previous != loaded.key {
+                return Err(cant_rename(
+                    &loaded.key,
+                    format!(
+                        "it's `{previous}` now, renamed since this value was loaded: load it again"
+                    ),
+                ));
+            }
+            if previous == key {
+                return Ok(None);
+            }
+            let route = T::META
+                .columns
+                .iter()
+                .find(|field| field.name == T::META.route_key)
+                .map(|field| (field.value)(&before));
+            let route = match route {
+                Some(Value::Text(Some(route))) => route.to_string(),
+                _ => {
+                    return Err(cant_rename(
+                        &loaded.key,
+                        format!("`{}::{}` isn't text", T::META.name, T::META.route_key),
+                    ));
+                }
+            };
+            // The default key is the route key's text. A key built from other columns can't be
+            // given by writing one.
+            if route != previous {
+                return Err(custom_key::<T>(&loaded.key));
+            }
+            // Refused here, not only by a unique index, which a table may not have.
+            if framework::count_with_route_key::<T>(&key).await? != 0 {
+                return Err(cant_rename(&loaded.key, format!("another tenant is `{key}`")));
+            }
+            // It was recorded with the tenant's key and database, which its run saves as it
+            // starts, and would stop for good at a new one.
+            if tenancy.provisioning.is_some()
+                && crate::provisioning::is_under_way(&loaded.id).await?
+            {
+                return Err(cant_rename(
+                    &loaded.key,
+                    "it's being provisioned: rename it once it's ready, or once its provisioning \
+                     is cancelled",
+                ));
+            }
+            refuse_reclaiming(&tenancy, &loaded, &previous, &key).await?;
+            if framework::write_route_key(&before, &route, &key).await? != 1 {
+                return Err(cant_rename(
+                    &loaded.key,
+                    "its row changed while it was renamed",
+                ));
+            }
+            let Some(mut after) = framework::fresh_row(&before).await? else {
+                return Err(cant_rename(&loaded.key, "it was deleted"));
+            };
+            // A key built from other columns can start out equal to the route key, and then not
+            // follow it.
+            if after.tenant_key() != key {
+                return Err(custom_key::<T>(&loaded.key));
+            }
+            // Before the model is saved, so its `Updated` listeners, inside the transaction, find
+            // what's recorded for the tenant under the key the event gives it.
+            follow(&tenancy, &loaded.id, &previous, &key).await?;
+            let mut saving = renaming();
+            saving.push((loaded.id.clone(), key.clone()));
+            RENAMING
+                .scope(saving, framework::save_from(&mut after, &before))
+                .await?;
+            // The model's `updating` hook put the old key back. Nothing is renamed, as nothing is
+            // when a hook undoes an update, but what else the hook changed is saved.
+            if after.tenant_key() == previous
+                && framework::write_route_key(&after, &key, &route).await? != 1
+            {
+                return Err(cant_rename(
+                    &loaded.key,
+                    "its row changed while it was renamed",
+                ));
+            }
+            // Read again: the hook may have given it another key, or changed other columns.
+            let Some(saved) = framework::fresh_row(&after).await? else {
+                return Err(cant_rename(&loaded.key, "it was deleted"));
+            };
+            let renamed = Entry::of(&saved);
+            tenancy.database(&renamed.key, renamed.database.as_deref())?;
+            if renamed.key != key && renamed.key != previous {
+                // The hook gave it another key, which is checked as the one asked for was.
+                if crate::tenancy::reserved(&tenancy.config, &renamed.key) {
+                    return Err(cant_rename(
+                        &loaded.key,
+                        format!("`{}` is reserved", renamed.key),
+                    ));
+                }
+                if framework::count_with_route_key::<T>(&renamed.key).await? != 1 {
+                    return Err(cant_rename(
+                        &loaded.key,
+                        format!("another tenant is `{}`", renamed.key),
+                    ));
+                }
+                // What's the tenant's own is under the key asked for now.
+                refuse_reclaiming(&tenancy, &loaded, &key, &renamed.key).await?;
+            }
+            follow(&tenancy, &loaded.id, &key, &renamed.key).await?;
+
+            *committed.lock().unwrap_or_else(PoisonError::into_inner) = Some(saved.clone());
+
+            Ok(Some(saved))
+        })
+        .await
+        })
+        .await;
+    match result {
+        Ok(Some(saved)) => *tenant = saved,
+        Ok(None) => {}
+        // An `Updated` listener that runs once the transaction commits failed: the tenant was
+        // renamed, and this value says so.
+        Err(error) if error.is::<db::AfterCommitError>() => {
+            if let Some(saved) = committed
+                .into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+            {
+                *tenant = saved;
+            }
+            return Err(error);
+        }
+        Err(error) => return Err(error),
+    }
+
+    Ok(())
+}
+
 /// The error for a command or method that needs an ability the provider hasn't turned on.
 pub(crate) fn not_turned_on(method: &str, used_by: &str) -> laravel::Error {
     // A method that takes an argument is named with an example of one.
@@ -616,7 +1042,9 @@ pub(crate) fn not_turned_on(method: &str, used_by: &str) -> laravel::Error {
 /// Finds the tenant whose key is `key`, with the relations the provider's
 /// [`find_with`](crate::TenancyServiceProvider::find_with) names, for the work that runs as it.
 async fn find_current<T: Tenantable>(key: String) -> Result<Option<T>> {
-    let mut tenant = find::<T>(key).await?;
+    // From the writer, as binding read it: a replica that's behind could miss a tenant saved a
+    // moment ago, which the work is already bound to.
+    let mut tenant = find_fresh::<T>(key).await?;
     if let Some(tenant) = tenant.as_mut() {
         let tenancy = Tenancy::resolve().await;
         let load = tenancy.catalog.find_with.as_ref();
@@ -633,6 +1061,17 @@ async fn find_current<T: Tenantable>(key: String) -> Result<Option<T>> {
 /// Finds the tenant whose key is `key`, in the central database.
 pub(crate) async fn find<T: Tenantable>(key: String) -> Result<Option<T>> {
     scope::central(framework::find_by_route_key::<T>(key)).await
+}
+
+/// Finds the tenant whose key is `key`, read from the central database's writer, for commands
+/// that change it: a replica that's behind could miss a tenant saved a moment ago, or hold one
+/// from before its last change. With more than one tenant under the key, the first is returned,
+/// as `find` returns it.
+pub(crate) async fn find_fresh<T: Tenantable>(key: String) -> Result<Option<T>> {
+    Ok(scope::central(framework::where_route_key::<T>(key))
+        .await?
+        .into_iter()
+        .next())
 }
 
 /// The URL of `path` on `host`, with the scheme of `app`, the application's URL, and its port
@@ -661,6 +1100,9 @@ pub(crate) struct Entry {
     pub server: Option<String>,
     pub down: bool,
     pub pending: bool,
+    /// What lets the package's own provisioning bind the tenant before it's ready. Only
+    /// `provisioning` sets it, and never on an entry it hands out.
+    pub permit: Option<crate::provisioning::Permit>,
 }
 
 impl Entry {
@@ -689,6 +1131,7 @@ impl Entry {
             server: tenant.database_server(),
             down: false,
             pending: false,
+            permit: None,
         }
     }
 }
@@ -718,8 +1161,15 @@ pub(crate) struct Catalog {
     /// The table the tenants are kept in, in the central database.
     pub table: &'static str,
     pub find: Find,
-    /// Finds the tenant whose primary key, as text, is the one given.
-    pub find_by_id: Find,
+    /// Finds the tenant whose primary key, as text, is the one given, read from the central
+    /// database's writer.
+    pub fresh_by_id: Find,
+    /// Finds the tenant whose primary key, as text, is the one given, and locks its row until the
+    /// current transaction ends, as `tenants:prune` does before it deletes one.
+    pub locked_by_id: Find,
+    /// Finds the tenant whose primary key, as text, is the one given, as it's committed now, with
+    /// a shared lock on its row until the current transaction ends.
+    pub shared_by_id: Find,
     pub find_by_domain: Find,
     pub all: Arc<dyn Fn() -> Boxed<Vec<Entry>> + Send + Sync>,
     /// Puts the tenant with the key down for maintenance, or brings it back up, when the provider
@@ -843,7 +1293,7 @@ impl Pending {
             },
             claim: |key| {
                 Box::pin(async move {
-                    let Some(mut tenant) = find::<T>(key).await? else {
+                    let Some(mut tenant) = find_fresh::<T>(key).await? else {
                         return Ok(false);
                     };
 
@@ -859,7 +1309,7 @@ impl Pending {
 
 /// Puts the tenant with the key down for maintenance, or brings it back up.
 async fn maintain<T: MaintenanceMode>(key: String, down: bool) -> Result<()> {
-    let mut tenant = find::<T>(key.clone())
+    let mut tenant = find_fresh::<T>(key.clone())
         .await?
         .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
 
@@ -874,9 +1324,12 @@ async fn maintain<T: MaintenanceMode>(key: String, down: bool) -> Result<()> {
 
     // The command says the tenant is down, so it must be: a method that wrote something
     // `is_down_for_maintenance` doesn't read leaves it taking requests.
-    let now = find::<T>(key.clone())
+    // Read again by primary key, and announced as read: a method that writes with a query
+    // leaves `tenant` as it was.
+    let tenant = scope::central(framework::fresh_row(&tenant))
         .await?
-        .map(|tenant| tenant.is_down_for_maintenance());
+        .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
+    let now = Some(tenant.is_down_for_maintenance());
     if now != Some(down) {
         let (method, state) = if down {
             ("put_down_for_maintenance", "up")
@@ -909,12 +1362,32 @@ impl Catalog {
             find: Arc::new(move |key| {
                 Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(entry)) })
             }),
-            find_by_id: Arc::new(move |id| {
+            fresh_by_id: Arc::new(move |id| {
                 Box::pin(async move {
                     let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
                         return Ok(None);
                     };
-                    let tenant = scope::central(framework::find::<T>(key)).await?;
+                    let tenant = scope::central(framework::find_fresh::<T>(key)).await?;
+
+                    Ok(tenant.as_ref().map(entry))
+                })
+            }),
+            locked_by_id: Arc::new(move |id| {
+                Box::pin(async move {
+                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+                        return Ok(None);
+                    };
+                    let tenant = scope::central(framework::find_locked::<T>(key)).await?;
+
+                    Ok(tenant.as_ref().map(entry))
+                })
+            }),
+            shared_by_id: Arc::new(move |id| {
+                Box::pin(async move {
+                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+                        return Ok(None);
+                    };
+                    let tenant = scope::central(framework::find_shared::<T>(key)).await?;
 
                     Ok(tenant.as_ref().map(entry))
                 })
@@ -943,7 +1416,7 @@ impl Catalog {
                 .map(|column| Arc::new(column) as Arc<dyn Any + Send + Sync>),
             delete: |key| {
                 Box::pin(async move {
-                    let tenant = find::<T>(key.clone()).await?.ok_or_else(|| {
+                    let tenant = find_fresh::<T>(key.clone()).await?.ok_or_else(|| {
                         laravel::abort_with(404, format!("there's no tenant `{key}`"))
                     })?;
 
@@ -955,7 +1428,9 @@ impl Catalog {
                     let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
                         return Ok(None);
                     };
-                    let tenant = scope::central(framework::find::<T>(key)).await?;
+                    // From the writer: the events are announced right after the tenant's database
+                    // changes, often for a tenant a replica hasn't caught up with yet.
+                    let tenant = scope::central(framework::find_fresh::<T>(key)).await?;
 
                     Ok(tenant.map(crate::events::announce))
                 })

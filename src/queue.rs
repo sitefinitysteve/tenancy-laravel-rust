@@ -69,28 +69,27 @@ pub struct TenantAware;
 /// Returns an error when the tenant no longer exists, or its key now belongs to a later tenant,
 /// and otherwise whatever `future` returns.
 pub async fn as_tenant<T>(future: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    let Some(key) = laravel::context::get_hidden::<String>(scope::HIDDEN) else {
+    // Half a tenant, or one that isn't text, isn't central work: it's refused.
+    let Some((key, dispatcher)) = scope::carried()? else {
         // Dispatched from the central context, so it's central work, and says so: where
         // central has a connection of its own, that's the connection it runs on.
         return scope::central(future).await;
     };
     let tenancy = Tenancy::resolve().await;
-    let Some(tenant) = (tenancy.catalog.find)(key.clone()).await? else {
+    // From the writer: a job can run a moment after its tenant was saved, before a replica has
+    // it.
+    let Some(tenant) = (tenancy.catalog.keyed)(key.clone())
+        .await?
+        .into_iter()
+        .next()
+    else {
         return Err(laravel::Error::msg(format!(
             "the tenant `{key}` that dispatched this job or started this workflow run no longer exists"
         )));
     };
 
     // The key may belong to another tenant by now, when the one that dispatched this job was
-    // deleted and its key given away. The primary key tells them apart, so a job without one
-    // can't be told apart either, and runs as no one.
-    let dispatcher = laravel::context::get_hidden::<String>(scope::HIDDEN_ID);
-    let Some(dispatcher) = dispatcher else {
-        return Err(laravel::Error::msg(format!(
-            "this job or workflow run names the tenant `{key}` without its primary key, so it can't \
-                 be told from a later tenant with that key, and doesn't run"
-        )));
-    };
+    // deleted and its key given away. The primary key tells them apart.
     if !scope::same_id(&dispatcher, &tenant.id, tenant.ulid) {
         return Err(laravel::Error::msg(format!(
             "the tenant `{key}` that dispatched this job or started this workflow run no longer exists: \

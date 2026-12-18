@@ -21,6 +21,7 @@ laravel tenants:migrate --skip-tenant globex
 laravel tenants:migrate --concurrency 8
 laravel tenants:migrate --seed
 laravel tenants:migrate --seeder demo_projects
+laravel tenants:migrate --first acme --chunk 50 --plan
 ```
 
 ### Rolling a migration out in stages
@@ -31,17 +32,28 @@ A risky migration can go to a few tenants first. `--first` migrates the tenants 
 laravel tenants:migrate --first acme --first globex --chunk 50
 ```
 
-The rollout stops after the first stage that has a failure, and lists the tenants it didn't migrate. Fix the migration and run the command again: tenants that were migrated have nothing left to run. A `--first` key must be one of the tenants the command migrates, so a typo is an error instead of a rollout without its canary.
+The rollout stops after the first stage that has a failure, and lists the tenants it didn't migrate. Fix the migration and run the command again: tenants that were migrated have nothing left to run. A `--first` key must be one of the tenants the command migrates, so a typo is an error instead of a rollout without its canary. With [provisioning](/guide/provisioning), a `--first` tenant that isn't ready can't try the migration, so it counts as a failure and the rollout stops there.
+
+Add `--plan` to see a rollout before you run it. It prints each stage and its tenants, in the order the command would run them, with how many tenants and stages there are and whether they'd be seeded:
+
+```text
+Stage 1 (first): acme
+Stage 2: globex, initech
+Stage 3: umbrella
+4 tenant(s) in 3 stage(s), up to 4 at a time, without seeding. Nothing was migrated.
+```
+
+A plan opens no tenant's database and runs no migrations, seeders or events. It checks the tenants you chose and the seeder, as the run does, so a `--first` key the command wouldn't migrate or a seeder that isn't registered is an error. Tenants come from your central database's writer. By default they're ordered by primary key, so the groups are the same from one run to the next while no tenant is added or removed. When you repeat `--tenant`, they run in the order you name them, and `--first` moves its tenants to the front. A plan describes the tenants as they are now: the run looks them up again, so without `--tenant`, a tenant created in between is migrated too. Tenants in one stage run at the same time, in no set order. With provisioning, a tenant that isn't ready is listed, but skipped when the command runs, except a `--first` tenant, which stops the rollout as above.
 
 ## `tenants:migrate-fresh`
 
-Drops each tenant's database and rebuilds it from scratch using your tenant migrations. Accepts the same options as `tenants:migrate`:
+Drops each tenant's database and rebuilds it from scratch using your tenant migrations. It takes `--tenant`, `--skip-tenant`, `--concurrency`, `--seed`, `--seeder` and `--force`, as `tenants:migrate` does, but not `--first`, `--chunk` or `--plan`:
 
 ```shell
 laravel tenants:migrate-fresh --tenant acme --seed
 ```
 
-If you use [resource syncing](/guide/syncing), it resyncs that tenant's memberships afterwards since rebuilding wipes its copies.
+If you use [resource syncing](/guide/syncing), it resyncs that tenant's memberships afterwards since rebuilding wipes its copies. With [provisioning](/guide/provisioning), it skips a tenant that isn't ready, and checks each tenant against your central database's writer first, so a tenant read from a replica that's behind a move never has the database it left dropped.
 
 ## `tenants:drop`
 
@@ -49,8 +61,10 @@ Drops tenant databases while keeping their rows in the central `tenants` table. 
 
 ```shell
 laravel tenants:drop
-laravel migrate:fresh
+laravel migrate:fresh --database postgres
 ```
+
+Pass your central connection's name to `migrate:fresh`: with strict mode on, it refuses to run without one.
 
 Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Because tenant rows remain in `tenants`, requests to those tenants will fail until their databases are recreated; put tenants [into maintenance mode](#tenants-down-and-tenants-up) first if they are still serving traffic. In `rows` isolation mode, this command deletes each tenant's rows instead of dropping a database.
 
@@ -134,6 +148,7 @@ Checks your setup, your tenants and their databases for problems, and changes no
 ```shell
 laravel tenants:check
 laravel tenants:check --json
+laravel tenants:check --require-migrated --json
 ```
 
 It looks for:
@@ -141,13 +156,33 @@ It looks for:
 - two tenants with the same key, or the same database
 - a key that isn't valid, or that's [reserved](/guide/identification#reserved-keys)
 - a database name that would be refused, or a server a tenant can't be given
-- a tenant whose database can't be opened, or has migrations that haven't run
+- a tenant whose database can't be opened, or has migrations that haven't run (a warning, `migrations-pending`), or whose migration history can't be read, as when its `migrations` table has been changed or its role can't read it (a warning, `migrations-unverified`)
 - with [`TENANCY_DATABASE_USERS`](/guide/isolation-modes) on PostgreSQL, a tenant's role that's allowed to connect to your central database. MySQL users and schema roles aren't checked, nor what a role could do once connected
 - with [shared tables](/guide/isolation-modes), a database role that bypasses row-level security
 - databases or schemas named like a tenant's that no tenant claims, such as one a deleted tenant left behind
 - settings or synced-record memberships under a primary key no tenant has, such as a deleted tenant's, or a ULID still in uppercase from before Laravel Rust 0.4 (a warning)
+- on MySQL or MariaDB, a synced-record membership table made before 0.19 that compares tenants' primary keys without regard to case, `attachments-ignore-case`. Change its collation as the [upgrade guide](/guide/upgrade) shows
+- a [cache store every tenant shares](/guide/cache#tenants-check-warns-about-shared-stores), as the default store or one it fails over to, or a database store pinned to one connection (warnings: `cache-shared`, `cache-failover-shared`, `cache-pinned`, `cache-locks-pinned`)
+- [strict mode](/guide/central#strict-mode) turned off, so work that loses its tenant runs on your central database (a warning, `strict-off`)
+- with [provisioning](/guide/provisioning), a tenant set up under another key or at another database, which needs `provisioning:adopt` (a warning, `needs-adoption`),
+- attachments of synced records made under another key than their tenant's, which reach no one (a warning, `attachments-under-another-key`),
+- on SQLite, a tenants table, whatever the case of its name, whose primary key is its rowid, a single `INTEGER` column however it's written, without `AUTOINCREMENT`, which gives a new tenant a deleted tenant's primary key (a warning, `primary-keys-reused`),
+- with [provisioning](/guide/provisioning), a tenant that isn't ready yet (a warning, `not-ready`). Its database isn't checked until it is. A tenant whose readiness can't be read, as when the provisioning table is missing, is a problem, `provisioning-unreadable`
 
 A problem that could let one tenant reach another's data, or keeps a tenant from working, exits with `1`. A warning, such as pending migrations, a leftover database, or a role that may connect to central, doesn't change the exit code. Run it in CI or after a deploy. `--json` prints `{ "ok", "tenants", "findings" }`, with a `level`, `code`, `tenant` and `message` for each finding. Passwords in URLs are hidden.
+
+### Holding a deploy until every tenant is migrated
+
+`--require-migrated` makes `migrations-pending` and `migrations-unverified` problems, so the check exits with `1` and `--json` prints `"ok": false` until every ready tenant has run every tenant migration. Other warnings stay warnings. Run it after `tenants:migrate`, before you send traffic to the new version:
+
+```shell
+laravel tenants:migrate --force
+laravel tenants:check --require-migrated --json
+```
+
+After a rollout that stopped, it names each tenant left behind. It compares the migrations each tenant's database has recorded with the ones your application has. It doesn't check that the tables match them, and it fixes nothing: run `tenants:migrate` again. Tenants that aren't ready yet are left to their provisioning, which runs their migrations before they open. With no tenants at all, it passes.
+
+With [shared tables](/guide/isolation-modes) tenants have no database of their own, so `--require-migrated` fails with `migrations-unsupported`. See your central migrations with `laravel migrate:status --database postgres`, naming your central connection as [strict mode](/guide/central#strict-mode) needs. It lists what's pending but exits with `0` either way, so it can't hold a deploy by itself.
 
 ## `tenants:close`, `tenants:reopen`, and `tenants:prune`
 
@@ -160,7 +195,7 @@ laravel tenants:prune --dry-run
 laravel tenants:prune
 ```
 
-`tenants:close` and `tenants:reopen` need at least one `--tenant`, so leaving it out never closes every tenant. `tenants:close` takes spans such as `30d` or `12h`, and asks for confirmation in production. The provider schedules `tenants:prune` hourly, so you only run it yourself to see what's due with `--dry-run`.
+`tenants:close` and `tenants:reopen` need at least one `--tenant`, so leaving it out never closes every tenant. `tenants:close` takes spans such as `30d` or `12h`, and asks for confirmation in production. The provider schedules `tenants:prune` hourly, so you only run it yourself to see what's due with `--dry-run`. With [provisioning](/guide/provisioning), a tenant whose provisioning is pending or building, failed ones included, isn't deleted: cancel its provisioning first. It's asked again with the tenant's row locked, so a tenant provisioned while the command runs is kept too.
 
 ## `tenants:dump`
 
@@ -169,6 +204,22 @@ Dumps a single tenant's schema to `database/schema/tenant-schema.sql` so new ten
 ```shell
 laravel tenants:dump --tenant acme
 ```
+
+## `provisioning:dispatch`, `provisioning:adopt`, and `provisioning:retry`
+
+Commands for [provisioning](/guide/provisioning). They need `.provision_with::<R>()` on `TenancyServiceProvider`, and fail without it.
+
+```shell
+laravel provisioning:dispatch
+laravel provisioning:adopt --tenant acme --tenant globex
+laravel provisioning:retry 01jf3q8z0k6v5t4x2n7m9b1c3d 01jf3q9a4m2w8r6y1p5t7k3h9g
+```
+
+`provisioning:dispatch` starts provisionings whose start was lost, as when the process stopped after the tenant was saved, and dispatches `on_ready` again for ready tenants it didn't finish for. It counts from when it last dispatched each one, so attaching or detaching a tenant's synced records doesn't put either off. Each dispatch moves that time on, so the next one waits again. With `--after=0` or `--notify-after=0` nothing waits, and running it twice can dispatch `on_ready` twice, which [it must allow for](/guide/provisioning#on-ready) anyway. A provisioning whose run was cancelled with `workflow:cancel` is recorded as cancelled, not started again. The provider schedules it every minute, along with Laravel's `workflow:recover` every five minutes, which wakes a run whose next step was never queued, so you rarely run either yourself. Each `provisioning:dispatch` looks at up to 500 provisionings of each kind, least recently looked at first. `--after` (default `60`) and `--notify-after` (default `600`) set how many seconds after a start or an `on_ready` was last dispatched it treats it as lost.
+
+`provisioning:adopt` records tenants you made before turning provisioning on as ready. Name each tenant with `--tenant`. It reads each tenant from your central database's writer, refuses a tenant whose database isn't its own or has migrations that haven't run, or that moved while it was checked, and asks for confirmation in production. It also checks a ready tenant that needs it again: one moved to another database, which it checks there, and one whose synced records changed while it was elsewhere, whose copies it puts right before it opens it. It records a tenant made before provisioning as ready but closed before it brings its synced copies up to date, and opens it only if no synced record was attached or detached meanwhile, trying again up to three times. If the tenant moves, is renamed or is deleted while its copies are put right, the command stops with an error and leaves it closed: run it again. A provisioning recorded under another key gets an error that says how to recover: give the tenant its old key back and rename it with `tenant.rename(..)`, or delete the provisioning a removed tenant left behind. It's a different command from `tenants:adopt`, which records whose each database is.
+
+`provisioning:retry` retries each failed provisioning you name from the step that failed. It goes on to the next ID when one can't be retried, says why, and exits with `1` if any wasn't.
 
 ## `make:tenant-migration`
 

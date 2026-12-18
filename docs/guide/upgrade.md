@@ -1,5 +1,149 @@
 # Upgrading
 
+Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
+
+## To 0.19 from 0.18
+
+0.19 closes five ways work could cross from a tenant to central data or to another tenant, asks every application to run in strict mode, and adds optional [provisioning](/guide/provisioning) for new tenants.
+
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-19-from-0-18) for a prompt you can paste into it.
+
+### Turn on strict mode
+
+**Impact:** Medium. Recommended for every application. Nothing changes until you turn it on.
+
+Without [strict mode](/guide/central#strict-mode), work that loses its tenant, such as a job without `TenantAware`, runs on your central database. `tenants:check` now warns about it, with the code `strict-off`. To turn it on:
+
+1. Set `TENANCY_STRICT=true` in every environment.
+2. Run central migrations and seeders on your central connection by name: `laravel migrate --database postgres`.
+3. Wrap central queries in your console commands and scheduled tasks in `tenancy::central(..)`.
+4. Give every job `TenantAware`, central ones included. A central job that tenant work dispatches, such as a report for your own staff, is dispatched inside `tenancy::central(..)`, or it runs as the tenant.
+
+**What to search for:** `#[job]` impls without `TenantAware`, `.dispatch()` calls for central jobs in tenant requests, `#[command]` handlers and `schedule()` tasks that query central models, and `migrate` in deploy scripts.
+
+### Workflow starts belong to the tenant that builds them
+
+**Impact:** Medium if runs are unfinished when you deploy. Low otherwise.
+
+`tenancy::workflow::start` now returns `tenancy::workflow::PendingStart`, with the same methods as Laravel's, instead of Laravel's own. A start built as one tenant and awaited as another, or centrally, returns an error. `find` and `waiting_for` check the same way when they're awaited.
+
+Each run now records its owner in a `tenancy.owner` attribute, signed with `APP_KEY`, central runs included, and `find` and `waiting_for` go by that alone. Rotating `APP_KEY` leaves waiting runs found by no one, so let them finish first. The `tenant` attribute stays as a label for `workflow:list`, and `tenant_id` is gone. Naming `tenant` or `tenancy.owner` in `.attribute(..)` is an error. `.unique(..)` and `.claim(..)` now make the key the tenant's own, so `.unique(tenancy::workflow::token(..))` still works, and so does a plain key. Central keys and tokens get a prefix too: `tenancy::workflow::token("report")` now returns `central:report` in the central context, and a central `.unique(..)` or `.claim(..)` is prefixed the same way. Build central tokens you resume with `token`, never by hand.
+
+A run started before 0.19 has no owner, so `find` and `waiting_for` don't return it, and a handler that looks a run up before resuming it, as the [queues guide](/guide/queues#workflows) shows, can't resume it. Before you deploy, let every unfinished run finish, or cancel it: pending, delayed and waiting runs alike, and runs that claimed a token. An unfinished run from 0.18 can hold a `unique` key or a claimed token that's now the text of a tenant's. A `unique` start that finds such a run returns an error instead of its ID, but a resume would still reach it. `workflow:list --status pending`, `--status waiting` and `--status running` show what's left. Don't open the upgraded application to workflow traffic until that list is empty: an ordinary 0.19 resume could otherwise deliver a tenant's value to an old run.
+
+```rust
+// Before: built as Acme, awaited as Globex, its steps ran as Globex.
+let start = acme.run(async { tenancy::workflow::start(Report) }).await;
+globex.run(async { start.await }).await?;
+
+// After: await it as the tenant that built it.
+acme.run(async { tenancy::workflow::start(Report).await }).await?;
+```
+
+**What to search for:** `tenancy::workflow::start`, `find` or `waiting_for` whose result is stored or returned before it's awaited, `laravel::workflow::PendingStart` in type annotations next to it, and `"tenant_id"` read from a run's attributes.
+
+### Primary keys with capital letters get new names
+
+**Impact:** Low. Only for tenant models whose primary key is text with capital letters in it. Integers, UUIDs and ULIDs aren't affected.
+
+MySQL compares text without regard to case by default, and so do the file systems macOS and Windows use by default. A tenant whose primary key is `AbC` shared names there with a later tenant given the key `abc`. Each capital in a primary key now goes in names as `=` and the letter in lowercase, so `AbC` is written `=ab=c`: in `tenancy::cache::key`, `tenancy::redis::key`, `tenancy::storage::path`, `tenancy::broadcast::channel` and `prefix`, and `tenancy::workflow::token`. Before you deploy, stop every worker and process that writes files, and keep them stopped until the new version runs, so an old one can't recreate a directory you've cleared. Then list the directories under `tenants/<key>/` whose name has capitals in it. Move each live tenant's to its new name. Delete or set aside those whose tenant no longer exists: on a case-insensitive disk, a later tenant given the key, whose primary key is the same letters in lowercase, would read them. Do the same for Redis keys you keep without an expiry, which start `tenant:<key>:<id>:`. Expect the cache of such a tenant to start empty.
+
+**What to search for:** your tenant model's primary key type. Only a `String` key with capitals needs anything.
+
+### Synced memberships compare tenants exactly on MySQL
+
+**Impact:** Medium on MySQL and MariaDB, if you sync resources and your tenant model's primary key, or a synced model's, is text. None otherwise.
+
+The table of synced memberships compared tenants' primary keys without regard to case on MySQL and MariaDB, so a tenant `abc` could receive the copies a deleted tenant `AbC` left behind. `tenancy::sync::tables!()` now makes the table compare exactly, and the package checks each key itself, so an existing table no longer leaks while you upgrade it. Change your existing table's collation with a new central migration:
+
+```rust
+// database/migrations/2026_12_18_000000_make_tenant_resources_compare_exactly.rs
+use laravel::db::Transaction;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tx.query(
+        "ALTER TABLE tenant_resources \
+         MODIFY resource varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+         MODIFY resource_id varchar(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+         MODIFY tenant_id varchar(191) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL, \
+         MODIFY tenant_key varchar(64) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL",
+    )
+    .statement()
+    .await
+    .map(drop)
+}
+```
+
+Until you do, `tenants:check` fails with `attachments-ignore-case`, and attaching a record to a tenant is refused while the table holds another tenant's attachment of it under a key that differs only in case, rather than changing that tenant's attachment. Skip this on PostgreSQL and SQLite, which compare exactly already.
+
+A synced model whose primary key is text is now compared with the key it was read by, so a central table that ignores case never has `X1`'s columns copied in for `x1`. Nothing to change for that.
+
+**What to search for:** `tenancy::sync::tables!()` in your central migrations, on an application that runs on MySQL or MariaDB.
+
+### Jobs with half a tenant don't run
+
+**Impact:** Very low.
+
+A job or workflow run that carries a tenant's primary key without its key, as only a forged or damaged one does, now fails instead of running centrally.
+
+### Signed links to routes that can't identify a tenant
+
+**Impact:** Low.
+
+On a central domain, only a route that identifies its tenant can check that a signed link is its tenant's: one with `IdentifyTenantByPath` outside the `api` group, or one in the `api` group with `TENANCY_HEADER` or `TENANCY_ORIGIN` set. `tenancy::url::signed_route` and `temporary_signed_route` now return an error for a link on a central domain to any other route, such as one signed in a queued job for a tenant on its own domain. Those links were always refused with a `403` when used, and the handler of a route in neither group could run first.
+
+A link like that, made before you upgraded, is refused before its handler runs. So is a link to a route with a `{tenant}` parameter that doesn't run `IdentifyTenantByPath`, which was let through before. Because Laravel doesn't let a package see which route will answer until it runs, a tenant's link on a central domain is also refused when a route outside both groups could answer its path, such as a catch-all or a fallback outside the `web` group. Register fallbacks in the `web` group, and move such catch-alls there too if your tenants' signed links stop working.
+
+**What to search for:** `tenancy::url::signed_route` and `temporary_signed_route` in jobs, commands and central requests. Point them at a route with `IdentifyTenantByPath` outside the `api` group, or in the `api` group with `TENANCY_HEADER` or `TENANCY_ORIGIN` set, or sign the link during a request to the tenant's domain.
+
+### Rename tenants with `rename`
+
+**Impact:** Only if you sync resources and rename tenants.
+
+A synced record's attachment used to follow a tenant to a new key however its key changed. It now follows only `tenant.rename("acme-corp")`, which checks the tenant's row, locked, before it moves anything. An update that changes the model's route key, such as `update!(tenant { slug: "acme-corp" })`, returns an error and carries nothing, since it can't tell which key the row had before it: inside a transaction it's rolled back when you return the error. If you implement `Tenantable::tenant_key` to build the key from other columns, `rename` refuses the tenant. A tenant renamed by a query, or by an update outside a transaction, can't be told apart from a new tenant given a deleted tenant's primary key, so the attachments made under its old key reach no one, and `tenants:check` warns about them (`attachments-under-another-key`). Give such a tenant its old key back, then rename it.
+
+0.19 also makes a rule explicit: a tenant's primary key is never given to another tenant, even after it's deleted. Use ULIDs or UUIDs, or an auto-incrementing key that never hands out a value twice, delete tenants through the model, and rename them with `rename`. `tenants:check` warns about a SQLite tenants table that reuses primary keys (`primary-keys-reused`). See [A primary key is for good](/guide/tenants#a-primary-key-is-for-good).
+
+**What to search for:** `update!` of your tenant model that sets its route key, and updates of that column with `Tenant::query()...update()`, `db::table("tenants")` or raw SQL. Replace each with `tenant.rename(..)`.
+
+### `tenants:check` warns about shared cache stores
+
+**Impact:** Low. Nothing changes until you read the warnings.
+
+`tenants:check` now warns when your default cache store, or a store it fails over to, is shared by every tenant: memory, Redis or a custom store, or the database store in `rows` mode (`cache-shared` and `cache-failover-shared`). It also warns about a database store with `DB_CACHE_CONNECTION` set (`cache-pinned`), and with `DB_CACHE_LOCK_CONNECTION` set (`cache-locks-pinned`): keep the second if you set it for [unique jobs](/guide/queues#unique-jobs), and name your locks with `tenancy::cache::key`. If your tenants have users of their own, switch to `CACHE_STORE=database` with the cache tables in your tenant migrations. Otherwise check that every key goes through `tenancy::cache::key`, built inside the tenant's work. See [Cache](/guide/cache#tenants-check-warns-about-shared-stores).
+
+**What to search for:** `CACHE_STORE` and `DB_CACHE_CONNECTION` in your environments, `cache::lock(` names without `tenancy::cache::key`, and `cache::flush()` in tenant code.
+
+### A migration history that can't be read has its own code
+
+**Impact:** Low, unless a script reads `tenants:check --json`.
+
+`tenants:check` used to report a tenant whose migration history it couldn't read as `migrations-pending`. It now reports it as `migrations-unverified`, since running `tenants:migrate` can't fix it. Both are still warnings. A script that looks for `migrations-pending` to hold a deploy should look for both codes, or run `tenants:check --require-migrated`, which fails on either. See [Holding a deploy until every tenant is migrated](/guide/commands#holding-a-deploy-until-every-tenant-is-migrated).
+
+**What to search for:** `migrations-pending` in deploy scripts and CI.
+
+### Maintenance events carry the tenant as saved
+
+**Impact:** Low, unless a listener reads a relation.
+
+`MaintenanceModeEnabled` and `MaintenanceModeDisabled` used to carry the model your `put_down_for_maintenance` or `bring_up_from_maintenance` method left behind. They now carry the tenant read again from your central database's writer after the method runs, so the event matches what was saved even when your method writes with a query. Relations the method loaded aren't on it. A listener that reads one should load it first, as Laravel's [Reading loaded relationships](https://github.com/laravel/rust-framework/blob/0.x/docs/model-relationships.md) describes.
+
+**What to search for:** listeners for `MaintenanceModeEnabled` and `MaintenanceModeDisabled` that read relations.
+
+### Turning on provisioning
+
+**Impact:** None unless you turn it on.
+
+0.19 adds [provisioning](/guide/provisioning): a new tenant's database and first records are set up in the background, and the tenant stays closed until they're done. If you turn it on with `.provision_with::<R>()`:
+
+1. Add a central migration with `tenancy::provisioning::table!();` and, unless you have the workflow tables already, one with `laravel::workflow::tables!();` on the connection your workflow store uses (central unless you've set `DB_WORKFLOW_CONNECTION`), each in its own file, and run them. Nothing checks at boot that they're there.
+2. Before traffic reaches the new version, run `laravel provisioning:adopt --tenant <key>` for every tenant you already have. A tenant with no provisioning is closed.
+3. Move work your listeners of `DatabaseCreated` do as the tenant into a step of your recipe. A provisioning tenant isn't ready when its database is created, so that work is refused.
+4. Replace the code that calls `create_database()` and `migrate()` at sign-up with `tenant.provision()`.
+5. If you move tenants to another database, run `laravel provisioning:adopt --tenant <key>` after each move. A ready tenant is closed at a database it wasn't set up at until it's checked there, and its status is `NeedsAdoption`. Rename tenants with `rename`: one renamed by a query is closed too, and so is one whose database is named from its key, until its database is moved to the new name and checked there.
+
+**What to search for:** `create_database()` and `migrate()` in your sign-up code, and listeners of `tenancy::events::DatabaseCreated`.
+
 ## To 0.18 from 0.17
 
 0.18 moves to Laravel Rust 0.4, and supports the features 0.4 adds that would otherwise cross tenants.

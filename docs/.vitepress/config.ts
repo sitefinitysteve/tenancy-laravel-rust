@@ -27,6 +27,7 @@ export default defineConfig({
         items: [
           { text: 'Introduction', link: '/' },
           { text: 'Installation', link: '/guide/installation' },
+          { text: 'Agent skills', link: '/guide/agent-skills' },
           { text: 'Upgrading', link: '/guide/upgrade' },
           { text: 'Upgrading with an agent', link: '/guide/upgrade-with-an-agent' },
         ],
@@ -35,6 +36,7 @@ export default defineConfig({
         text: 'Concepts',
         items: [
           { text: 'Tenants', link: '/guide/tenants' },
+          { text: 'Provisioning tenants', link: '/guide/provisioning' },
           { text: 'Shared tables, schemas, or databases', link: '/guide/isolation-modes' },
           { text: 'Running code as a tenant', link: '/guide/running-as-a-tenant' },
           { text: 'The central application', link: '/guide/central' },

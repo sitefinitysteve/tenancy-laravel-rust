@@ -8,6 +8,8 @@ This package supports every Laravel Rust `0.4` release. Running tenant migration
 
 ## Set up with a coding agent
 
+You can also [install the `adding-tenancy` skill](/guide/agent-skills#add-tenancy) and ask your agent to add tenancy to your project.
+
 To add tenancy to an application you already have, you can paste this prompt into your coding agent at the application's root instead of following the steps below by hand. It has the agent read this guide, ask you the choices only you can make, wire the package in, and prove with a test that two tenants can't see each other's data.
 
 ```text
@@ -25,7 +27,7 @@ Add multi-tenancy to this Laravel Rust application with the tenancy-laravel-rust
    - Add `tenancy = { package = "tenancy-laravel-rust", version = "<the version the guide shows>" }` and run `cargo build`.
    - Create the tenant model and its central migration, and give the tenant key's column a unique index.
    - Register `TenancyServiceProvider` with the tenant migrations, and move the tables the human chose into database/migrations/tenant/.
-   - Set the TENANCY_* settings for the choices in step 1 in .env.example (not .env), with the names the docs give.
+   - Set the TENANCY_* settings for the choices in step 1 in .env.example (not .env), with the names the docs give, and set TENANCY_STRICT=true there too (see "Turn on strict mode" in the installation guide). Wrap central queries in console commands and scheduled tasks in `tenancy::central(..)`, give every job `TenantAware`, and run central migrations with `--database` and the central connection's name.
 
 3. Go through "What's yours to do" on the isolation page, item by item, against this codebase:
    - Jobs that touch tenant data get `TenantAware` and take IDs, not models.
@@ -128,9 +130,25 @@ Create the `database/migrations/tenant` directory. See the [migrations guide](/g
 
 That is the entire setup. The provider registers tenant identification middleware automatically, so you do not need to wire up any middleware by hand.
 
+## Turn on strict mode
+
+Turn on [strict mode](/guide/central#strict-mode) from the start:
+
+```ini
+TENANCY_STRICT=true
+```
+
+Without it, work that loses its tenant, such as a job that forgets `TenantAware`, runs on your central database. With it, that work fails instead. Central work says so: requests to your central domains are central already, and in commands and scheduled tasks you wrap central queries in `tenancy::central(..)`. Run your central migrations on your central connection by name:
+
+```shell
+laravel migrate --database postgres
+```
+
+Use your central connection's name, `DB_CONNECTION`. `laravel tenants:check` warns while strict mode is off.
+
 ## Create a tenant
 
-Run your central migrations, then create a tenant row and provision its database:
+Run your central migrations (`laravel migrate --database postgres`, with your central connection's name), then create a tenant row and provision its database:
 
 ```rust
 use laravel::model::create;

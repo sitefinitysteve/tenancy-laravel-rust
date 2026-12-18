@@ -386,6 +386,16 @@ impl Tenancy {
         }
     }
 
+    /// Whether the tenant's database, or schema, holds no table but the record of whose it is.
+    pub(crate) async fn holds_only_its_identity(&self, tenant: &Entry) -> Result<bool> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let (connection, place) = self.identity_connection(tenant, &database)?;
+        let held = count(&connection, place, false).await;
+        connection.close().await;
+
+        Ok(held? == 0)
+    }
+
     /// Refuses to drop the tenant's database unless it's the tenant's own, or holds nothing.
     ///
     /// # Errors

@@ -20,7 +20,7 @@ Console commands, scheduled tasks, and jobs dispatched outside a tenant run in t
 
 ## Strict mode
 
-By default, code with no tenant context runs against your central database. That requires the least setup, but it has a downside: if code *accidentally* loses its tenant context (for example, a job that forgot [`TenantAware`](/guide/queues)), it silently queries your central database instead. If the central database happens to have a table with the same name (such as `users`), those queries succeed against the wrong data.
+Turn strict mode on in every new application: the [installation guide](/guide/installation#turn-on-strict-mode) does, and `tenants:check` warns while it's off. By default, code with no tenant context runs against your central database. That requires the least setup, but it has a downside: if code *accidentally* loses its tenant context (for example, a job that forgot [`TenantAware`](/guide/queues)), it silently queries your central database instead. If the central database happens to have a table with the same name (such as `users`), those queries succeed against the wrong data.
 
 Strict mode makes unscoped work fail instead:
 

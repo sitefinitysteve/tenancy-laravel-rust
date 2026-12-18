@@ -4,7 +4,7 @@ use laravel::Result;
 use laravel::console::clap;
 
 use crate::tenancy::{Tenancy, is_key};
-use crate::tenant::{Entry, Tenantable, find};
+use crate::tenant::{Entry, Tenantable, find_fresh};
 
 /// The `--tenant` and `--skip-tenant` options the `tenants:*` commands take, for a command of
 /// your own:
@@ -58,7 +58,7 @@ impl Tenants {
         for entry in self.entries(&tenancy).await? {
             // A tenant deleted since it was listed is left out, as it would have been a moment
             // later.
-            tenants.extend(find::<T>(entry.key).await?);
+            tenants.extend(find_fresh::<T>(entry.key).await?);
         }
 
         Ok(tenants)
@@ -72,7 +72,9 @@ impl Tenants {
         }
     }
 
-    /// The tenants to run for, as the package's commands use them.
+    /// The tenants to run for, as the package's commands use them, read from the central
+    /// database's writer: a deploy step must see a tenant saved a moment ago, which a replica
+    /// that's behind would leave out.
     pub(crate) async fn entries(&self, tenancy: &Tenancy) -> Result<Vec<Entry>> {
         // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant
         // it meant to protect in the run, which for `tenants:migrate-fresh` drops its database.
@@ -82,7 +84,10 @@ impl Tenants {
         let mut skipping = Vec::new();
         for key in &self.skipped {
             let found = if is_key(key) {
-                (tenancy.catalog.find)(key.clone()).await?
+                (tenancy.catalog.keyed)(key.clone())
+                    .await?
+                    .into_iter()
+                    .next()
             } else {
                 None
             };
@@ -103,9 +108,16 @@ impl Tenants {
             if tenants.iter().any(|tenant| tenant.key == *key) {
                 continue;
             }
-            let tenant = (tenancy.catalog.find)(key.clone())
+            let tenant = (tenancy.catalog.keyed)(key.clone())
                 .await?
+                .into_iter()
+                .next()
                 .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
+            // Two spellings of one key, such as `1` and `01` for a numeric one, find one tenant,
+            // which runs once.
+            if tenants.iter().any(|found| found.id == tenant.id) {
+                continue;
+            }
             tenants.push(tenant);
         }
         tenants.retain(|tenant| !skipping.contains(&tenant.key));

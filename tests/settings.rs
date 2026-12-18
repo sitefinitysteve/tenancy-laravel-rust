@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Tenant, tenant};
+use laravel::db;
 use laravel::model::create;
 use tenancy::testing::prelude::*;
 
@@ -109,6 +110,42 @@ async fn a_later_tenant_given_a_deleted_tenants_key_never_sees_its_settings(
         .run(async { tenancy::settings().get::<String>("secret").await })
         .await?;
     assert_eq!(leaked, None);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_given_a_deleted_tenants_primary_key_in_the_same_transaction_keeps_only_its_own_settings(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let first = tenant("acme").await?;
+    first.settings().put("secret", "first's").await?;
+    first.drop_database().await?;
+
+    // Boxed, as a transaction is a deep future.
+    let next = Box::pin(db::transaction(async |_| {
+        let id = first.id;
+        first.delete().await?;
+        let next = create!(Tenant {
+            id,
+            slug: "next",
+            name: "Next"
+        })
+        .await?;
+        assert_eq!(next.id, id);
+        assert_eq!(next.settings().get::<String>("secret").await?, None);
+        next.settings().put("plan", "pro").await?;
+
+        Ok(next)
+    }))
+    .await?;
+
+    assert_eq!(next.settings().get::<String>("secret").await?, None);
+    assert_eq!(
+        next.settings().get::<String>("plan").await?.as_deref(),
+        Some("pro")
+    );
 
     Ok(())
 }

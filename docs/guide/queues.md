@@ -199,15 +199,16 @@ Every tenant's runs share the central tables, along with their wait tokens (incl
 
 The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.4 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
 
-- `tenancy::workflow::start(workflow)` returns Laravel's `PendingStart` with `tenant` and `tenant_id` attributes set when called as a tenant (leaving central runs untagged). Chain `.on_queue(..)`, `.unique(..)`, and the rest of the start as usual.
-- `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `name` unchanged in the central context. Use it for `run.wait_for(..)`, `laravel::workflow::resume(..)`, and `.unique(..)` keys.
-- `tenancy::workflow::find(run_id)` and `tenancy::workflow::waiting_for(token)` return a run only if it belongs to the current tenant (both key and primary key match). In the central context they return only runs no tenant started.
+- `tenancy::workflow::start(workflow)` builds a start that belongs to the current tenant, or to central in the central context. Chain `.on_queue(..)`, `.unique(..)`, `.claim(..)` and the rest of the start as you would on Laravel's `PendingStart`. `.unique(..)` and `.claim(..)` make the key and token the tenant's own, as `token` does, so one tenant's key never blocks or returns another tenant's run. A `unique` start that finds an unfinished run that isn't the starter's, such as one started before 0.19, returns an error rather than that run's ID. Await it as the tenant that built it, or centrally for a central start. A start built as one tenant and awaited as another, or centrally, returns an error, since the run's steps would otherwise run as whoever awaited it. That holds at whatever point it's moved, so it never hands one tenant another's run ID.
+- `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `"central:{name}"` in the central context, so no central token is ever the text of a tenant's. Use it for `run.wait_for(..)` and `laravel::workflow::resume(..)`.
+- `tenancy::workflow::find(run_id)` and `tenancy::workflow::waiting_for(token)` return a run only if it belongs to the current tenant, or, in the central context, only if it was started centrally with `tenancy::workflow::start`. Await them as the tenant that built them too: a lookup built as one tenant and awaited as another, or centrally, returns an error, even if it's moved while it reads the store. With [strict mode](/guide/central#strict-mode), a central start or lookup awaited outside central work, such as in a job that isn't inside `tenancy::central(..)`, returns an error too.
 
 ```rust
-// In a tenant request: start the run, tagged with the tenant.
-let run_id = tenancy::workflow::start(ApproveExpense { expense_id: expense.id })
-    .unique(tenancy::workflow::token(format!("expenses.{}", expense.id)))
+// In a tenant request: start the run, unless this tenant already has one for the expense.
+let started = tenancy::workflow::start(ApproveExpense { expense_id: expense.id })
+    .unique(format!("expenses.{}", expense.id))
     .await?;
+let run_id = started.id();
 
 // In the workflow's `handle`: wait for this tenant's token.
 let decision: bool = run
@@ -221,7 +222,14 @@ let waiting = tenancy::workflow::waiting_for(&token).await?.or_abort(404)?;
 laravel::workflow::resume(&token, true).await?;
 ```
 
-`laravel::workflow::cancel(run_id)` cancels a run by raw ID without checking which tenant started it, so always load the run with `tenancy::workflow::find(run_id)` first before cancelling it from a tenant request.
+Each run records who owns it in a `tenancy.owner` attribute, and that's all `find` and `waiting_for` go by. The value is signed with `APP_KEY`, for the owner and the workflow, so a workflow that overwrites it with `run.set_attribute(..)` makes its run belong to no one, never to another tenant. The signature can't cover the run's ID, which Laravel only makes as it saves the run, so code that copies the attribute from another tenant's run of the same workflow on purpose hands its run to that tenant. Treat the attribute as the package's: never copy it. Rotating `APP_KEY` does the same to every run, so let waiting runs finish, or cancel them, before you rotate it. Runs also get a `tenant` attribute with the tenant's key, so `workflow:list --attribute tenant=acme` lists a tenant's runs. It's only a label: a workflow that changes it changes nothing about who owns the run. Both names are the package's own, so naming either in `.attribute(..)` makes the start fail.
+
+A run started with Laravel's own `Workflow::start`, or before 0.19, has no owner, and neither a tenant nor central finds it with `find` or `waiting_for`.
+
+Laravel's own helpers don't check which tenant a run belongs to:
+
+- `laravel::workflow::cancel(run_id)` and `laravel::workflow::retry(run_id)` act on a raw run ID, so load the run with `tenancy::workflow::find(run_id)` first, and cancel or retry it only when that finds it.
+- `laravel::workflow::resume(token, ..)` resumes whichever run waits for the token, so build the token with `tenancy::workflow::token`, never from text a request sends.
 
 ## Where the jobs table lives
 

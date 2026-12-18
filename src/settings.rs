@@ -152,9 +152,11 @@ impl Settings {
                     ["value"],
                 )
                 .await?;
-            // A handle kept past its tenant's deletion would leave a setting no tenant has.
-            let find_by_id = Tenancy::resolve().await.catalog.find_by_id.clone();
-            if find_by_id(tenant.clone()).await?.is_none() {
+            // A handle kept past its tenant's deletion would leave a setting no tenant has. Read
+            // from the writer: a replica that's behind would take a tenant saved a moment ago for
+            // a deleted one, and delete its settings.
+            let fresh_by_id = Tenancy::resolve().await.catalog.fresh_by_id.clone();
+            if fresh_by_id(tenant.clone()).await?.is_none() {
                 db::table(TABLE)
                     .filter(col("tenant_id").eq(tenant.as_str()))
                     .delete()

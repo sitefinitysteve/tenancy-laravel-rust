@@ -173,6 +173,60 @@ async fn a_job_that_says_nothing_reaches_nothing() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn a_worker_fails_a_tenants_job_that_forgets_tenant_aware() -> laravel::Result<()> {
+    let app = application([("QUEUE_CONNECTION", "database")]);
+
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        tenancy::central(async { create!(Project { name: "Central" }).await }).await?;
+        globex
+            .run(async { create!(Project { name: "Globex" }).await })
+            .await?;
+
+        acme.run(async { Forgetful.dispatch().await.map(drop) })
+            .await?;
+        acme.run(async { RecordTenant.dispatch().await.map(drop) })
+            .await?;
+        // A job a tenant's work means to run centrally is dispatched centrally, and runs there.
+        acme.run(tenancy::central(async {
+            RecordTenant.dispatch().await.map(drop)
+        }))
+        .await?;
+        let table =
+            |name: &'static str| tenancy::central(async move { db::table(name).count().await });
+        assert_eq!(table("jobs").await?, 3);
+
+        app.command("queue:work --stop-when-empty").await;
+
+        // Every job left the queue: the forgetful one failed where it would have written to
+        // central, the other ran as its tenant, and the central one ran centrally.
+        assert_eq!(table("jobs").await?, 0);
+        assert_eq!(table("failed_jobs").await?, 1);
+        let failed = |column: &'static str| {
+            tenancy::central(async move { db::table("failed_jobs").pluck::<String>(column).await })
+        };
+        let [payload] = failed("payload").await?.try_into().expect("one failed job");
+        let [error] = failed("error").await?.try_into().expect("one failed job");
+        assert!(payload.contains("Forgetful"), "{payload}");
+        assert!(
+            error.contains("run this as a tenant, or inside tenancy::central"),
+            "{error}"
+        );
+        assert_eq!(acme.run(names()).await?, ["ran as acme"]);
+        assert_eq!(globex.run(names()).await?, ["Globex"]);
+        assert_eq!(
+            tenancy::central(names()).await?,
+            ["Central", "ran as central"]
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn jobs_wait_in_the_central_database() -> laravel::Result<()> {
     let app = application([("QUEUE_CONNECTION", "database")]);
 

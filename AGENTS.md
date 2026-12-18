@@ -17,9 +17,10 @@ It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl
 | `src/rows.rs` | Shared-table isolation with PostgreSQL row-level security (`belongs_to_tenant`). |
 | `src/http.rs` | Tenant identification middleware (domain, subdomain, path, header) and session scoping. |
 | `src/queue.rs` | `TenantAware` jobs. |
+| `src/provisioning.rs` | Resumable provisioning: the recipe workflow, the `tenant_provisions` table, and the gate that keeps an unready tenant closed (`admit`). Tests in `tests/provisioning.rs`, including crash tests that kill a worker process. |
 | `src/cache.rs`, `src/storage.rs` | Tenant-prefixed cache keys and storage paths. |
 | `src/impersonation.rs` | Single-use impersonation tokens. |
-| `src/commands.rs` | The `tenants:*` and `make:tenant-migration` console commands. They're auto-discovered. |
+| `src/commands.rs` | The `tenants:*`, `provisioning:*` and `make:tenant-migration` console commands. They're auto-discovered. |
 | `src/config.rs` | `TenancyConfig`. Every setting comes from a `TENANCY_*` env var. |
 | `src/framework.rs` | **The only file allowed to touch Laravel internals.** See below. |
 | `src/testing/` | Helpers the package ships for *applications'* tests (tenant databases of their own, `for_tenant`). |
@@ -64,13 +65,13 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
 7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** Keeping it to one file is what lets `Cargo.toml` accept every `0.4` release (`>=0.4.0, <0.5`), so a Laravel Rust patch release needs no release here. CI runs every job on `0.4.0` and on the newest release, and runs daily so a new release is tested even when nothing here changed. If a new patch release fails CI, fix `src/framework.rs` (or lower the upper bound) and release promptly. Supporting `0.5` is a deliberate change: check that file, read the framework's `docs/upgrade.md`, run the full matrix, and move the range. Every minor release before 1.0 can break the public API, so never widen the range past the next minor.
 
-`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources). If you add, change or remove a guarantee, update both.
+`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources, `tests/provisioning.rs` for provisioning). If you add, change or remove a guarantee, update both.
 
 ## Writing tests
 
 - Use `#[laravel::test(app = common::create)]` and the helpers in `tests/common/mod.rs` (`create`, `configure_with`, `configure_refreshed`). Look at a sibling test before you write a new one.
 - The test `Tenant` model gets special behavior from its fields. A `database` sets its database name (the model uses `Database::column`), `Down` puts the tenant in maintenance, `Pending` makes it pending, a `slug` of `remote` gives it its own server, and `<slug>.test` is its domain. Reuse these. Don't invent parallel fixtures.
-- A test that only makes sense in one mode returns early when the mode doesn't match. Check `TENANCY_TEST_ISOLATION` like the existing ones in `tests/isolation.rs` do. `tests/rows.rs` is self-contained, with its own app and migrations under `tests/database/rows*`.
+- A test that only makes sense in one mode returns early when the mode doesn't match. Check `TENANCY_TEST_ISOLATION` like the existing ones in `tests/isolation.rs` do. `tests/rows.rs` is self-contained, with its own app and migrations under `tests/database/rows*`. `tests/text_keys.rs` is too, with a tenant model whose primary key is text, for names that must differ in any case.
 - Name tests as plain sentences about behavior: `a_spawned_task_keeps_its_tenant`, `no_tenant_can_be_given_the_central_database`.
 - Test behavior through the public API and real HTTP requests or jobs. Don't test Laravel Rust itself.
 

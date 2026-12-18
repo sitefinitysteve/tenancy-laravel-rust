@@ -25,6 +25,31 @@ pub(crate) const HIDDEN: &str = "tenancy.tenant";
 /// tell the tenant that dispatched it from a later one with the same key.
 pub(crate) const HIDDEN_ID: &str = "tenancy.tenant_id";
 
+/// The tenant the current work carries in its hidden context values, which a queued job or a
+/// workflow run takes with it: its key and primary key, or `None` when it carries neither.
+///
+/// # Errors
+///
+/// Returns an error when the work carries only one of the two, or either isn't text, as only a
+/// forged or damaged job does. Such work can't be told which tenant it is, and isn't central
+/// either.
+pub(crate) fn carried() -> laravel::Result<Option<(String, String)>> {
+    let Some(context) = Context::current() else {
+        return Ok(None);
+    };
+    let (_, hidden) = framework::values(&context);
+    match (hidden.get(HIDDEN), hidden.get(HIDDEN_ID)) {
+        (None, None) => Ok(None),
+        (Some(serde_json::Value::String(key)), Some(serde_json::Value::String(id))) => {
+            Ok(Some((key.clone(), id.clone())))
+        }
+        _ => Err(laravel::Error::msg(
+            "this work names a tenant without both its key and its primary key as text, as a \
+             forged or damaged job would, so it can't be told which tenant it is, and doesn't run",
+        )),
+    }
+}
+
 /// The tenant a context is bound to, and the database connection its queries use.
 #[derive(Debug, Clone)]
 pub(crate) struct Bound {
@@ -150,7 +175,7 @@ fn on_central() -> bool {
 }
 
 /// Whether queries with no connection of their own go nowhere right now.
-fn nowhere() -> bool {
+pub(crate) fn nowhere() -> bool {
     db::manager().default_connection_name() == NOWHERE
 }
 
@@ -212,7 +237,27 @@ pub(crate) fn tenant_in(helper: &str) -> Option<(String, String)> {
     let bound = held(&context).filter(|_| !on_central())?;
     assert_nameable(helper, &bound.key, &bound.id);
 
-    Some((bound.key.clone(), bound.id.clone()))
+    Some((bound.key.clone(), name_id(&bound.id)))
+}
+
+/// A primary key as it goes in a name. Some stores compare names without regard to case, such as
+/// MySQL with its default collation and the file systems macOS and Windows use by default, so two
+/// keys that differ only in case, `AbC` and `abc`, would share every name there. Lowercase letters,
+/// digits, `-`, and `_` stay as they are, and each capital becomes `=` and the letter in
+/// lowercase: `AbC` is named `=ab=c`. Integers, UUIDs and Laravel Rust's ULIDs have no capitals,
+/// so their names don't change.
+pub(crate) fn name_id(id: &str) -> String {
+    let mut named = String::with_capacity(id.len());
+    for character in id.chars() {
+        if character.is_ascii_uppercase() {
+            named.push('=');
+            named.push(character.to_ascii_lowercase());
+        } else {
+            named.push(character);
+        }
+    }
+
+    named
 }
 
 /// Panics when work that's neither a tenant's nor central asks for a name, with
@@ -466,12 +511,25 @@ pub(crate) fn check_query(connection: &str) -> laravel::Result<()> {
 }
 
 /// Runs the rest of a request to a central domain on the central connection, with
-/// `TENANCY_STRICT`, where nothing is central unless it's put there. A request's context is its own already, so nothing else
-/// about it changes.
+/// `TENANCY_STRICT`, where nothing is central unless it's put there. A request's context is its
+/// own already, so nothing else about it changes.
 pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
-    db::using_connection(central_connection(), async {
-        // Its finish callbacks run here, on the central connection, rather than after this
-        // middleware returns, where nothing is central.
+    run_rest_on(central_connection(), next, request).await
+}
+
+/// Runs the rest of a request on no connection at all, until something further in identifies its
+/// tenant: a query with no connection of its own fails, as with `TENANCY_STRICT`.
+///
+/// For a tenant's signed URL brought to a central domain, which has to identify its tenant by
+/// path before its handler reads anything.
+pub(crate) async fn bind_nowhere(next: Next, request: Request) -> Response {
+    run_rest_on(NOWHERE.to_owned(), next, request).await
+}
+
+async fn run_rest_on(connection: String, next: Next, request: Request) -> Response {
+    db::using_connection(connection, async {
+        // Its finish callbacks run here, on this connection, rather than after this middleware
+        // returns, on whatever the default connection is there.
         let response = framework::finishing(next.run(request)).await;
 
         framework::read_body_in_current_context(response)
@@ -481,7 +539,26 @@ pub(crate) async fn bind_central(next: Next, request: Request) -> Response {
 
 #[cfg(test)]
 mod tests {
-    use super::{nameable, same_id};
+    use super::{name_id, nameable, same_id};
+
+    #[test]
+    fn primary_keys_that_differ_only_in_case_get_names_that_differ_in_any_case() {
+        assert_eq!(name_id("7"), "7");
+        assert_eq!(
+            name_id("01jd6qz3k8q4a5b6c7d8e9f0gh"),
+            "01jd6qz3k8q4a5b6c7d8e9f0gh"
+        );
+        assert_eq!(name_id("AbC"), "=ab=c");
+        let ids = ["abc", "AbC", "ABC", "aBc", "a-b_c", "A-B_C"];
+        for (index, one) in ids.iter().enumerate() {
+            for other in &ids[index + 1..] {
+                assert!(
+                    !name_id(one).eq_ignore_ascii_case(&name_id(other)),
+                    "{one} and {other}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_primary_key_goes_in_a_name_only_when_it_cant_be_mistaken_for_another() {

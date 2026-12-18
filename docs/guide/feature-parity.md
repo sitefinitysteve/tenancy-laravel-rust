@@ -17,10 +17,10 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | `tenants:sync` | ✅ | ❌ | ✅ | Reconciles [synced resources](/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
 | `tenants:drop` | ✅ | ❌ | ✅ | Drops tenant databases or schemas from the CLI |
 | Reusable CLI tenant filter | ✅ | ❌ | 🟡 | [`tenancy::console::Tenants`](/guide/commands#writing-a-command-of-your-own) adds `--tenant` and `--skip-tenant`; jonobuilds only takes a single `--tenant` |
-| `tenants:check` | ✅ | ❌ | ✅ | [Checks](/guide/commands#tenants-check) your tenants for shared keys or databases, leftover databases, PostgreSQL tenant roles that may connect to central, and pending migrations, and exits `1` on a problem that could leak |
+| `tenants:check` | ✅ | ❌ | ✅ | [Checks](/guide/commands#tenants-check) your tenants for shared keys or databases, leftover databases, PostgreSQL tenant roles that may connect to central, pending migrations and shared cache stores, and exits `1` on a problem that could leak, or with `--require-migrated` until every tenant is migrated |
 | Tenant settings | ✅ | ❌ | ✅ | [`tenant.settings()`](/guide/tenants#settings) and `tenancy::settings()`, kept by the tenant's primary key, so a later tenant given the key reads none |
 | Closing tenants | ✅ | ❌ | 🟡 | [`close_in`](/guide/tenants#closing-tenants) / `reopen` with hourly `tenants:prune`; experimental in jonobuilds (tracked by key) |
-| Staged migration rollouts | ✅ | ❌ | ✅ | [`tenants:migrate --first acme --chunk 50`](/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure |
+| Staged migration rollouts | ✅ | ❌ | ✅ | [`tenants:migrate --first acme --chunk 50`](/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure, and `--plan` shows the stages first |
 | Signed URLs for one tenant | ✅ | ❌ | ✅ | [`tenancy::url::signed_route`](/guide/files-and-urls#signed-urls-for-one-tenant) signs the tenant's primary key into the URL |
 | Backups and restore | ❌ | ❌ | 🟡 | Not here yet (Laravel Rust 0.4 has no data dump); jonobuilds has `tenants:backup` and experimental `tenants:restore` |
 | [**Tenants**](/guide/tenants) | | | | |
@@ -32,7 +32,7 @@ A feature-by-feature comparison between [Tenancy for Laravel v4](https://v4.tena
 | Run code as central | ✅ | ✅ | ✅ | `tenancy::central(..)` |
 | Separate central connection | ✅ | ✅ | ✅ | Uses the default connection; [`TENANCY_STRICT`](/guide/central#strict-mode) rejects unscoped work |
 | `initialize()`, `end()`, `reinitialize()` | ✅ | ✅ | ✅ | [`tenant.run(..)`](/guide/running-as-a-tenant) does the same job as one scope. A global switch can't work here: requests run at the same time, so one tenant's switch would leak into another's request ([why](/guide/design)) |
-| Event system and job pipelines | 🟡 | ✅ | ✅ | Five DB and maintenance [events](/guide/tenants#events) carrying the tenant model, no job pipelines; v4 and jonobuilds have pipelines |
+| Event system and job pipelines | 🟡 | ✅ | ✅ | Five DB and maintenance [events](/guide/tenants#events) carrying the tenant model. A new tenant's setup can run as a resumable [provisioning](/guide/provisioning) workflow that keeps it closed until done, but there are no general job pipelines; v4 and jonobuilds have pipelines |
 | `Tenancy::$findWith` | ✅ | ✅ | ✅ | [`.find_with((Tenant::plan, Tenant::domains))`](/guide/tenants#loading-relations-with-the-tenant) on `TenancyServiceProvider` |
 | Pending tenants | ✅ | ✅ | 🟡 | Opt-in [`HasPending`](/guide/tenants#pending-tenants) with `pull_pending` and `tenants:pending-*` (no `--older-than-days`); jonobuilds doesn't support MySQL |
 | Maintenance mode for one tenant | ✅ | ✅ | ✅ | Opt-in [`MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()`, typed `TenantDownForMaintenance` (`503`) |

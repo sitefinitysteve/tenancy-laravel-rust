@@ -45,9 +45,11 @@ fn main() {
 New tenant databases are migrated automatically when you call `create_database()`. To migrate existing tenants (for example, during a deployment), run:
 
 ```shell
-laravel migrate
+laravel migrate --database postgres
 laravel tenants:migrate
 ```
+
+Name your central connection in `--database` (`postgres` here). With [strict mode](/guide/central#strict-mode) on, a command runs on no connection until it says where, so a bare `laravel migrate` fails instead of migrating central.
 
 `tenants:migrate` runs pending migrations across all tenants, 4 tenants at a time. If a tenant's database does not exist yet, it creates it first. A failure on one tenant does not stop the others: the command prints each tenant's result and exits with status `1` if any failed.
 
@@ -56,12 +58,45 @@ laravel tenants:migrate
 | `--tenant acme` | Migrate only this tenant (repeatable) |
 | `--skip-tenant acme` | Skip this tenant (repeatable; aborts if the key does not match a tenant) |
 | `--concurrency 8` | Number of tenants to migrate in parallel |
+| `--first acme`, `--chunk 50` | Roll the migration out in stages. See [Rolling a migration out in stages](/guide/commands#rolling-a-migration-out-in-stages) |
+| `--plan` | Print the stages the other options would run, and change nothing |
 
 Each tenant database tracks its own `migrations` table, so running `tenants:migrate` multiple times is safe.
 
 ::: warning Run it from one place
 Like `migrate`, `tenants:migrate` does not acquire a distributed lock. Run it once from a single deployment step rather than on every server simultaneously.
 :::
+
+In `database` or `schema` isolation, to hold a deploy until every tenant is migrated, run `laravel tenants:check --require-migrated` after `tenants:migrate`. It fails when a ready tenant's database hasn't run every tenant migration, or its migration history can't be read. With `rows` isolation it refuses, since tenants use your central migrations. See [`tenants:check`](/guide/commands#tenants-check).
+
+## Tenant migrations from a package
+
+A package that adds tables to each tenant's database can expose its tenant migrations as a function:
+
+```rust
+// In the billing package
+laravel::db::migrations!(pub fn tenant_migrations = "database/migrations/tenant");
+```
+
+As with any package's migrations, its `build.rs` watches the directory, so a new migration file is compiled in. See Laravel's [package migrations](https://github.com/laravel/rust-framework/blob/0.x/docs/packages.md#migrations).
+
+Add them to your own with Laravel's `Migrations::add`, and give the combined set to the provider:
+
+```rust
+laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+
+let mut migrations = tenant_migrations();
+migrations.add(billing::tenant_migrations());
+
+let provider = TenancyServiceProvider::<Tenant>::new()
+    .migrations(migrations);
+```
+
+`tenants:migrate` and `create_database()` then run both sets in filename order, on each tenant's database. Neither reaches your central database: only migrations registered with `with_migrations` or a provider's `app.migrations()` run there. So the package must not add its tenant migrations to `app.migrations()`, as it would its central ones.
+
+Two migrations with the same name in the combined set keep the application from starting, so a package's migration can't silently take the place of yours. A tenant migration may share a name with a central one, such as a `create_cache_table` in each set, since each database keeps its own `migrations` table.
+
+With [shared tables](/guide/isolation-modes), tenants have no database of their own, so add the package's migrations to your central ones instead.
 
 ## Schema dumps
 

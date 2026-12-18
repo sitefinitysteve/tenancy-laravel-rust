@@ -144,8 +144,12 @@ impl Tenancy {
 
     /// Creates the tenant's database, or its schema. One that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<bool> {
+        crate::tenant::refuse_mid_rename(tenant)?;
         self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        // With provisioning, a tenant's database is built by its provisioning, and by nothing
+        // else until the tenant is ready.
+        crate::provisioning::admit(self, tenant).await?;
         if self.isolation()? == Isolation::Rows {
             // There's nothing to create. What must be true is that row-level security applies
             // to the role the application connects as.
@@ -317,6 +321,22 @@ impl Tenancy {
     /// Returns how many migrations ran.
     pub(crate) async fn build(&self, tenant: &Entry) -> Result<usize> {
         let new = self.create_database(tenant).await?;
+        // Admitted again once the database is made. A provisioning cancelled, and its database
+        // dropped, while this was on its way to making it would otherwise have it made again.
+        // What this call made is dropped again only when its own run was cancelled, and announced
+        // neither way: a provisioning that became ready meanwhile, or that can't be read, keeps
+        // its database.
+        if let Err(refused) = crate::provisioning::admit(self, tenant).await {
+            if new
+                && crate::provisioning::is_cancelled_run(tenant).await
+                && let Err(error) = self.drop_only(tenant).await
+            {
+                laravel::report(error);
+            }
+
+            return Err(refused);
+        }
+        crate::provisioning::own_database(self, tenant, new).await?;
         let ran = self.migrate(tenant, |_| {}).await?;
         if new {
             self.announce(tenant, Happened::Created).await?;
@@ -544,7 +564,9 @@ impl Tenancy {
     }
 
     async fn drop_only(&self, tenant: &Entry) -> Result<()> {
+        crate::tenant::refuse_mid_rename(tenant)?;
         self.prepare().await?;
+        crate::provisioning::refuse_drop(self, tenant).await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let isolation = self.isolation()?;
         // With shared tables or a schema, the drop waits for every piece of the tenant's work to
@@ -913,17 +935,47 @@ impl Tenancy {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(true);
         }
-        // A tenant whose database can't be reached, or checked, has nothing built to hand out.
-        let Ok(bound) = self.bound(tenant).await else {
+        // A database that isn't there isn't built. One that is there but can't be reached or
+        // checked is an error, never "not built": provisioning would take that as leave to skip
+        // the tenant's synced copies, and leave a detached record in a tenant about to open.
+        if !self.database_exists(tenant).await? {
             return Ok(false);
-        };
+        }
+        let bound = self.bound(tenant).await?;
         let connection = db::connection(&bound.connection)?;
 
-        Ok(
-            scope::enter(bound, framework::is_migrated(connection, &self.migrations))
-                .await
-                .unwrap_or(false),
-        )
+        scope::enter(bound, framework::is_migrated(connection, &self.migrations)).await
+    }
+
+    /// Whether the tenant's database or schema is there, asked of its server rather than by
+    /// connecting to it, which for SQLite would make it.
+    async fn database_exists(&self, tenant: &Entry) -> Result<bool> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        if self.isolation()? == Isolation::Schema {
+            let central = self.schemas()?;
+            let found = schema_exists(&central, &database).await;
+            central.close().await;
+
+            return found;
+        }
+        let server = self.server_url(tenant)?;
+        match driver_of(server)? {
+            Driver::Sqlite => Ok(sqlite_file(server, &database)?.exists()),
+            Driver::Postgres => {
+                let connection = self.server(server, Driver::Postgres)?;
+                let found = exists(&connection, &database).await;
+                connection.close().await;
+
+                found
+            }
+            driver @ (Driver::MySql | Driver::MariaDb) => {
+                let connection = self.server(server, driver)?;
+                let found = mysql_exists(&connection, &database).await;
+                connection.close().await;
+
+                found
+            }
+        }
     }
 
     /// Runs `seeder`, and the seeders it calls, on the tenant's database, as the tenant.

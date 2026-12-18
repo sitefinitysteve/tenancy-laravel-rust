@@ -679,6 +679,45 @@ async fn closing_tenants_isnt_offered_for_shared_tables_yet() -> laravel::Result
     Ok(())
 }
 
+/// A recipe for the refusal below. The application never boots, so it never runs.
+struct Onboard;
+
+impl tenancy::provisioning::Provision for Onboard {
+    const NAME: &'static str = "onboard";
+
+    async fn setup(_: &tenancy::provisioning::Setup<'_>) -> laravel::Result<()> {
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn provisioning_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    // Nothing checks yet that a new tenant's shared tables are ready for it.
+    let app = configure_providing(
+        &server,
+        "database",
+        laravel::db::Migrations::default(),
+        TenancyServiceProvider::<Tenant>::new().provision_with::<Onboard>(),
+    )
+    .with_env("WORKFLOW_STORE", "database")
+    .create();
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("provisioning")
+            && format!("{error:#}").contains("`TENANCY_ISOLATION=rows`"),
+        "{error:#}"
+    );
+
+    Ok(())
+}
+
 #[laravel::test]
 async fn a_deleted_tenants_late_write_never_reaches_the_next_owner_of_its_key()
 -> laravel::Result<()> {
@@ -810,6 +849,68 @@ async fn a_tenant_cant_be_dropped_from_its_own_work() -> laravel::Result<()> {
 
         assert!(format!("{error:#}").contains("its own work"), "{error:#}");
         assert_eq!(acme.run(names()).await?, ["Rocket"]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn the_database_cache_store_is_warned_about_with_shared_tables() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync")
+        .with_env("CACHE_STORE", "database")
+        .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let output = app.command("tenants:check --json").await;
+        let json: serde_json::Value =
+            serde_json::from_str(output.output()).expect("tenants:check prints JSON");
+        // Every tenant's cache is in the one central table, so the store is shared.
+        let shared: Vec<&str> = json["findings"]
+            .as_array()
+            .expect("a list of findings")
+            .iter()
+            .filter(|finding| finding["code"] == "cache-shared")
+            .filter_map(|finding| finding["message"].as_str())
+            .collect();
+        assert_eq!(shared.len(), 1, "{json}");
+        assert!(shared[0].contains("(database)"), "{}", shared[0]);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn requiring_migrations_is_refused_with_shared_tables() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+        // Tenants have no database of their own to check, so the option can't pass.
+        let output = app.command("tenants:check --require-migrated --json").await;
+        output.assert_exit_code(1);
+        let json: serde_json::Value =
+            serde_json::from_str(output.output()).expect("tenants:check prints JSON");
+        assert_eq!(json["ok"], false);
+        assert!(
+            json["findings"]
+                .as_array()
+                .expect("a list of findings")
+                .iter()
+                .any(|finding| finding["code"] == "migrations-unsupported"),
+            "{json}"
+        );
+        // Without the option, the check passes as before.
+        app.command("tenants:check").await.assert_successful();
 
         Ok(())
     })

@@ -86,6 +86,10 @@ fn report(outcomes: Vec<(String, laravel::Result<String>)>, console: &mut Consol
     u8::from(failed)
 }
 
+/// What a command that changes tenants' databases reports for a tenant it leaves alone because
+/// its provisioning hasn't made it ready: its database is its provisioning's to build.
+const NOT_READY: &str = "skipped: its provisioning hasn't made it ready.";
+
 fn migrated(ran: usize) -> String {
     match ran {
         0 => "nothing to migrate.".to_owned(),
@@ -100,6 +104,8 @@ fn migrated(ran: usize) -> String {
 /// Roll a risky migration out in stages with `--first` and `--chunk`: `--first acme` migrates
 /// `acme` before anyone else, and `--chunk 50` migrates the rest 50 at a time. The rollout stops at
 /// the first stage that has a failure, and the tenants after it are left as they were.
+///
+/// `--plan` prints the stages the same options would run, and changes nothing.
 #[command("tenants:migrate")]
 pub async fn migrate(
     #[command(flatten)] tenants: Tenants,
@@ -122,49 +128,52 @@ pub async fn migrate(
     /// Run without asking for confirmation in production.
     #[arg(long)]
     force: bool,
+    /// Print the stages these options would run, in order, and change nothing.
+    #[arg(long)]
+    plan: bool,
     tenancy: Inject<Tenancy>,
     seeders: Inject<Seeders>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let seeder = (seed || seeder.is_some())
+    let seeding = seed || seeder.is_some();
+    let seeder_name = seeder.clone();
+    let seeder = seeding
         .then(|| crate::framework::find_seeder(&seeders, seeder.as_deref()))
         .transpose()?;
-    let mut rest = tenants.entries(&tenancy).await?;
-    // Each tenant named with `--first` must be one this run migrates: a typo would otherwise
-    // send the migration to everyone without the tenant meant to try it first.
-    let mut stages = Vec::new();
-    for key in &first {
-        if stages
-            .iter()
-            .flatten()
-            .any(|tenant: &Entry| tenant.key == *key)
-        {
-            continue;
-        }
-        let Some(at) = rest.iter().position(|tenant| tenant.key == *key) else {
-            return Err(laravel::abort_with(
-                404,
-                format!("there's no tenant `{key}` among the tenants this run migrates"),
-            ));
-        };
-        stages.push(vec![rest.remove(at)]);
+    let (stages, canaries) = stages(tenants.entries(&tenancy).await?, &first, chunk)?;
+    if plan {
+        print_plan(
+            &stages,
+            canaries,
+            concurrency,
+            seeding.then_some(seeder_name),
+            console,
+        );
+        return Ok(0);
     }
     if !confirmed(force, console).await? {
         return Ok(1);
     }
-    match chunk {
-        Some(size) => stages.extend(rest.chunks(size as usize).map(<[Entry]>::to_vec)),
-        None if !rest.is_empty() => stages.push(rest),
-        None => {}
-    }
 
     let mut outcomes = Vec::new();
     let mut stages = stages.into_iter();
-    for stage in stages.by_ref() {
+    for (index, stage) in stages.by_ref().enumerate() {
+        let canary = index < canaries;
         // One tenant's failure doesn't stop the others in its stage, so each tenant's outcome is
         // collected.
         let done = task::map(stage, concurrency.max(1), async |tenant| {
             let outcome = async {
+                if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
+                    // A tenant named to try the migration first that can't try it stops the
+                    // rollout: the rest would otherwise get a migration nobody tried.
+                    if canary {
+                        return Err(laravel::Error::msg(
+                            "its provisioning hasn't made it ready, so it can't try the migration \
+                             first",
+                        ));
+                    }
+                    return Ok(NOT_READY.to_owned());
+                }
                 let ran = tenancy.build(&tenant).await?;
                 if let Some(seeder) = seeder {
                     tenancy.seed(&tenant, seeder).await?;
@@ -193,6 +202,73 @@ pub async fn migrate(
     }
 
     Ok(code)
+}
+
+/// The stages `tenants:migrate` runs `tenants` in, and how many of them are tenants named with
+/// `--first`, which come first, one to a stage. `--plan` prints what this returns, so a plan and the
+/// run it describes can't drift apart.
+fn stages(
+    mut rest: Vec<Entry>,
+    first: &[String],
+    chunk: Option<u32>,
+) -> laravel::Result<(Vec<Vec<Entry>>, usize)> {
+    // Each tenant named with `--first` must be one this run migrates: a typo would otherwise
+    // send the migration to everyone without the tenant meant to try it first.
+    let mut stages = Vec::new();
+    for key in first {
+        if stages
+            .iter()
+            .flatten()
+            .any(|tenant: &Entry| tenant.key == *key)
+        {
+            continue;
+        }
+        let Some(at) = rest.iter().position(|tenant| tenant.key == *key) else {
+            return Err(laravel::abort_with(
+                404,
+                format!("there's no tenant `{key}` among the tenants this run migrates"),
+            ));
+        };
+        stages.push(vec![rest.remove(at)]);
+    }
+    let canaries = stages.len();
+    match chunk {
+        Some(size) => stages.extend(rest.chunks(size as usize).map(<[Entry]>::to_vec)),
+        None if !rest.is_empty() => stages.push(rest),
+        None => {}
+    }
+
+    Ok((stages, canaries))
+}
+
+/// Prints the stages `tenants:migrate --plan` found.
+fn print_plan(
+    stages: &[Vec<Entry>],
+    canaries: usize,
+    concurrency: usize,
+    seeder: Option<Option<String>>,
+    console: &mut Console,
+) {
+    if stages.is_empty() {
+        console.info("There are no tenants to migrate.");
+        return;
+    }
+    for (index, stage) in stages.iter().enumerate() {
+        let keys: Vec<&str> = stage.iter().map(|tenant| tenant.key.as_str()).collect();
+        let first = if index < canaries { " (first)" } else { "" };
+        console.line(format!("Stage {}{first}: {}", index + 1, keys.join(", ")));
+    }
+    let tenants: usize = stages.iter().map(Vec::len).sum();
+    let seeding = match seeder {
+        None => "without seeding".to_owned(),
+        Some(None) => "then seeded with the default seeder".to_owned(),
+        Some(Some(name)) => format!("then seeded with `{name}`"),
+    };
+    console.info(format!(
+        "{tenants} tenant(s) in {} stage(s), up to {} at a time, {seeding}. Nothing was migrated.",
+        stages.len(),
+        concurrency.max(1),
+    ));
 }
 
 /// Record that each tenant's existing database is its own, once, after upgrading to a version of
@@ -259,6 +335,9 @@ pub async fn fresh(
 
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
         let outcome = async {
+            if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
+                return Ok(NOT_READY.to_owned());
+            }
             tenancy.drop_database(&tenant).await?;
             let ran = tenancy.build(&tenant).await?;
             // The rebuilt database lost the tenant's synced copies, which its attachments still
@@ -320,6 +399,11 @@ pub async fn sync_copies(
     let tenants = tenants.entries(&tenancy).await?;
 
     let outcomes = task::map(tenants, concurrency.max(1), async |tenant| {
+        // A tenant that isn't ready gets its copies once it is.
+        let ready = crate::provisioning::is_ready(&tenancy, &tenant).await;
+        if !matches!(ready, Ok(true)) {
+            return Ok((tenant.key, ready.map(|_| NOT_READY.to_owned())));
+        }
         let outcome = sync::sync_tenant(&tenancy, &tenant, &resources)
             .await
             .map(|copies| {
@@ -380,8 +464,14 @@ pub async fn seed(
 
     let mut outcomes = Vec::new();
     for tenant in tenants.entries(&tenancy).await? {
-        let outcome = tenancy.seed(&tenant, seeder).await;
-        outcomes.push((tenant.key, outcome.map(|()| "seeded.".to_owned())));
+        let outcome = match crate::provisioning::is_ready(&tenancy, &tenant).await {
+            Ok(true) => tenancy
+                .seed(&tenant, seeder)
+                .await
+                .map(|()| "seeded.".to_owned()),
+            ready => ready.map(|_| NOT_READY.to_owned()),
+        };
+        outcomes.push((tenant.key, outcome));
     }
 
     Ok(report(outcomes, console))
@@ -596,6 +686,10 @@ pub async fn prune(
     let mut outcomes = Vec::new();
     for (tenant, _) in due {
         let outcome = async {
+            // A tenant still being provisioned keeps its row, its provisioning and its database:
+            // a run under way would go on building what's being dropped. Every state it may be
+            // let through in is one a provisioning never leaves.
+            crate::provisioning::refuse_drop(&tenancy, &tenant).await?;
             // Read before its row goes, so `DatabaseDropped` still carries it.
             let announce = tenancy.drop_announcer(&tenant).await?;
             // The row is deleted only if the tenant is still due, so one reopened since the list
@@ -741,6 +835,9 @@ pub async fn run(
     for tenant in tenants {
         console.info(format!("{}: running `{command}`", tenant.key));
         let outcome = async {
+            if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
+                return Ok(NOT_READY.to_owned());
+            }
             let bound = tenancy.bound(&tenant).await?;
             match crate::scope::enter(bound, (registered.run)(args.clone(), console)).await? {
                 0 => Ok("done.".to_owned()),
@@ -757,16 +854,25 @@ pub async fn run(
 /// Check your tenants and their databases for problems, without changing anything.
 ///
 /// Exits with `1` when it finds a problem that lets one tenant reach another's data or keeps a
-/// tenant from working. Warnings don't change the exit code.
+/// tenant from working. Warnings don't change the exit code. With `--require-migrated`, a tenant
+/// whose database hasn't run every tenant migration, or whose migration history can't be read, is
+/// a problem too, so a deploy can wait for a rollout to finish.
 #[command("tenants:check")]
 pub async fn check(
     /// Print what was found as JSON, for scripts.
     #[arg(long)]
     json: bool,
+    /// Fail when a ready tenant's database hasn't run every tenant migration, or its migration
+    /// history can't be read.
+    #[arg(long)]
+    require_migrated: bool,
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let report = tenancy.check().await;
+    let mut report = tenancy.check().await;
+    if require_migrated {
+        report.require_migrated(tenancy.isolation().ok());
+    }
     let failed = report
         .findings
         .iter()
@@ -841,6 +947,109 @@ pub async fn dump(
     ));
 
     Ok(())
+}
+
+/// Start the tenant provisionings whose start was lost, and run `on_ready` again for ready
+/// tenants it didn't finish for. The provider schedules it every minute.
+#[command("provisioning:dispatch")]
+pub async fn provisioning_dispatch(
+    /// Start a provisioning only when its start was last dispatched at least this many seconds
+    /// ago: newer ones are still on their way to a worker.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60)]
+    after: u32,
+    /// Dispatch `on_ready` again only when it was last dispatched at least this many seconds
+    /// ago, which leaves time for its own job's retries.
+    #[arg(long, value_name = "SECONDS", default_value_t = 600)]
+    notify_after: u32,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let dispatched =
+        crate::provisioning::dispatch(i64::from(after), i64::from(notify_after)).await?;
+    console.info(format!(
+        "Started {} provisioning(s), and dispatched `on_ready` for {} ready tenant(s).",
+        dispatched.started, dispatched.notified
+    ));
+
+    Ok(())
+}
+
+/// Record tenants made before provisioning was turned on as ready, once each one's database is
+/// checked to be its own and fully migrated. Until then they stay closed.
+#[command("provisioning:adopt")]
+pub async fn provisioning_adopt(
+    /// The tenant to adopt. Repeat the option to name several.
+    #[arg(long = "tenant", value_name = "KEY", required = true)]
+    keys: Vec<String>,
+    /// Run without asking for confirmation in production.
+    #[arg(long)]
+    force: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    if !confirmed(force, console).await? {
+        return Ok(1);
+    }
+    let mut outcomes = Vec::new();
+    for key in keys {
+        let outcome = async {
+            // From the writer, as `adopt` checks the tenant again.
+            let keyed = (tenancy.catalog.keyed)(key.clone()).await?;
+            let [tenant] = keyed.as_slice() else {
+                return Err(laravel::abort_with(
+                    404,
+                    format!("there's no tenant `{key}`, or more than one has the key"),
+                ));
+            };
+            if crate::provisioning::adopt(&tenancy, tenant).await? {
+                Ok("adopted: it's ready.".to_owned())
+            } else {
+                Ok("it has a provisioning already.".to_owned())
+            }
+        }
+        .await;
+        outcomes.push((key, outcome));
+    }
+
+    Ok(report(outcomes, console))
+}
+
+/// Retry tenant provisionings that failed, each from the step that failed.
+#[command("provisioning:retry")]
+pub async fn provisioning_retry(
+    /// The provisionings' IDs.
+    #[arg(required = true, value_name = "ID")]
+    ids: Vec<String>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let mut failing = false;
+    for given in &ids {
+        // Read as a ULID, which Laravel shows in lowercase and reads in either case.
+        let id = given
+            .parse::<laravel::str::Ulid>()
+            .map_or_else(|_| given.clone(), |ulid| ulid.to_string());
+        // One that can't be retried doesn't keep the others from being retried.
+        match crate::provisioning::retry(&id).await {
+            Ok(true) => console.success(format!("The provisioning `{id}` was retried.")),
+            Ok(false) => {
+                console.error(format!(
+                    "The provisioning `{id}` wasn't retried: there's no failed provisioning with \
+                     that ID."
+                ));
+                failing = true;
+            }
+            Err(error) => {
+                // The run may have been reset before the error, as when its job couldn't be
+                // queued, and `workflow:recover` would then go on with it.
+                console.error(format!(
+                    "Retrying the provisioning `{id}` returned an error: {error}. Check its \
+                     status before you retry it again."
+                ));
+                failing = true;
+            }
+        }
+    }
+
+    Ok(u8::from(failing))
 }
 
 /// Create a tenant migration, in `database/migrations/tenant`.

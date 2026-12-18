@@ -106,8 +106,10 @@ finding. Paths are relative to the installed `laravel-rust-*` crates.
   `abort_unless`, `.or_abort(404)?`. Domain errors use `#[derive(Status)]` with `#[status(402)]`
   (`laravel-rust-core/src/error.rs`, `docs/errors.md`).
 - Absence, permission denied, and infrastructure failure are different outcomes and stay distinguishable.
-- A 5xx message is replaced with "Server Error" unless it was raised with `abort_with` (`docs/errors.md`). So never
-  put a tenant's name, key or database in an `abort_with` message.
+- When `APP_DEBUG=false`, a 5xx message is replaced with "Server Error" unless it was raised with `abort_with`. With
+  debug on, the full message is shown (`docs/errors.md`; `public_message_for` in
+  `laravel-rust-core/src/errors/report.rs`). So never put a tenant's name, key or database in an `abort_with`
+  message, and don't rely on message hiding for anything that must stay secret.
 - Panic only on programmer mistakes, such as no context or a malformed argument (this repo's rule, stricter than
   the framework). Give a synchronous function that can panic `#[track_caller]` and a `# Panics` section, and a
   fallible one `# Errors`, the way most of Laravel Rust does.

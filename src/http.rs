@@ -1,5 +1,6 @@
 //! The middleware that decide which tenant a request belongs to.
 
+use std::any::type_name;
 use std::ops::Deref;
 
 use laravel::axum::extract::{FromRequestParts, OptionalFromRequestParts};
@@ -8,6 +9,7 @@ use laravel::axum::http::header::{HeaderValue, VARY};
 use laravel::axum::http::request::Parts;
 use laravel::http::{Middleware, Next, Request, Response};
 use laravel::rate_limit::Limit;
+use laravel::routing::RouteInfo;
 use laravel::session::Session;
 
 use crate::scope::{self, Bound};
@@ -214,15 +216,17 @@ impl Middleware for IdentifyTenant {
                     Err(signed_for_a_tenant())
                 }
                 // A tenant's signed URL on a central domain is for a tenant identified by its
-                // path, further in. If no tenant was identified by the time the response is
-                // ready, the route ran centrally, and its response isn't given out: the link was
-                // signed for a tenant, so the central data it read is no business of the bearer.
+                // path, further in. Until then it runs on no connection, so a route that never
+                // identifies one reads nothing central with its queries. On a `web` route the
+                // session is read centrally first, and a route without a `{tenant}` is refused
+                // before its handler runs; a route in neither group has no such check, so this is
+                // what keeps its handler off central data. If no tenant was identified by the time
+                // the response is ready, the response isn't given out either.
                 None if central && !crate::url::tenants_named(request.uri().query()).is_empty() => {
-                    let response = if scope::strict() {
-                        scope::bind_central(next, request).await
-                    } else {
-                        next.run(request).await
-                    };
+                    if reaches_unidentified_route(&request) {
+                        return Err(signed_for_a_tenant());
+                    }
+                    let response = scope::bind_nowhere(next, request).await;
                     if !scope::ever_bound() {
                         return Err(signed_for_a_tenant());
                     }
@@ -259,6 +263,236 @@ impl Middleware for IdentifyTenant {
 /// The refusal for a tenant's signed URL brought where no tenant is identified.
 fn signed_for_a_tenant() -> laravel::Error {
     laravel::abort_with(403, "this link was signed for a tenant")
+}
+
+/// Whether `route`'s middleware identify a tenant on a central domain: by its path, or, in the
+/// `api` group, by a header or `Origin` when `by_header` says one is turned on. At run time an
+/// `api` route that can't tell refuses the link itself, before its handler.
+pub(crate) fn identifies_tenant(route: &RouteInfo, by_header: bool) -> bool {
+    // The `api` group asks for a header first, and refuses a tenant's link without one, so its
+    // routes identify a tenant only by header, whatever else they do.
+    if runs(route, type_name::<IdentifyTenant>()) {
+        return by_header;
+    }
+
+    runs(route, type_name::<IdentifyTenantByPath>())
+}
+
+/// Whether `route` runs the middleware named `name`. Laravel lists each middleware of a tuple
+/// apart, by its full type name.
+fn runs(route: &RouteInfo, name: &str) -> bool {
+    route.middleware.iter().any(|middleware| middleware == name)
+}
+
+/// Whether `route` answers `method`.
+fn answers(route: &RouteInfo, method: &str) -> bool {
+    route
+        .methods
+        .iter()
+        .any(|answered| answered == "ANY" || answered.eq_ignore_ascii_case(method))
+}
+
+/// Whether a request could reach a route in neither group that doesn't identify a tenant: one
+/// on a domain that matches the request's host, or on any host, whose path could match the
+/// request's, or a fallback whose prefix could.
+///
+/// Global middleware run before Laravel picks the route, and Laravel doesn't say which it will
+/// pick, so this doesn't try to: any such route that could answer the request refuses it, even
+/// when Laravel would pick another route. A route in a group is checked by its group once it's
+/// picked.
+fn reaches_unidentified_route(request: &Request) -> bool {
+    let method = request.method().as_str().to_owned();
+    // Laravel's own host, as given, is what proves a route surely matches. Whether a route could
+    // answer errs toward a match, so there the host is read as the package reads it.
+    let given = request.host().to_owned();
+    let host = given.trim_end_matches('.').to_ascii_lowercase();
+    let path = request.uri().path().to_owned();
+
+    crate::framework::with_routes(|routes| {
+        let on_host = |route: &&RouteInfo| {
+            route
+                .domain
+                .as_deref()
+                .is_none_or(|domain| could_match_host(domain, &host))
+        };
+        // Laravel runs a fallback only when no route matches the path, for any method.
+        let matched = routes
+            .iter()
+            .filter(on_host)
+            .any(|route| !is_fallback(route) && surely_matches(route, &given, &path));
+
+        // The routes Laravel lists don't say which are fallbacks, so one that might be is checked
+        // both as a route and as a fallback.
+        routes.iter().filter(on_host).any(|route| {
+            !runs(route, type_name::<ReadSessionsCentrally>())
+                && !identifies_tenant(route, true)
+                && (could_answer(route, &method, &path)
+                    || (is_fallback(route) && !matched && could_fall_back(route, &path)))
+        })
+    })
+    // Without the routes to look at, there's no telling what could answer.
+    .unwrap_or(true)
+}
+
+/// Whether `route` might be a fallback, which answers the paths under its prefix that no route
+/// does, for any method.
+fn is_fallback(route: &RouteInfo) -> bool {
+    route.uri.ends_with("{fallback}")
+}
+
+/// Whether the fallback `route`'s prefix could start the path `path`: the root fallback's starts
+/// every path.
+fn could_fall_back(route: &RouteInfo, path: &str) -> bool {
+    route
+        .uri
+        .strip_suffix("{fallback}")
+        .is_some_and(|prefix| could_start(prefix, path))
+}
+
+/// Whether `route` matches `host` and `path` for certain, for a route written plainly: static
+/// segments, and parameters that are whole segments, on any host or a plain domain. A route
+/// written any other way isn't certain to match.
+fn surely_matches(route: &RouteInfo, host: &str, path: &str) -> bool {
+    let plain = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+    };
+    let parameter = |text: &str| {
+        text.strip_prefix('{')
+            .and_then(|text| text.strip_suffix('}'))
+            .is_some_and(|name| !name.is_empty() && !name.contains(['{', '}', '*', '?']))
+    };
+
+    let on_host = route.domain.as_deref().is_none_or(|domain| {
+        let labels: Vec<&str> = domain.split('.').collect();
+        let values: Vec<&str> = host.split('.').collect();
+        labels.len() == values.len()
+            && labels.iter().zip(&values).all(|(label, value)| {
+                (parameter(label) && plain(value) && !value.contains(['.', '~']))
+                    || (plain(label) && label.eq_ignore_ascii_case(value))
+            })
+    });
+    let (Some(pattern), Some(path)) = (route.uri.strip_prefix('/'), path.strip_prefix('/')) else {
+        return false;
+    };
+    let pattern: Vec<&str> = pattern.split('/').collect();
+    let path: Vec<&str> = path.split('/').collect();
+
+    on_host
+        && pattern.len() == path.len()
+        && pattern.iter().zip(&path).all(|(part, segment)| {
+            (parameter(part) && !segment.is_empty()) || (plain(part) && part == segment)
+        })
+}
+
+/// Whether the route could answer `method` and `path`: it answers the method, as Laravel lists
+/// them, with `HEAD` for a `GET` route and `ANY` for every method, and its path pattern could
+/// match.
+fn could_answer(route: &RouteInfo, method: &str, path: &str) -> bool {
+    answers(route, method) && could_match(&route.uri, path)
+}
+
+/// Whether `host` could match the route domain `domain`, such as `{account}.example.com`. A label
+/// with a parameter in it matches any label.
+fn could_match_host(domain: &str, host: &str) -> bool {
+    let domain: Vec<&str> = domain.split('.').collect();
+    let host: Vec<&str> = host.split('.').collect();
+
+    domain.len() == host.len()
+        && domain
+            .iter()
+            .zip(&host)
+            .all(|(label, value)| label.contains('{') || label.eq_ignore_ascii_case(value))
+}
+
+/// The segments of a path or route pattern, after its leading `/`. Empty segments are kept: Laravel
+/// can match a parameter to one, as in `//report` for `/{name}/report`.
+fn segments(path: &str) -> Vec<&str> {
+    path.strip_prefix('/').unwrap_or(path).split('/').collect()
+}
+
+/// Whether a segment of a route pattern could match the path segment `segment`. A segment with a
+/// parameter in it, such as `{id}` or `invoice-{id}`, matches any segment, and so does one that
+/// Laravel would percent-encode, which is compared encoded.
+fn could_match_segment(pattern: &str, segment: &str) -> bool {
+    let plain = pattern
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte));
+
+    !plain || pattern == segment
+}
+
+/// Whether the path `path` could match the route pattern `pattern`. It errs toward a match: a
+/// `{*rest}` matches whatever follows, a `{name?}` may be left out, and so may any segment after
+/// it, and a path matches with or without a trailing `/`.
+fn could_match(pattern: &str, path: &str) -> bool {
+    matches_segments(pattern, path)
+        || path
+            .strip_suffix('/')
+            .is_some_and(|path| matches_segments(pattern, path))
+}
+
+/// Whether the segments of `path` could match those of `pattern`, for [`could_match`].
+fn matches_segments(pattern: &str, path: &str) -> bool {
+    let pattern = segments(pattern);
+    let path = segments(path);
+
+    for (at, part) in pattern.iter().enumerate() {
+        if part.contains("{*") {
+            return true;
+        }
+        if part.contains("?}") {
+            return path.len() >= at;
+        }
+        match path.get(at) {
+            Some(segment) if could_match_segment(part, segment) => {}
+            _ => return false,
+        }
+    }
+
+    pattern.len() == path.len()
+}
+
+/// Whether the fallback prefix `prefix` could start the path `path`: the root fallback starts
+/// every path.
+fn could_start(prefix: &str, path: &str) -> bool {
+    let prefix = segments(prefix.trim_end_matches('/'));
+    let prefix = if prefix == [""] { Vec::new() } else { prefix };
+    let path = segments(path);
+
+    prefix.len() <= path.len()
+        && prefix
+            .iter()
+            .zip(&path)
+            .all(|(part, segment)| part.contains("{*") || could_match_segment(part, segment))
+}
+
+/// Whether the route the request matched identifies its tenant by path. A route can have a
+/// `{tenant}` parameter without the middleware that identifies it, so its middleware are what's
+/// checked.
+fn identifies_by_path(request: &Request) -> bool {
+    let Some(current) = request.current_route() else {
+        return false;
+    };
+    let method = request.method().as_str().to_owned();
+
+    crate::framework::with_routes(|routes| {
+        let mut matched = routes
+            .iter()
+            .filter(|route| {
+                route.uri == current.uri()
+                    && route.handler == current.handler()
+                    && route.domain.as_deref() == current.domain()
+                    && answers(route, &method)
+            })
+            .peekable();
+
+        matched.peek().is_some()
+            && matched.all(|route| runs(route, type_name::<IdentifyTenantByPath>()))
+    })
+    .unwrap_or(false)
 }
 
 /// The one value of the request's header `name`, or `None` when it doesn't send one.
@@ -498,13 +732,9 @@ impl Middleware for ScopeSessionsToDomain {
         // A tenant's signed URL on a central domain only works on a route that identifies its
         // tenant by path. On any other route it would run centrally, so it's refused before its
         // handler runs.
-        if scope::current().is_none()
-            && !crate::url::tenants_named(request.uri().query()).is_empty()
-            && request
-                .current_route()
-                .and_then(|route| route.param("tenant"))
-                .is_none()
-        {
+        let signed_here = scope::current().is_none()
+            && !crate::url::tenants_named(request.uri().query()).is_empty();
+        if signed_here && !identifies_by_path(&request) {
             return Err(signed_for_a_tenant());
         }
         scope_session(&request, HOST_OWNER)?;
@@ -521,6 +751,35 @@ impl Middleware for ScopeSessionsToDomain {
             if named.as_deref() != Some(owner.as_str()) {
                 replace_session(&request)?;
             }
+        }
+
+        // The session is read, so the rest goes back on no connection until the path's tenant is
+        // identified, as `IdentifyTenant` started it.
+        if signed_here {
+            return Ok(scope::bind_nowhere(next, request).await);
+        }
+
+        Ok(next.run(request).await)
+    }
+}
+
+/// Puts a tenant's signed URL that came to a central domain back on the central connection for
+/// the `web` group, which reads its session there. [`IdentifyTenant`] runs the request on no
+/// connection, and [`ScopeSessionsToDomain`] takes it off the central one again once the session
+/// is read.
+///
+/// The provider puts this first in the `web` group. Group middleware run once the route is
+/// matched, so nothing in the group runs for a route outside it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ReadSessionsCentrally;
+
+impl Middleware for ReadSessionsCentrally {
+    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+        if scope::nowhere()
+            && scope::current().is_none()
+            && !crate::url::tenants_named(request.uri().query()).is_empty()
+        {
+            return Ok(scope::bind_central(next, request).await);
         }
 
         Ok(next.run(request).await)

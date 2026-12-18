@@ -10,11 +10,11 @@ use laravel::db::AssertSqlSafe;
 use laravel::db::Migrations;
 use laravel::event::Event;
 use laravel::foundation::ServiceProvider;
-use laravel::model::{Deleted, IntoEager};
+use laravel::model::{Created, Deleted, IntoEager, Updated};
 use laravel::session::StartSession;
 
 use crate::config::TenancyConfig;
-use crate::http::{IdentifyTenant, ScopeSessionsToDomain};
+use crate::http::{IdentifyTenant, ReadSessionsCentrally, ScopeSessionsToDomain};
 use crate::run::TenantCommand;
 use crate::scope;
 use crate::sync::{self, Resource, Synced};
@@ -42,6 +42,7 @@ pub struct TenancyServiceProvider<T> {
     synced: Vec<Resource>,
     tenant_commands: Vec<TenantCommand>,
     settings: bool,
+    provisioning: Option<crate::provisioning::Recipe>,
     abilities: Abilities<T>,
     tenants: PhantomData<fn() -> T>,
 }
@@ -54,6 +55,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
             synced: Vec::new(),
             tenant_commands: Vec::new(),
             settings: false,
+            provisioning: None,
             abilities: Abilities::default(),
             tenants: PhantomData,
         }
@@ -119,6 +121,26 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     #[must_use]
     pub fn settings(mut self) -> Self {
         self.settings = true;
+        self
+    }
+
+    /// Sets new tenants up in the background with the recipe `R`, and keeps every tenant closed
+    /// until its setup is done: see [`tenancy::provisioning`](crate::provisioning) for the table it
+    /// needs.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .provision_with::<Onboard>();
+    /// ```
+    ///
+    /// Then [`tenant.provision()`](crate::TenantOperations::provision) sets a new tenant up. A
+    /// tenant made before provisioning was turned on stays closed until `provisioning:adopt`
+    /// records it. The provider schedules `provisioning:dispatch` every minute, to start what a
+    /// crash left unstarted.
+    #[must_use]
+    pub fn provision_with<R: crate::provisioning::Provision>(mut self) -> Self {
+        self.provisioning = Some(crate::provisioning::Recipe::of::<R>());
         self
     }
 
@@ -259,6 +281,8 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         // the `web` group, so a tenant's session is read from the tenant's database.
         app.middleware().append(IdentifyTenant::BY_HOST);
         app.middleware().web(|web| {
+            // Ahead of the session, which a tenant's signed URL on a central domain reads there.
+            web.prepend(ReadSessionsCentrally);
             // Straight after the session starts, so a session can't follow its cookie to another
             // tenant, and ahead of the request forgery check, so its forgery token can't either.
             if web.contains::<StartSession>() {
@@ -276,8 +300,9 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 (resource.listen)(app.events());
             }
             // A deleted tenant's attachments go with it, so no later tenant given its key could be
-            // mistaken for it.
-            app.events().listen(|event: Event<Deleted<T>>| {
+            // mistaken for it. At dispatch, inside any transaction the tenant is deleted in, so a
+            // tenant given its primary key in the same transaction never finds them.
+            app.events().listen_at_dispatch(|event: Event<Deleted<T>>| {
                 let id = Entry::of(&event.model).id;
 
                 sync::forget_tenant(id)
@@ -286,10 +311,104 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
 
         if self.settings {
             // A deleted tenant's settings go with it, though no later tenant given its key could
-            // read them: they belong to its primary key.
-            app.events().listen(|event: Event<Deleted<T>>| {
+            // read them: they belong to its primary key. At dispatch, so a tenant given that primary
+            // key in the same transaction doesn't inherit them.
+            app.events().listen_at_dispatch(|event: Event<Deleted<T>>| {
                 crate::settings::forget_tenant(Entry::of(&event.model).id)
             });
+        }
+
+        let (synced, with_settings, provisioned) = (
+            !self.synced.is_empty(),
+            self.settings,
+            self.provisioning.is_some(),
+        );
+        if provisioned {
+            // A provisioning's run cancelled with `workflow:cancel` cancels the provisioning as it
+            // happens, before or after the run claimed it. A cancelled run gives up its unique key
+            // and `workflow:prune` deletes it later, so nothing else would keep a provisioning it
+            // hadn't claimed from being started again. At dispatch, in the transaction the run is
+            // cancelled in, if any.
+            app.events().listen_at_dispatch(
+                |event: Event<laravel::workflow::events::RunCancelled>| {
+                    crate::provisioning::record_cancelled(event.run_id, event.workflow.clone())
+                },
+            );
+        }
+        if synced || with_settings || provisioned {
+            // A tenant is told apart from the tenants before it by its primary key, which is never
+            // given to a later one. Rows a tenant removed without its model's events left under
+            // its primary key can only be that tenant's, since a tenant just created owns
+            // nothing: they're forgotten, so it never takes them for its own. At dispatch, so
+            // they go in the transaction the tenant is created in.
+            app.events()
+                .listen_at_dispatch(move |event: Event<Created<T>>| {
+                    let id = Entry::of(&event.model).id;
+                    async move {
+                        if synced {
+                            sync::forget_tenant(id.clone()).await?;
+                        }
+                        if with_settings {
+                            crate::settings::forget_tenant(id.clone()).await?;
+                        }
+                        if provisioned {
+                            crate::provisioning::forget_tenant(id).await?;
+                        }
+
+                        Ok(())
+                    }
+                });
+        }
+        if synced || provisioned {
+            // A tenant's attachments and provisioning are recorded under its key. An update can't
+            // say which key the row had before it wrote: the old value it reports is the model's
+            // own, which may be from before another rename, or of a tenant removed since whose
+            // primary key another was given. So only `rename` carries them, having checked the
+            // row with its lock held, and an update that changes the route key is refused: inside
+            // a transaction it's rolled back, and otherwise nothing follows the tenant, which
+            // with provisioning stays closed.
+            app.events()
+                .listen_at_dispatch(move |event: Event<Updated<T>>| {
+                    let renamed = event
+                        .changes
+                        .iter()
+                        .any(|change| change.column == T::META.route_key);
+                    let tenant = Entry::of(&event.model);
+                    let refused = renamed && !tenant::is_renaming(&tenant.id);
+                    async move {
+                        if !refused {
+                            return Ok(());
+                        }
+
+                        Err(laravel::Error::msg(format!(
+                            "the tenant `{}` was given its key by an update, which leaves what's \
+                             recorded under its old key behind: rename tenants with \
+                             `tenant.rename(..)`. Inside a transaction, the update is rolled back; \
+                             otherwise, give it its old key back, then rename it",
+                            tenant.key
+                        )))
+                    }
+                });
+        }
+
+        if self.provisioning.is_some() {
+            // A deleted tenant's provisioning goes with it, so a later tenant given its primary
+            // key, as SQLite can give, isn't taken for ready. At dispatch, inside any transaction
+            // the tenant is deleted in, so a tenant given its primary key in that same transaction
+            // starts a provisioning of its own instead of finding this one.
+            app.events().listen_at_dispatch(|event: Event<Deleted<T>>| {
+                crate::provisioning::forget_tenant(Entry::of(&event.model).id)
+            });
+            app.schedule()
+                .command("provisioning:dispatch")
+                .every_minute()
+                .without_overlapping();
+            // A provisioning's run is saved, then its next step queued. A process that stops in
+            // between leaves a run that only Laravel's `workflow:recover` wakes.
+            app.schedule()
+                .command("workflow:recover")
+                .every_five_minutes()
+                .without_overlapping();
         }
 
         if self.abilities.closes_at.is_some() {
@@ -310,6 +429,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             tenancy.synced.clone_from(&self.synced);
             tenancy.tenant_commands.clone_from(&self.tenant_commands);
             tenancy.settings = self.settings;
+            tenancy.provisioning = self.provisioning;
             app.instance(tenancy);
         }
     }
@@ -360,6 +480,60 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                  would be free for a new tenant before its rows in the shared tables were deleted. Use \
                  `database` or `schema` isolation",
             ));
+        }
+        if let Some(recipe) = tenancy.provisioning {
+            recipe.check()?;
+            if tenancy.isolation()? == Isolation::Rows {
+                return Err(laravel::Error::msg(
+                    "provisioning isn't supported with `TENANCY_ISOLATION=rows` yet: the package can't \
+                     yet check that a tenant's shared tables are ready. Use `database` or `schema` isolation",
+                ));
+            }
+            if tenancy.catalog.pending.is_some() {
+                return Err(laravel::Error::msg(
+                    "provisioning and pending tenants can't be turned on together yet: a pending tenant \
+                     would need a provisioning of its own. Take `.pending_tenants()` or \
+                     `.provision_with::<..>()` away",
+                ));
+            }
+            // A provisioning survives a crash only when its run is kept in a database, and goes on
+            // only when a worker picks its steps up.
+            let config = laravel::config();
+            if !matches!(
+                config.workflow.stores.get(&config.workflow.default),
+                Some(WorkflowStore::Database(_))
+            ) {
+                return Err(laravel::Error::msg(format!(
+                    "provisioning keeps each tenant's setup in a workflow run, so the default workflow \
+                     store, `{}`, must be a `database` store, which survives a restart",
+                    config.workflow.default
+                )));
+            }
+            let queue = config.queue.connections.get(&config.queue.default);
+            if matches!(
+                queue,
+                Some(QueueConnection::Sync | QueueConnection::Discard) | None
+            ) {
+                return Err(laravel::Error::msg(format!(
+                    "provisioning sets tenants up on your queue workers, so the default queue \
+                     connection, `{}`, can't be `sync` or `discard`: use a queue a worker reads",
+                    config.queue.default
+                )));
+            }
+            // A step that fails is tried again after a delay, which an SQS FIFO queue refuses.
+            let fifo = match queue {
+                Some(QueueConnection::Sqs(sqs)) => Some(sqs),
+                Some(QueueConnection::Cloud(cloud)) => Some(&cloud.connection),
+                _ => None,
+            }
+            .is_some_and(|sqs| is_fifo(&sqs.queue, &sqs.suffix));
+            if fifo {
+                return Err(laravel::Error::msg(format!(
+                    "provisioning retries a failed step after a delay, which the SQS FIFO queue of the \
+                     default queue connection, `{}`, can't hold: use a standard queue",
+                    config.queue.default
+                )));
+            }
         }
         let mut names = std::collections::HashSet::new();
         for resource in &tenancy.synced {
@@ -549,5 +723,37 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
 
         Ok(())
+    }
+}
+
+/// Whether the SQS queue `queue`, with the connection's `suffix`, is a FIFO queue, named the way
+/// Laravel Rust names it: a full URL as it is, the suffix put before a `.fifo` the name ends
+/// with, and after the name otherwise.
+fn is_fifo(queue: &str, suffix: &str) -> bool {
+    if queue.starts_with("https://") || queue.starts_with("http://") {
+        return queue.ends_with(".fifo");
+    }
+
+    queue.ends_with(".fifo") || format!("{queue}{suffix}").ends_with(".fifo")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_fifo;
+
+    #[test]
+    fn a_fifo_queue_is_found_however_its_name_is_made() {
+        assert!(is_fifo("signups.fifo", ""));
+        assert!(is_fifo("signups.fifo", "-production"));
+        assert!(is_fifo("signups", ".fifo"));
+        assert!(is_fifo(
+            "https://sqs.us-east-1.amazonaws.com/123/signups.fifo",
+            "-production"
+        ));
+        assert!(!is_fifo("signups", "-production"));
+        assert!(!is_fifo(
+            "https://sqs.us-east-1.amazonaws.com/123/signups",
+            ".fifo"
+        ));
     }
 }

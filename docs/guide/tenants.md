@@ -18,6 +18,23 @@ Keys must be unique. Give the key's column a unique index, as `table.string("slu
 
 Avoid reusing a deleted tenant's key for a new tenant. If you do, wait until the old tenant's jobs and requests have finished in every process. The package guards sessions, impersonation tokens, queued jobs, workflow runs, `tenancy::queue::as_tenant` steps, and the names its cache, Redis, storage, broadcast, and throttle helpers build, by recording the tenant's primary key alongside its key, so none of them carry over to a later tenant that reused the key. Names you build from the key yourself aren't guarded.
 
+### A primary key is for good
+
+The package tells a tenant apart from every tenant before it by its primary key. Sessions, jobs, tokens, signed URLs, synced records' attachments, settings, provisioning, and the record of whose database is whose all belong to the primary key. Never give a new tenant a primary key an earlier tenant had, even after that tenant is deleted, and never change a tenant's primary key. A tenant given the same primary key and key as a deleted tenant is that tenant, as far as anything can tell, and can be handed what it left behind, its database included.
+
+- Use ULIDs or UUIDs, or an auto-incrementing key that never hands out a value twice. `table.id()` does that on every database Laravel Rust supports.
+- On SQLite, an `INTEGER PRIMARY KEY` without `AUTOINCREMENT` gives a new row the highest primary key again once that row is deleted. `tenants:check` warns about it.
+- Don't reset the sequence, restore it from an older backup, or empty the table with `TRUNCATE ... RESTART IDENTITY`. MySQL before 8.0 forgets its counter on restart.
+- Don't insert tenants with primary keys you pick yourself.
+
+Delete tenants through the model, and rename them with `rename`, never with queries or raw SQL. The model's events take a deleted tenant's attachments, settings and provisioning with it. A tenant created through the model starts with none of the rows a tenant deleted without them left under its primary key.
+
+```rust
+tenant.rename("acme-corp").await?;
+```
+
+`rename` carries the tenant's attachments and provisioning to its new key. It locks the tenant's row and refuses a value whose key isn't the row's any more, such as one loaded before another rename, or for a tenant removed since whose primary key another tenant was given: load the tenant again. It refuses a key another tenant has, and a key under which a provisioning or attachment is recorded for the tenant's primary key, as one a tenant removed without its model's events left: the new key would hand it over. It moves the tenant's attachments and provisioning, then saves the model as an update, so your `updating` hook runs and `Updated` is dispatched, and a listener that runs inside the transaction finds them under the new key. If the hook gives another key, the tenant gets that one, checked the same way, and until it's checked a listener inside the transaction can't run as the tenant, read its provisioning or change its attachments under that key; if it puts the old key back, or returns an error, nothing is renamed. Either way your value holds the tenant as it was saved, with anything else the hook changed. An `Updated` listener that runs once the transaction commits can still fail: `rename` then returns its error, a `laravel::db::AfterCommitError`, but the tenant is renamed and your value holds it. You can call `rename` anywhere, from a tenant's work too: it always runs in the central database. Inside your own central transaction it joins yours, which then decides: if yours rolls back, so does the rename, though your value keeps the new key, so load the tenant again; and a listener that runs after commit fails when yours commits, which returns its error. An update that changes the route key, such as `update!(tenant { slug: "acme-corp" })`, can't tell which key the row had before it, so when you sync resources or use provisioning, it returns an error and carries nothing: inside a transaction it's rolled back when you return that error. A tenant renamed by a query, or by such an update outside a transaction, keeps nothing: its attachments reach no one, and with [provisioning](/guide/provisioning) it's closed. Give it its old key back, then rename it. If its database is named from its key, the new key names another database: see [Renaming a tenant](/guide/provisioning#renaming-a-tenant). If you implement `Tenantable::tenant_key` to build the key from other columns, `rename` refuses the tenant.
+
 ### Validating keys at sign-up
 
 When customers pick their own tenant key at sign-up, validate the input with the `TenantKey` rule and a `unique` rule:
@@ -123,6 +140,8 @@ Work in other processes isn't seen. Laravel Rust's pool (0.3 and 0.4) can still 
 :::
 
 `create_database()` is idempotent. If the tenant's database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
+
+To build a new tenant's database and first records in the background, with the tenant closed until they're done, use [provisioning](/guide/provisioning) instead of calling `create_database()` at sign-up.
 
 ### Whose database it is
 
@@ -268,8 +287,13 @@ impl HasPending for Tenant {
     }
 
     // Optional: with many tenants, query only pending rows instead of loading every tenant.
+    // Read from the writer, so a tenant made a moment ago isn't missed while a replica catches up.
     async fn only_pending() -> laravel::Result<Vec<Self>> {
-        Tenant::query().filter(Tenant::pending_since.is_not_null()).get().await
+        Tenant::query()
+            .filter(Tenant::pending_since.is_not_null())
+            .use_write_connection()
+            .get()
+            .await
     }
 }
 ```
@@ -302,7 +326,7 @@ let tenant = match Tenant::pull_pending().await? {
 
 `pull_pending()` claims the first pending tenant whose migrations have finished and that nobody else has claimed, preventing sign-ups from receiving half-built databases. Keep the claimed tenant's key unchanged, since its database is already named after it. To give it the customer's key instead, keep each tenant's database name in a [column](#the-tenants-database), set when the pending tenant is created: the name then stays the same when the key changes.
 
-`pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant and filters them with `is_pending()`. Any non-pending tenant returned by a custom `only_pending()` is skipped, so it is never handed out or deleted. Without `.pending_tenants()` on `TenancyServiceProvider`, `Tenant::pull_pending()`, `tenants:pending-create`, and `tenants:pending-clear` return an error telling you to add it.
+`pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant from your central database's writer and filters them with `is_pending()`. Any non-pending tenant returned by a custom `only_pending()` is skipped, so it is never handed out or deleted. Without `.pending_tenants()` on `TenancyServiceProvider`, `Tenant::pull_pending()`, `tenants:pending-create`, and `tenants:pending-clear` return an error telling you to add it.
 
 Keep the pool stocked with the CLI commands:
 
@@ -424,4 +448,4 @@ Listeners run in the central context, after the work is done and before the meth
 - If that first build fails, say a migration errors, the call returns the error and the event isn't dispatched later, when a retry finds the database already there. Seed by hand after fixing it, or drop the database and build it again.
 - Two `create_database` calls at once for the same new tenant, such as a retried job and a sign-up, can each dispatch it. Write listeners that do no harm when they run twice, like a seeder that skips what's there.
 
-The maintenance events come from `tenants:down` and `tenants:up`. Changing your tenant model's maintenance column yourself dispatches nothing.
+The maintenance events come from `tenants:down` and `tenants:up`. Changing your tenant model's maintenance column yourself dispatches nothing. Each event carries the tenant as the command saved it, read again from your central database's writer: relations your maintenance method loaded, and fields it changed without saving, aren't on it, so a listener loads the relations it reads.

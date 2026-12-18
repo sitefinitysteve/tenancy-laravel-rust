@@ -4,15 +4,15 @@ mod common;
 
 use std::sync::Mutex;
 
-use common::{Project, Tenant, names, tenant};
+use common::{Project, RecordTenant, Tenant, names, tenant};
 use laravel::event::Event;
 use laravel::model::create;
-use tenancy::HasPending as _;
 use tenancy::events::{
     DatabaseCreated, DatabaseDropped, DatabaseMigrated, MaintenanceModeDisabled,
     MaintenanceModeEnabled,
 };
 use tenancy::testing::prelude::*;
+use tenancy::{HasPending as _, MaintenanceMode as _};
 
 /// What the listeners saw, as `what:slug:id:tenant-the-listener-ran-as`. Tests in this file run at
 /// once, so each uses slugs of its own and reads only its own lines.
@@ -61,12 +61,23 @@ async fn dropped(event: Event<DatabaseDropped<Tenant>>) {
     saw("dropped", &event.tenant);
 }
 
+// Each says whether the tenant it carries is down, which must match the event.
 async fn down(event: Event<MaintenanceModeEnabled<Tenant>>) {
-    saw("down", &event.tenant);
+    let state = if event.tenant.is_down_for_maintenance() {
+        "down"
+    } else {
+        "up?"
+    };
+    saw(state, &event.tenant);
 }
 
 async fn up(event: Event<MaintenanceModeDisabled<Tenant>>) {
-    saw("up", &event.tenant);
+    let state = if event.tenant.is_down_for_maintenance() {
+        "down?"
+    } else {
+        "up"
+    };
+    saw(state, &event.tenant);
 }
 
 fn create() -> Application {
@@ -78,6 +89,81 @@ fn create() -> Application {
             .listen(down)
             .listen(up);
     }))
+}
+
+/// What a listener does for a tenant made while a replica is behind: keeps a setting, and
+/// dispatches a job that runs as the tenant.
+async fn set_up_behind_a_replica(event: Event<DatabaseCreated<Tenant>>) -> laravel::Result<()> {
+    if event.tenant.slug != "events-replica" {
+        return Ok(());
+    }
+    event.tenant.settings().put("plan", "basic").await?;
+    event
+        .tenant
+        .run(async { RecordTenant.dispatch().await.map(drop) })
+        .await
+}
+
+#[laravel::test]
+async fn a_database_built_while_a_replica_is_behind_is_still_announced() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with two SQLite files. The queries are the same on every server.
+        return Ok(());
+    }
+    let (builder, replica) = common::Replica::of(common::configure().with_events(|events, _| {
+        events
+            .listen(created)
+            .listen(migrated)
+            .listen(dropped)
+            .listen(set_up_behind_a_replica);
+    }));
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        replica.fall_behind().await?;
+        // Saved after the replica fell behind, so only the writer has it.
+        let acme = create!(Tenant {
+            slug: "events-replica",
+            name: "Replica"
+        })
+        .await?;
+        acme.settings().put("currency", "EUR").await?;
+
+        app.command("tenants:migrate --tenant events-replica --force")
+            .await
+            .assert_successful();
+        let lines = seen("events-replica");
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(lines[0].starts_with("migrated"), "{lines:?}");
+        assert!(lines[1].starts_with("created"), "{lines:?}");
+        // The listeners seeded the tenant's database, kept a setting beside the one it had, and
+        // ran a job as the tenant.
+        let mut projects = acme.run(names()).await?;
+        projects.sort();
+        assert_eq!(projects, ["Seeded", "ran as events-replica"]);
+        // Read from the writer, which the replica hasn't caught up with.
+        let mut kept: Vec<String> = tenancy::central(async {
+            laravel::db::table("tenant_settings")
+                .select(["name"])
+                .filter(laravel::db::col("tenant_id").eq(acme.id.to_string()))
+                .use_write_connection()
+                .get::<(String,)>()
+                .await
+        })
+        .await?
+        .into_iter()
+        .map(|(name,)| name)
+        .collect();
+        kept.sort();
+        assert_eq!(kept, ["currency", "plan"]);
+        // Work bound to the tenant finds it.
+        let current = acme.run(async { Tenant::current().await }).await?;
+        assert_eq!(current.map(|tenant| tenant.id), Some(acme.id));
+
+        Ok(())
+    })
+    .await
 }
 
 fn rows() -> bool {

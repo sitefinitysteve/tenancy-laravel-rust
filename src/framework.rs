@@ -26,6 +26,16 @@ pub(crate) fn fresh(context: &Context) -> Context {
     context.of_application()
 }
 
+/// Calls `f` with the application's routes, as `route:list` shows them, with each route's
+/// middleware. `None` outside the application's context. Laravel keeps the table in every
+/// context, for building URLs, and panics if it's missing, which stops the request rather than
+/// letting it through.
+pub(crate) fn with_routes<R>(f: impl FnOnce(&laravel::routing::RouteTable) -> R) -> Option<R> {
+    let context = Context::current()?;
+
+    Some(f(context.part::<laravel::routing::RouteTable>()))
+}
+
 /// The values the context carries, as `(logged, hidden)`.
 pub(crate) fn values(context: &Context) -> (Values, Values) {
     let values = context.values();
@@ -129,6 +139,96 @@ pub(crate) async fn find<M: laravel::model::Model>(key: M::Key) -> Result<Option
         .await
 }
 
+/// Finds the `M` whose primary key is `key`, read from the writer: a replica that's behind could
+/// still be missing a row that was only just saved, or have one that was just deleted.
+pub(crate) async fn find_fresh<M: laravel::model::Model>(key: M::Key) -> Result<Option<M>> {
+    Ok(laravel::model::__query::<M>()
+        .filter(M::META.key.eq(key))
+        .use_write_connection()
+        .get()
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// Returns the `M` whose primary key is `key`, with its row locked until the current transaction
+/// ends.
+pub(crate) async fn find_locked<M: laravel::model::Model>(key: M::Key) -> Result<Option<M>> {
+    Ok(laravel::model::__query::<M>()
+        .filter(M::META.key.eq(key))
+        .lock_for_update()
+        .get()
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// Returns the `M` whose primary key is `key`, with a shared lock on its row until the current
+/// transaction ends: what's committed now, which nothing can change before the transaction ends.
+pub(crate) async fn find_shared<M: laravel::model::Model>(key: M::Key) -> Result<Option<M>> {
+    Ok(laravel::model::__query::<M>()
+        .filter(M::META.key.eq(key))
+        .shared_lock()
+        .get()
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// `model`'s row as it's committed now, locked until the current transaction ends, or `None`
+/// once it's deleted.
+pub(crate) async fn locked_row<M: laravel::model::Model>(model: &M) -> Result<Option<M>> {
+    find_locked::<M>(M::META.key.get(model).clone()).await
+}
+
+/// `model`'s row, read from the writer, or `None` once it's deleted.
+pub(crate) async fn fresh_row<M: laravel::model::Model>(model: &M) -> Result<Option<M>> {
+    find_fresh::<M>(M::META.key.get(model).clone()).await
+}
+
+/// How many rows of `M` have `key` in their route key column, read from the writer, locked.
+pub(crate) async fn count_with_route_key<M: laravel::model::Model>(key: &str) -> Result<u64> {
+    let rows: Vec<(String,)> = laravel::db::table(M::META.table)
+        .select([M::META.route_key])
+        .filter(laravel::db::col(M::META.route_key).eq(key))
+        .use_write_connection()
+        .lock_for_update()
+        .get()
+        .await?;
+
+    Ok(rows.len() as u64)
+}
+
+/// Writes `key` into the route key column of `model`'s row, if that column still holds
+/// `previous`, with a query: no hook runs and no event is dispatched. Returns the rows written.
+pub(crate) async fn write_route_key<M: laravel::model::Model>(
+    model: &M,
+    previous: &str,
+    key: &str,
+) -> Result<u64> {
+    laravel::db::table(M::META.table)
+        .filter(is_row_of(model))
+        .filter(laravel::db::col(M::META.route_key).eq(previous))
+        .update(laravel::db::Values::new().set(M::META.route_key, key))
+        .await
+}
+
+/// Saves `after`, `before`'s row read again since a query changed it, as an update of `before`:
+/// the model's `updating` hook runs, the update writes the columns that differ and `updated_at`,
+/// and `Updated` is dispatched with `before`'s values as the old ones, as if `before` had been
+/// updated through the model.
+#[track_caller]
+pub(crate) fn save_from<'a, M: laravel::model::Model>(
+    after: &'a mut M,
+    before: &M,
+) -> impl Future<Output = Result<()>> + Send + 'a {
+    let location = std::panic::Location::caller();
+    let key = M::META.key.get(after).clone();
+    let before = before.__without_relations();
+
+    laravel_internals::model::save(after, key, before, Vec::new(), location)
+}
+
 /// Returns every `M` whose text `column` holds `value`, read from the writer: a replica that's
 /// behind could leave out a row that was only just saved.
 pub(crate) async fn where_text<M: laravel::model::Model>(
@@ -156,9 +256,15 @@ pub(crate) async fn where_route_key<M: laravel::model::Model>(key: String) -> Re
         .await
 }
 
-/// Returns every `M`.
+/// Returns every `M`, by primary key, read from the writer: a replica that's behind could leave
+/// out a row saved a moment ago, and a deploy step that lists tenants must see every one. The
+/// order keeps a staged rollout's groups the same from one run to the next.
 pub(crate) async fn all<M: laravel::model::Model>() -> Result<Vec<M>> {
-    laravel::model::__query::<M>().get().await
+    laravel::model::__query::<M>()
+        .order_by(M::META.key.asc())
+        .use_write_connection()
+        .get()
+        .await
 }
 
 /// The key of `model`, as text: how the package records a synced record outside its table.

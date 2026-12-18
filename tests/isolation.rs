@@ -2620,7 +2620,7 @@ async fn a_renamed_tenant_keeps_its_data_in_a_test_that_refreshes_the_database()
             .run(async { create!(Project { name: "Reactor" }).await })
             .await?;
 
-        update!(acme { slug: "acme-corp" }).await?;
+        acme.rename("acme-corp").await?;
         assert_eq!(acme.run(names()).await?, ["Rocket"]);
         assert_eq!(globex.run(names()).await?, ["Reactor"]);
 
@@ -4110,4 +4110,103 @@ async fn with_a_schema_a_tenant_cant_be_dropped_from_its_own_work(
     assert_eq!(acme.run(names()).await?, ["Rocket"]);
 
     Ok(())
+}
+
+#[laravel::test]
+async fn a_shared_cache_store_keeps_tenants_apart_only_under_the_tenants_cache_key()
+-> laravel::Result<()> {
+    use laravel::cache;
+
+    let app = common::configure_with([("CACHE_STORE", "memory")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let hour = Duration::from_secs(3600);
+
+        // The key is made inside the tenant's work, where it names the tenant.
+        acme.run(async { cache::put(&tenancy::cache::key("report"), "acme's", hour).await })
+            .await?;
+        let report = || async { cache::get::<String>(&tenancy::cache::key("report")).await };
+        assert_eq!(globex.run(report()).await?, None);
+        assert_eq!(
+            tenancy::central(cache::get::<String>("report")).await?,
+            None
+        );
+        assert_eq!(acme.run(report()).await?.as_deref(), Some("acme's"));
+
+        // A key that doesn't name the tenant is one slot for every tenant: the store is shared.
+        acme.run(cache::put("plain", "acme's", hour)).await?;
+        assert_eq!(
+            globex.run(cache::get::<String>("plain")).await?.as_deref(),
+            Some("acme's")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_flushing_a_shared_cache_store_clears_every_tenants_entries() -> laravel::Result<()>
+{
+    use laravel::cache;
+
+    let app = common::configure_with([("CACHE_STORE", "memory")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let hour = Duration::from_secs(3600);
+        let mine = || tenancy::cache::key("mine");
+        globex
+            .run(async { cache::put(&mine(), "globex's", hour).await })
+            .await?;
+
+        // Nothing stops a tenant's work from flushing a store every tenant shares.
+        acme.run(cache::flush()).await?;
+        assert_eq!(
+            globex
+                .run(async { cache::get::<String>(&mine()).await })
+                .await?,
+            None
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs in `database` and `schema` isolation, where each tenant's database cache is its own.
+#[laravel::test]
+async fn a_tenant_flushing_the_database_cache_clears_only_its_own_entries() -> laravel::Result<()> {
+    use laravel::cache;
+
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("rows") {
+        return Ok(());
+    }
+    let app = common::configure_with([("CACHE_STORE", "database")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let hour = Duration::from_secs(3600);
+        globex.run(cache::put("report", "globex's", hour)).await?;
+        tenancy::central(cache::put("report", "central's", hour)).await?;
+
+        acme.run(cache::flush()).await?;
+        assert_eq!(
+            globex.run(cache::get::<String>("report")).await?.as_deref(),
+            Some("globex's")
+        );
+        assert_eq!(
+            tenancy::central(cache::get::<String>("report"))
+                .await?
+                .as_deref(),
+            Some("central's")
+        );
+
+        Ok(())
+    })
+    .await
 }

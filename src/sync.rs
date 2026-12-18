@@ -23,7 +23,7 @@
 //! database is down only delays its own copy. `tenants:sync` repairs any copy that has drifted.
 
 use std::any::TypeId;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::marker::PhantomData;
 use std::pin::Pin;
@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::Result;
-use laravel::db::{self, Builder, FromRow, Transaction, Value, Values, col, values};
+use laravel::db::{
+    self, AssertSqlSafe, Builder, Driver, FromRow, Transaction, Value, Values, col, values,
+};
 use laravel::event::{Dispatcher, Event};
 use laravel::model::{Changes, Column, Deleted, Model, Updated};
 use laravel::queue::{Queueable, job};
@@ -131,12 +133,74 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
         let tenant = Entry::of(tenant);
 
         async move {
+            crate::tenant::refuse_mid_rename(&tenant)?;
             let resource = registered::<Self>().await?;
             let delivery = Delivery::new(resource.name, id, &tenant);
 
             // On the heap, as `deliver` explains.
             Box::pin(scope::central(change(delivery, |delivery| {
                 Box::pin(async move {
+                    // The tenant's row is locked first, as deleting the tenant and opening it
+                    // lock it, so an attachment never lands between a provisioning's last look
+                    // at the tenant's attachments and its opening, nor between the cleanup that
+                    // forgets a deleted tenant's and the delete.
+                    let tenancy = Tenancy::resolve().await;
+                    let locked = (tenancy.catalog.locked_by_id)(delivery.tenant_id.clone())
+                        .await?
+                        .filter(|locked| {
+                            scope::same_id(&delivery.tenant_id, &locked.id, locked.ulid)
+                        });
+                    match locked {
+                        Some(locked) if locked.key == delivery.tenant_key => {}
+                        Some(_) => {
+                            return Err(laravel::Error::msg(format!(
+                                "the record `{}` can't be attached to the tenant `{}`: its \
+                                 primary key belongs to another tenant now",
+                                delivery.resource_id, delivery.tenant_key
+                            )));
+                        }
+                        None => {
+                            return Err(laravel::Error::msg(format!(
+                                "the record `{}` can't be attached to the tenant `{}`: it was \
+                                 deleted",
+                                delivery.resource_id, delivery.tenant_key
+                            )));
+                        }
+                    }
+                    // MySQL's default collation, in a table made before 0.19, would match a row of
+                    // the tenant `AbC`'s for `abc`, or of the record `X1`'s for `x1`, and the
+                    // upsert would then attach that one again, for the tenant or record it
+                    // names. Refused until the table compares exactly.
+                    let found: Vec<(String, String)> = db::table(TABLE)
+                        .select(["resource_id", "tenant_id"])
+                        .filter(col("resource").eq(delivery.resource))
+                        .filter(col("resource_id").eq(delivery.resource_id.as_str()))
+                        .filter(col("tenant_id").eq(delivery.tenant_id.as_str()))
+                        .use_write_connection()
+                        .lock_for_update()
+                        .get()
+                        .await?;
+                    // A key of the type `Ulid`, in either case, is the same key. Any other key,
+                    // even text that looks like a ULID, is told apart by case.
+                    if found.iter().any(|(resource_id, tenant_id)| {
+                        !scope::same_id(
+                            resource_id,
+                            &delivery.resource_id,
+                            framework::keyed_by_ulid::<Self>(),
+                        ) || !scope::same_id(
+                            tenant_id,
+                            &delivery.tenant_id,
+                            framework::keyed_by_ulid::<T>(),
+                        )
+                    }) {
+                        return Err(laravel::Error::msg(format!(
+                            "the record `{}` can't be attached to the tenant `{}`: the table \
+                             `{TABLE}` compares keys without regard to case, so it holds another \
+                             tenant's or record's attachment under this one's; make it compare \
+                             exactly, as the upgrade guide shows",
+                            delivery.resource_id, delivery.tenant_key
+                        )));
+                    }
                     db::table(TABLE)
                         .upsert(
                             values! {
@@ -177,19 +241,39 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
         let tenant = Entry::of(tenant);
 
         async move {
+            crate::tenant::refuse_mid_rename(&tenant)?;
             let resource = registered::<Self>().await?;
             let delivery = Delivery::new(resource.name, id, &tenant);
 
             // On the heap, as `deliver` explains.
             Box::pin(scope::central(change(delivery, |delivery| {
                 Box::pin(async move {
-                    db::table(TABLE)
-                        .filter(col("resource").eq(delivery.resource))
-                        .filter(col("resource_id").eq(delivery.resource_id.as_str()))
-                        .filter(col("tenant_id").eq(delivery.tenant_id.as_str()))
-                        .filter(col("detached_at").is_null())
-                        .update(values! { detached_at: now() })
-                        .await
+                    let attachment = || {
+                        db::table(TABLE)
+                            .filter(col("resource").eq(delivery.resource))
+                            .filter(col("resource_id").eq(delivery.resource_id.as_str()))
+                            .filter(col("tenant_id").eq(delivery.tenant_id.as_str()))
+                            .filter(col("tenant_key").eq(delivery.tenant_key.as_str()))
+                            .filter(col("detached_at").is_null())
+                    };
+                    // Only the tenant's own attachment ends, under the key it has: one under
+                    // another key was left by a tenant given its primary key before it, or the
+                    // tenant was renamed without `rename`. MySQL's default collation, in a table
+                    // made before 0.19, also finds the one a deleted tenant `AbC` left for `abc`.
+                    let found: Vec<(String, String, String)> = attachment()
+                        .select(["resource_id", "tenant_id", "tenant_key"])
+                        .lock_for_update()
+                        .get()
+                        .await?;
+                    if !found.iter().any(|(resource_id, tenant_id, tenant_key)| {
+                        *resource_id == delivery.resource_id
+                            && *tenant_id == delivery.tenant_id
+                            && *tenant_key == delivery.tenant_key
+                    }) {
+                        return Ok(0);
+                    }
+
+                    attachment().update(values! { detached_at: now() }).await
                 })
             })))
             .await
@@ -209,15 +293,21 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
         let tenant = Entry::of(tenant);
 
         async move {
+            crate::tenant::refuse_mid_rename(&tenant)?;
             let resource = registered::<Self>().await?;
             scope::central(async {
-                db::table(TABLE)
+                let found: Vec<(String, String, String)> = db::table(TABLE)
+                    .select(["resource_id", "tenant_id", "tenant_key"])
                     .filter(col("resource").eq(resource.name))
                     .filter(col("resource_id").eq(id.as_str()))
                     .filter(col("tenant_id").eq(tenant.id.as_str()))
                     .filter(col("detached_at").is_null())
-                    .exists()
-                    .await
+                    .get()
+                    .await?;
+
+                Ok(found.iter().any(|(resource_id, tenant_id, tenant_key)| {
+                    *resource_id == id && *tenant_id == tenant.id && *tenant_key == tenant.key
+                }))
             })
             .await
         }
@@ -240,22 +330,43 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
         async move {
             let resource = registered::<Self>().await?;
             scope::central(async {
-                let ids: Vec<String> = db::table(TABLE)
+                let rows: Vec<(String, String, String)> = db::table(TABLE)
+                    .select(["resource_id", "tenant_id", "tenant_key"])
                     .filter(col("resource").eq(resource.name))
                     .filter(col("resource_id").eq(id.as_str()))
                     .filter(col("detached_at").is_null())
-                    .pluck("tenant_id")
+                    .get()
                     .await?;
+                // Compared here too: MySQL's default collation, in a table made before 0.19, finds
+                // `Ada`'s attachments for `ada`, and a tenant `abc` for `AbC`. Each attachment is
+                // the tenant's with its primary key and the key it was made under.
+                let attached: HashSet<(String, String)> = rows
+                    .into_iter()
+                    .filter(|(resource_id, _, _)| *resource_id == id)
+                    .map(|(_, tenant_id, tenant_key)| (tenant_id, tenant_key))
+                    .collect();
+                let ids: HashSet<&String> =
+                    attached.iter().map(|(tenant_id, _)| tenant_id).collect();
                 let keys: Vec<<T as Model>::Key> =
                     ids.iter().filter_map(|id| parse_key(id)).collect();
                 if keys.is_empty() {
                     return Ok(Vec::new());
                 }
 
-                db::table(T::META.table)
+                let tenants = db::table(T::META.table)
                     .filter(col(T::META.key.name()).is_in(keys))
                     .get::<T>()
-                    .await
+                    .await?;
+
+                Ok(tenants
+                    .into_iter()
+                    .filter(|tenant| {
+                        let entry = Entry::of(tenant);
+                        // Not one whose key a rename in this task hasn't settled.
+                        crate::tenant::refuse_mid_rename(&entry).is_ok()
+                            && attached.contains(&(entry.id, entry.key))
+                    })
+                    .collect())
             })
             .await
         }
@@ -317,16 +428,22 @@ pub use crate::__sync_tables as tables;
 
 #[doc(hidden)]
 pub async fn __create_tables(tx: &mut Transaction<'_>) -> Result<()> {
-    tx.query(
+    // MySQL compares text without regard to case by default, and a tenant whose primary key is
+    // `abc` would then be given the attachments a deleted tenant `AbC` left behind.
+    let exact = match tx.driver() {
+        Driver::MySql | Driver::MariaDb => " CHARACTER SET utf8mb4 COLLATE utf8mb4_bin",
+        _ => "",
+    };
+    tx.query(AssertSqlSafe(format!(
         "CREATE TABLE tenant_resources (\
-         resource varchar(64) NOT NULL, \
-         resource_id varchar(191) NOT NULL, \
-         tenant_id varchar(191) NOT NULL, \
-         tenant_key varchar(64) NOT NULL, \
+         resource varchar(64){exact} NOT NULL, \
+         resource_id varchar(191){exact} NOT NULL, \
+         tenant_id varchar(191){exact} NOT NULL, \
+         tenant_key varchar(64){exact} NOT NULL, \
          synced_at bigint NULL, \
          detached_at bigint NULL, \
-         PRIMARY KEY (resource, resource_id, tenant_id))",
-    )
+         PRIMARY KEY (resource, resource_id, tenant_id))"
+    )))
     .statement()
     .await?;
     tx.query("CREATE INDEX tenant_resources_tenant_id_index ON tenant_resources (tenant_id)")
@@ -693,15 +810,64 @@ fn listen<M: Synced>(events: &mut Dispatcher) {
         let key = key_of(&event.model);
 
         Box::pin(async move {
+            let tenancy = Tenancy::resolve().await;
             let deliveries = scope::central(async {
-                db::table(TABLE)
-                    .filter(col("resource").eq(M::META.table))
-                    .filter(col("resource_id").eq(key.as_str()))
-                    .filter(col("detached_at").is_null())
-                    .update(values! { detached_at: now() })
-                    .await?;
+                // Read from the writer and locked until they're ended: a replica that's behind
+                // would miss an attachment made a moment ago, and leave its copy in place.
+                db::transaction(async |_| {
+                    // Only the record's own attachments end, each by its primary key: MySQL's
+                    // default collation, in a table made before 0.19, would also end record
+                    // `abc`'s with a filter on `AbC`, and remove copies of a record that's still
+                    // there.
+                    let own = async |lock: bool| -> Result<Vec<Delivery>> {
+                        Ok(attachments(M::META.table, std::slice::from_ref(&key), lock)
+                            .await?
+                            .into_iter()
+                            .filter(|delivery| delivery.resource_id == key)
+                            .collect())
+                    };
+                    // Each tenant's row, then its provisioning's, is locked before its
+                    // attachment, the order opening a tenant locks them in, so neither waits on
+                    // the other.
+                    let mut tenants: Vec<String> = own(false)
+                        .await?
+                        .into_iter()
+                        .map(|delivery| delivery.tenant_id)
+                        .collect();
+                    tenants.sort();
+                    tenants.dedup();
+                    let mut noted = HashMap::new();
+                    for tenant in tenants {
+                        let note = crate::provisioning::lock_for_change(&tenancy, &tenant).await?;
+                        noted.insert(tenant, note);
+                    }
+                    let deliveries = own(true).await?;
+                    for delivery in &deliveries {
+                        let ended = db::table(TABLE)
+                            .filter(col("resource").eq(M::META.table))
+                            .filter(col("resource_id").eq(delivery.resource_id.as_str()))
+                            .filter(col("tenant_id").eq(delivery.tenant_id.as_str()))
+                            .filter(col("detached_at").is_null())
+                            .update(values! { detached_at: now() })
+                            .await?;
+                        if ended == 0 {
+                            continue;
+                        }
+                        // Attached since the first read: locked now.
+                        if !noted.contains_key(&delivery.tenant_id) {
+                            let note =
+                                crate::provisioning::lock_for_change(&tenancy, &delivery.tenant_id)
+                                    .await?;
+                            noted.insert(delivery.tenant_id.clone(), note);
+                        }
+                        if let Some(note) = noted.get(&delivery.tenant_id) {
+                            note.record().await?;
+                        }
+                    }
 
-                attachments(M::META.table, &[key]).await
+                    Ok(deliveries)
+                })
+                .await
             })
             .await?;
 
@@ -716,6 +882,9 @@ async fn stale(resource: &'static str, keys: &[String]) -> Result<Vec<Delivery>>
         return Ok(Vec::new());
     }
 
+    // MySQL's default collation, in a table made before 0.19, marks record `abc`'s attachments
+    // for `AbC` too, and they're delivered with these: a copy brought up to date that was right
+    // already.
     scope::central(async {
         db::table(TABLE)
             .filter(col("resource").eq(resource))
@@ -724,19 +893,24 @@ async fn stale(resource: &'static str, keys: &[String]) -> Result<Vec<Delivery>>
             .update(values! { synced_at: Option::<i64>::None })
             .await?;
 
-        attachments(resource, keys).await
+        attachments(resource, keys, false).await
     })
     .await
 }
 
-/// Every attachment of the records `keys`, detached or not.
-async fn attachments(resource: &'static str, keys: &[String]) -> Result<Vec<Delivery>> {
-    let rows: Vec<(String, String, String)> = db::table(TABLE)
+/// Every attachment of the records `keys`, detached or not, read from the writer, so one made a
+/// moment ago isn't missed, and with `lock`, locked until the transaction ends.
+async fn attachments(resource: &'static str, keys: &[String], lock: bool) -> Result<Vec<Delivery>> {
+    let query = db::table(TABLE)
         .select(["resource_id", "tenant_key", "tenant_id"])
         .filter(col("resource").eq(resource))
         .filter(col("resource_id").is_in(keys))
-        .get()
-        .await?;
+        .use_write_connection();
+    let rows: Vec<(String, String, String)> = if lock {
+        query.lock_for_update().get().await?
+    } else {
+        query.get().await?
+    };
 
     Ok(rows
         .into_iter()
@@ -797,8 +971,12 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
     // Asked of the central connection, which `change` runs on and records the attachment on. A
     // transaction open on another connection, such as a tenant's, isn't this one's to join.
     if db::in_transaction()? {
+        let tenancy = Tenancy::resolve().await;
+        let noted = crate::provisioning::lock_for_change(&tenancy, &delivery.tenant_id).await?;
         let changed = record(delivery.clone()).await?;
         if changed > 0 {
+            // Recorded with the change, as the delivery after the commit may never come.
+            noted.record().await?;
             db::after_commit(move || async move {
                 if let Err(error) = deliver(&delivery).await {
                     laravel::report(error);
@@ -824,8 +1002,14 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
         // Held until the copy is made, so the pool it opened stays open for it.
         let _bound = prebind(&delivery).await;
         db::transaction(async |_| {
+            // Recorded with the change as inside a caller's transaction: the delivery below
+            // finds no tenant when the one it was made for has another key now, and a tenant
+            // given its key back later would otherwise open with the copy.
+            let tenancy = Tenancy::resolve().await;
+            let noted = crate::provisioning::lock_for_change(&tenancy, &delivery.tenant_id).await?;
             let changed = record(delivery.clone()).await?;
             if changed > 0 {
+                noted.record().await?;
                 deliver(&delivery).await?;
             }
 
@@ -847,9 +1031,13 @@ async fn change(delivery: Delivery, record: fn(Delivery) -> Boxed<u64>) -> Resul
 /// `None` when the tenant can't be bound now, which the copy finds out again, and decides about.
 async fn prebind(delivery: &Delivery) -> Option<scope::Bound> {
     let tenancy = Tenancy::resolve().await;
-    let tenant = (tenancy.catalog.find)(delivery.tenant_key.clone())
+    // From the writer: a replica that's behind a move would bind the tenant's old database, and
+    // replace the pool work already bound to the tenant is using.
+    let tenant = (tenancy.catalog.keyed)(delivery.tenant_key.clone())
         .await
-        .ok()??;
+        .ok()?
+        .into_iter()
+        .next()?;
     if !scope::same_id(&delivery.tenant_id, &tenant.id, tenant.ulid) {
         return None;
     }
@@ -918,8 +1106,42 @@ async fn reconcile(
     tenant_id: &str,
     resource_id: &str,
 ) -> Result<()> {
-    let Some(tenant) = identify(tenancy, tenant_key, tenant_id).await? else {
+    reconcile_at(tenancy, resource, tenant_key, tenant_id, resource_id, None).await
+}
+
+/// As [`reconcile`]. With `checked`, the tenant must still be as it was when it was checked,
+/// under the same key and at the same database, or it's an error: a copy put right somewhere
+/// else, or not at all, leaves the checked database's as it was, which the check would then
+/// open the tenant with.
+async fn reconcile_at(
+    tenancy: &Tenancy,
+    resource: Resource,
+    tenant_key: &str,
+    tenant_id: &str,
+    resource_id: &str,
+    checked: Option<&Entry>,
+) -> Result<()> {
+    let found = identify(tenancy, tenant_key, tenant_id).await?;
+    if let Some(checked) = checked {
+        let same = found.as_ref().is_some_and(|tenant| {
+            tenant.key == checked.key
+                && tenant.database == checked.database
+                && tenant.server == checked.server
+        });
+        if !same {
+            return Err(moved_while_checked(checked));
+        }
+    }
+    let Some(tenant) = found else {
         return Ok(());
+    };
+    // With provisioning, a tenant that isn't ready yet is brought up to date as soon as its
+    // database is built, and otherwise when its provisioning builds it.
+    let Some(tenant) = crate::provisioning::for_sync(tenancy, tenant).await? else {
+        return match checked {
+            Some(checked) => Err(moved_while_checked(checked)),
+            None => Ok(()),
+        };
     };
     let bound = tenancy.bound(&tenant).await?;
 
@@ -929,13 +1151,24 @@ async fn reconcile(
         // just removed. The copy is written on the tenant's own connection, outside this
         // transaction.
         db::transaction(async |_| {
-            let detached: Vec<Option<i64>> = db::table(TABLE)
+            let rows: Vec<(String, String, String, Option<i64>)> = db::table(TABLE)
+                .select(["resource_id", "tenant_id", "tenant_key", "detached_at"])
                 .filter(col("resource").eq(resource.name))
                 .filter(col("resource_id").eq(resource_id))
                 .filter(col("tenant_id").eq(tenant_id))
                 .lock_for_update()
-                .pluck("detached_at")
+                .get()
                 .await?;
+            // Only this tenant's own attachment counts, made under its key. MySQL's default
+            // collation, in a table made before 0.19, also finds the one a deleted tenant `AbC`
+            // left behind for `abc`.
+            let detached: Vec<Option<i64>> = rows
+                .into_iter()
+                .filter(|(found, id, key, _)| {
+                    found == resource_id && id == tenant_id && *key == tenant.key
+                })
+                .map(|(_, _, _, detached)| detached)
+                .collect();
             let attached = matches!(detached.as_slice(), [None]);
             // Read here, on the connection that holds the lock, so a copy never needs a second
             // central connection while it waits for its tenant's. With one connection, as in a
@@ -957,10 +1190,12 @@ async fn reconcile(
             let attachment = db::table(TABLE)
                 .filter(col("resource").eq(resource.name))
                 .filter(col("resource_id").eq(resource_id))
-                .filter(col("tenant_id").eq(tenant_id));
+                .filter(col("tenant_id").eq(tenant_id))
+                .filter(col("tenant_key").eq(tenant.key.as_str()));
+            // Another tenant's attachment, found by a lookup that ignores case, is left alone.
             if exists {
                 attachment.update(values! { synced_at: now() }).await?;
-            } else {
+            } else if !detached.is_empty() {
                 attachment.delete().await?;
             }
 
@@ -971,32 +1206,177 @@ async fn reconcile(
     .await
 }
 
+/// The error for a tenant whose copies were being put right where it was checked, and that
+/// moved, was renamed, or was deleted meanwhile. Nothing opens it, and checking it again puts
+/// them right where it is then.
+fn moved_while_checked(tenant: &Entry) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the tenant `{}` changed while its synced copies were put right, so they may not be: \
+         try again",
+        tenant.key
+    ))
+}
+
 /// The tenant an attachment names: by its key, or by its primary key when its key has changed
 /// since. `None` when it no longer exists, and its attachments are then forgotten.
 ///
 /// A later tenant given a deleted tenant's key has another primary key, so it's never mistaken
-/// for the tenant the attachment was made for, and no database is touched for it.
+/// for the tenant the attachment was made for, and no database is touched for it. Both lookups
+/// read from the writer, since a replica that's behind would have a tenant signed up a moment
+/// ago missing, and its attachments forgotten. The tenant found by its primary key must have
+/// that very primary key: MySQL can answer a lookup of `AbC` with a later tenant's `abc`.
 async fn identify(tenancy: &Tenancy, key: &str, id: &str) -> Result<Option<Entry>> {
-    let by_key = (tenancy.catalog.find)(key.to_owned()).await?;
-    if let Some(tenant) = by_key.filter(|tenant| scope::same_id(id, &tenant.id, tenant.ulid)) {
+    let by_key = (tenancy.catalog.keyed)(key.to_owned()).await?;
+    if let Some(tenant) = by_key
+        .into_iter()
+        .find(|tenant| scope::same_id(id, &tenant.id, tenant.ulid))
+    {
         return Ok(Some(tenant));
     }
 
-    let Some(tenant) = (tenancy.catalog.find_by_id)(id.to_owned()).await? else {
-        forget_tenant(id.to_owned()).await?;
+    let tenant = (tenancy.catalog.fresh_by_id)(id.to_owned())
+        .await?
+        .filter(|tenant| scope::same_id(id, &tenant.id, tenant.ulid));
+    if tenant.is_none() {
+        forget_left(tenancy, id, key).await?;
+    }
+    // A tenant with the primary key under another key: renamed without `rename`, or given the
+    // primary key of a tenant removed without its model's events. An attachment follows a rename
+    // only when `rename` makes it, so this one is no one's.
 
-        return Ok(None);
-    };
-    // The tenant's key changed. Its attachments follow it.
+    Ok(None)
+}
+
+/// Forgets the attachments made for the tenant whose primary key is `id` under the key `key`,
+/// once no tenant has that primary key: what a delivery for a deleted tenant finds. Only those,
+/// and only while no tenant has the primary key, with its row's place locked: a tenant given the
+/// primary key since keeps the attachments made for it.
+async fn forget_left(tenancy: &Tenancy, id: &str, key: &str) -> Result<()> {
+    let locked_by_id = tenancy.catalog.locked_by_id.clone();
     scope::central(async {
+        db::transaction(async |_| {
+            let current = locked_by_id(id.to_owned())
+                .await?
+                .filter(|current| scope::same_id(id, &current.id, current.ulid));
+            if current.is_some() {
+                return Ok(());
+            }
+            let rows: Vec<(String, String, String, String)> = db::table(TABLE)
+                .select(["resource", "resource_id", "tenant_id", "tenant_key"])
+                .filter(col("tenant_id").eq(id))
+                .filter(col("tenant_key").eq(key))
+                .use_write_connection()
+                .lock_for_update()
+                .get()
+                .await?;
+            for (resource, resource_id, _, _) in rows
+                .iter()
+                .filter(|(_, _, found_id, found_key)| found_id == id && found_key == key)
+            {
+                db::table(TABLE)
+                    .filter(col("resource").eq(resource.as_str()))
+                    .filter(col("resource_id").eq(resource_id.as_str()))
+                    .filter(col("tenant_id").eq(id))
+                    .filter(col("tenant_key").eq(key))
+                    .delete()
+                    .await?;
+            }
+
+            Ok(())
+        })
+        .await
+    })
+    .await
+}
+
+/// An attachment as `follow_rename` reads it: its resource, record, tenant's primary key and
+/// key, and when it was synced and detached.
+type Attachment = (String, String, String, String, Option<i64>, Option<i64>);
+
+/// Whether an attachment is recorded for the primary key `id` under `key`, though the tenant
+/// with that primary key is `previous`: one a tenant removed without its model's events left,
+/// which a rename to `key` would hand to the tenant. Locked until the caller's transaction ends.
+pub(crate) async fn claims(id: &str, previous: &str, key: &str) -> Result<bool> {
+    let rows: Vec<(String, String)> = scope::central(async {
         db::table(TABLE)
+            .select(["tenant_id", "tenant_key"])
             .filter(col("tenant_id").eq(id))
-            .update(values! { tenant_key: tenant.key.as_str() })
+            .use_write_connection()
+            .lock_for_update()
+            .get()
             .await
     })
     .await?;
 
-    Ok(Some(tenant))
+    // Compared exactly: MySQL's default collation, in a table made before 0.19, also finds a
+    // tenant `AbC`'s for `abc`.
+    Ok(rows.iter().any(|(tenant_id, tenant_key)| {
+        tenant_id == id && tenant_key != previous && tenant_key == key
+    }))
+}
+
+/// Gives the attachments of the tenant whose primary key is `id`, made under the key `previous`
+/// that [`rename`](crate::TenantOperations::rename) found its row locked with, its new key `key`,
+/// in the central transaction that renames it. Attachments under any other key, as ones left by
+/// a tenant removed without its model's events, stay no one's.
+///
+/// A change to an attachment made earlier in that transaction is delivered under the key the
+/// tenant had, which no longer finds it once the rename commits. So each attachment whose copy
+/// isn't in place yet is delivered again, under the new key, once the transaction commits.
+pub(crate) async fn follow_rename(id: &str, previous: &str, key: &str) -> Result<()> {
+    if previous == key {
+        return Ok(());
+    }
+    let tenancy = Tenancy::resolve().await;
+    let deliveries = scope::central(async {
+        let rows: Vec<Attachment> = db::table(TABLE)
+            .select([
+                "resource",
+                "resource_id",
+                "tenant_id",
+                "tenant_key",
+                "synced_at",
+                "detached_at",
+            ])
+            .filter(col("tenant_id").eq(id))
+            .use_write_connection()
+            .lock_for_update()
+            .get()
+            .await?;
+        let mut deliveries = Vec::new();
+        // Only the tenant's own, made under its previous key, compared exactly: MySQL's default
+        // collation, in a table made before 0.19, also finds a tenant `AbC`'s for `abc`, and takes
+        // `Acme` for `acme`. Each is written by its primary key, which finds that one row whatever
+        // the collation.
+        for (resource, resource_id, tenant_id, tenant_key, synced_at, detached_at) in rows {
+            if tenant_id != id || tenant_key != previous {
+                continue;
+            }
+            db::table(TABLE)
+                .filter(col("resource").eq(resource.as_str()))
+                .filter(col("resource_id").eq(resource_id.as_str()))
+                .filter(col("tenant_id").eq(tenant_id.as_str()))
+                .update(values! { tenant_key: key })
+                .await?;
+            if synced_at.is_some() && detached_at.is_none() {
+                continue;
+            }
+            // A resource no longer registered has no copies to bring up to date.
+            if let Ok(registered) = tenancy.resource(&resource) {
+                deliveries.push(Delivery {
+                    resource: registered.name,
+                    resource_id,
+                    tenant_key: key.to_owned(),
+                    tenant_id,
+                });
+            }
+        }
+
+        Ok::<_, laravel::Error>(deliveries)
+    })
+    .await?;
+
+    dispatch_after_commit(deliveries, false).await
 }
 
 /// The synced columns of the central record `id`, by the copy's column names, or `None` when it
@@ -1012,6 +1392,15 @@ async fn read<M: Synced>(id: String) -> Result<Option<SyncedValues>> {
     else {
         return Ok(None);
     };
+    // Only the very record: MySQL's default collation answers a lookup of `x1` with `X1`, a
+    // different record, whose columns would then be copied in for `x1`'s.
+    if !scope::same_id(
+        &id,
+        &framework::key_text(&record),
+        framework::keyed_by_ulid::<M>(),
+    ) {
+        return Ok(None);
+    }
 
     Ok(Some(
         M::columns()
@@ -1148,7 +1537,9 @@ async fn registered<M: Synced>() -> Result<Resource> {
 }
 
 /// Brings every copy in `tenant` up to date, for `tenants:sync` and `tenants:migrate-fresh`, and
-/// returns how many records it has copies of.
+/// returns how many records it has copies of. It's an error if the tenant moves, is renamed, or
+/// is deleted meanwhile, so whoever checks it, such as `provisioning:adopt`, doesn't go on as if
+/// the copies where it was checked were right.
 pub(crate) async fn sync_tenant(
     tenancy: &Tenancy,
     tenant: &Entry,
@@ -1158,17 +1549,34 @@ pub(crate) async fn sync_tenant(
     for resource in resources {
         // Inside `central`: a query takes its connection when its last method, such as `get`, is
         // called, not when it's awaited.
-        let attached: Vec<(String, Option<i64>)> = scope::central(async {
+        // From the writer, so an attachment made a moment ago isn't missed.
+        let rows: Vec<(String, String, String, Option<i64>)> = scope::central(async {
             db::table(TABLE)
-                .select(["resource_id", "detached_at"])
+                .select(["resource_id", "tenant_id", "tenant_key", "detached_at"])
                 .filter(col("resource").eq(resource.name))
                 .filter(col("tenant_id").eq(tenant.id.as_str()))
+                .use_write_connection()
                 .get()
                 .await
         })
         .await?;
+        // Only the tenant's own attachments, made under its key. MySQL's default collation, in a
+        // table made before 0.19, also finds those a deleted tenant `AbC` left behind for `abc`.
+        let attached: Vec<(String, Option<i64>)> = rows
+            .into_iter()
+            .filter(|(_, id, key, _)| *id == tenant.id && *key == tenant.key)
+            .map(|(resource_id, _, _, detached)| (resource_id, detached))
+            .collect();
         for (resource_id, _) in &attached {
-            reconcile(tenancy, *resource, &tenant.key, &tenant.id, resource_id).await?;
+            reconcile_at(
+                tenancy,
+                *resource,
+                &tenant.key,
+                &tenant.id,
+                resource_id,
+                Some(tenant),
+            )
+            .await?;
         }
         synced += attached
             .iter()
@@ -1182,21 +1590,76 @@ pub(crate) async fn sync_tenant(
         let known: HashSet<&str> = attached.iter().map(|(id, _)| id.as_str()).collect();
         let copies = scope::enter(bound, (resource.copies)()).await?;
         for orphan in copies.iter().filter(|id| !known.contains(id.as_str())) {
-            reconcile(tenancy, *resource, &tenant.key, &tenant.id, orphan).await?;
+            reconcile_at(
+                tenancy,
+                *resource,
+                &tenant.key,
+                &tenant.id,
+                orphan,
+                Some(tenant),
+            )
+            .await?;
         }
     }
 
     Ok(synced)
 }
 
+/// Whether the tenant has an attachment of a registered resource whose copy isn't in place yet:
+/// one never synced, or one detached whose copy hasn't been removed. Called inside a central
+/// transaction, it locks every attachment the tenant has of those resources until the
+/// transaction ends, so none is detached between this answer and what the transaction does
+/// with it.
+pub(crate) async fn outstanding(tenant: &Entry, resources: &[Resource]) -> Result<bool> {
+    let names: Vec<&str> = resources.iter().map(|resource| resource.name).collect();
+    if names.is_empty() {
+        return Ok(false);
+    }
+    let rows: Vec<(String, String, Option<i64>, Option<i64>)> = scope::central(async {
+        db::table(TABLE)
+            .select(["tenant_id", "tenant_key", "synced_at", "detached_at"])
+            .filter(col("tenant_id").eq(tenant.id.as_str()))
+            .filter(col("resource").is_in(names))
+            .use_write_connection()
+            .lock_for_update()
+            .get()
+            .await
+    })
+    .await?;
+
+    // Only the tenant's own, under its key. MySQL's default collation, in a table made before
+    // 0.19, also finds a deleted tenant `AbC`'s for `abc`.
+    Ok(rows.iter().any(|(id, key, synced_at, detached_at)| {
+        *id == tenant.id && *key == tenant.key && (synced_at.is_none() || detached_at.is_some())
+    }))
+}
+
 /// Forgets the attachments of the tenant whose primary key is `id`, once it's deleted.
 pub(crate) async fn forget_tenant(id: String) -> Result<()> {
     scope::central(async {
-        db::table(TABLE)
+        // One at a time, by the whole primary key, and only the tenant's own: MySQL's default
+        // collation, in a table made before 0.19, would have `AbC`'s delete take `abc`'s
+        // attachments too. Its primary key then holds one row per record for both.
+        // Locked, which reads what's committed now: under MySQL's repeatable read, an ordinary
+        // read in the deleting transaction would answer from its snapshot, and miss an
+        // attachment made since, which a tenant given the primary key would then inherit.
+        let rows: Vec<(String, String, String)> = db::table(TABLE)
+            .select(["resource", "resource_id", "tenant_id"])
             .filter(col("tenant_id").eq(id.as_str()))
-            .delete()
-            .await
-            .map(drop)
+            .use_write_connection()
+            .lock_for_update()
+            .get()
+            .await?;
+        for (resource, resource_id, _) in rows.iter().filter(|(_, _, found)| *found == id) {
+            db::table(TABLE)
+                .filter(col("resource").eq(resource.as_str()))
+                .filter(col("resource_id").eq(resource_id.as_str()))
+                .filter(col("tenant_id").eq(id.as_str()))
+                .delete()
+                .await?;
+        }
+
+        Ok(())
     })
     .await
 }

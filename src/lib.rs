@@ -16,6 +16,7 @@ pub mod http;
 mod identity;
 pub mod impersonation;
 mod provider;
+pub mod provisioning;
 pub mod queue;
 pub mod redis;
 pub mod rows;

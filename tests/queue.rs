@@ -117,6 +117,19 @@ impl RecordStep {
     }
 }
 
+/// Renames its own `tenant` label to another tenant's key, then records which tenant its step ran
+/// as.
+#[derive(laravel::queue::Queueable)]
+pub struct RelabelStep;
+
+#[laravel::workflow::workflow(name = "tests.relabel-step")]
+impl RelabelStep {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+        run.set_attribute("tenant", "globex");
+        RecordStep.handle(run).await
+    }
+}
+
 #[laravel::test]
 async fn a_workflow_waits_in_the_central_database_and_its_steps_run_as_its_tenant()
 -> laravel::Result<()> {
@@ -508,6 +521,788 @@ async fn a_tenants_unique_job_lets_go_of_its_lock_when_locks_are_kept_centrally(
         assert_eq!(acme, ["reindexed 5 as acme", "reindexed 5 as acme"]);
         assert_eq!(globex, ["reindexed 5 as globex", "reindexed 5 as globex"]);
 
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_workflow_cannot_start_under_another_owner() -> laravel::Result<()> {
+    use tenancy::workflow::start;
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let pending = || async { start(RecordStep) };
+        let unique = || async { start(RecordStep).unique("report").claim("decision") };
+        let ordinary = acme.run(pending()).await;
+        let claimed = acme.run(unique()).await;
+        let to_central = acme.run(pending()).await;
+        let from_central = start(RecordStep);
+        let results = [
+            globex.run(async { ordinary.await.map(drop) }).await,
+            globex.run(async { claimed.await.map(drop) }).await,
+            to_central.await.map(drop),
+            acme.run(async { from_central.await.map(drop) }).await,
+        ];
+        for result in results {
+            let error = result.expect_err("a different owner");
+            assert!(error.to_string().contains("other work than"), "{error}");
+            // The error names no tenant, since it may reach a page another tenant sees.
+            assert!(!error.to_string().contains("acme"), "{error}");
+            assert!(!error.to_string().contains("globex"), "{error}");
+        }
+        for table in ["workflow_runs", "jobs"] {
+            assert_eq!(laravel::db::table(table).count().await?, 0);
+        }
+        assert!(acme.run(names()).await?.is_empty());
+        assert!(globex.run(names()).await?.is_empty());
+        assert!(names().await?.is_empty());
+
+        let same = acme.run(pending()).await;
+        let id = acme.run(async { same.await }).await?;
+        let claimed = acme.run(unique()).await;
+        acme.run(async { claimed.await }).await?;
+        start(RecordStep).await?;
+        app.command("queue:work --stop-when-empty").await;
+        assert!(
+            acme.run(async { tenancy::workflow::find(id).await })
+                .await?
+                .is_some()
+        );
+        assert!(
+            globex
+                .run(async { tenancy::workflow::find(id).await })
+                .await?
+                .is_none()
+        );
+        assert_eq!(
+            acme.run(names()).await?,
+            ["step ran as acme", "step ran as acme"]
+        );
+        assert!(globex.run(names()).await?.is_empty());
+        assert_eq!(names().await?, ["step ran as central"]);
+
+        // The tenant's tag is the package's to set, so a start can't name another tenant.
+        let forged = acme
+            .run(async { start(RecordStep).attribute("tenant", "globex").await })
+            .await;
+        assert!(
+            forged
+                .expect_err("a forged tag")
+                .to_string()
+                .contains("another name")
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_job_with_only_a_tenant_id_never_runs_centrally(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    laravel::context::add_hidden("tenancy.tenant_id", acme.id.to_string());
+    let error = RecordTenant
+        .dispatch()
+        .await
+        .expect_err("missing tenant key");
+    assert!(
+        format!("{error:#}").contains("without both its key"),
+        "{error}"
+    );
+    assert!(names().await?.is_empty());
+    assert!(acme.run(names()).await?.is_empty());
+    Ok(())
+}
+
+/// Waits for a decision, on a token that belongs to the tenant that started it.
+#[derive(laravel::queue::Queueable)]
+pub struct WaitForDecision;
+
+#[laravel::workflow::workflow(name = "tests.wait-for-decision")]
+impl WaitForDecision {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+        let _approved: bool = run.wait_for(tenancy::workflow::token("decision")).await?;
+
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_workflow_lookup_cannot_be_awaited_by_another_tenant() -> laravel::Result<()> {
+    use tenancy::workflow::{find, start, token, waiting_for};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let id = acme.run(async { start(WaitForDecision).await }).await?;
+        // The run reaches its wait.
+        app.command("queue:work --stop-when-empty").await;
+        let waiting = acme.run(async { token("decision") }).await;
+
+        // Built and awaited as acme, even in separate blocks, both lookups find the run.
+        let found = |run: laravel::Result<Option<laravel::workflow::RunInfo>>| {
+            run.map(|run| run.map(|run| run.id()))
+        };
+        assert_eq!(found(acme.run(async { find(id).await }).await)?, Some(id));
+        #[allow(
+            clippy::async_yields_async,
+            reason = "the lookup is built in one of acme's blocks and awaited in another"
+        )]
+        let later = acme.run(async { find(id) }).await;
+        assert_eq!(found(acme.run(later).await)?, Some(id));
+        assert_eq!(
+            found(acme.run(async { waiting_for(waiting.clone()).await }).await)?,
+            Some(id)
+        );
+
+        // Built as acme, and awaited as another tenant or centrally, they return an error.
+        #[allow(
+            clippy::async_yields_async,
+            reason = "the lookup is carried out of acme's work unawaited, which is the point"
+        )]
+        let lookups = [
+            globex.run(acme.run(async { find(id) }).await).await,
+            acme.run(async { find(id) }).await.await,
+            globex
+                .run(acme.run(async { waiting_for(waiting.clone()) }).await)
+                .await,
+            acme.run(async { waiting_for(waiting.clone()) }).await.await,
+        ];
+        for lookup in lookups {
+            let error = lookup.expect_err("a lookup built for acme");
+            assert!(error.to_string().contains("other work than"), "{error}");
+        }
+
+        // Built and awaited as another tenant or centrally, they find nothing.
+        assert!(globex.run(async { find(id).await }).await?.is_none());
+        assert!(find(id).await?.is_none());
+        assert!(
+            globex
+                .run(async { waiting_for(waiting.clone()).await })
+                .await?
+                .is_none()
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_workflow_run_with_no_owner_belongs_to_no_one() -> laravel::Result<()> {
+    use tenancy::workflow::{find, token, waiting_for};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let id = acme.id.to_string();
+
+        // As 0.18 tagged a tenant's run, and a run started with Laravel's own start, centrally.
+        let tagged = acme
+            .run(async {
+                WaitForDecision
+                    .start()
+                    .attribute("tenant", "acme")
+                    .attribute("tenant_id", id.clone())
+                    .await
+            })
+            .await?;
+        let untagged = WaitForDecision.start().await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        let found = |run: laravel::Result<Option<laravel::workflow::RunInfo>>| {
+            run.map(|run| run.map(|run| run.id()))
+        };
+        // Both are there, and waiting, as Laravel's own lookups show.
+        let acmes = acme.run(async { token("decision") }).await;
+        let centrals = tenancy::central(async { token("decision") }).await;
+        assert_eq!(
+            found(laravel::workflow::waiting_for(acmes.clone()).await)?,
+            Some(tagged)
+        );
+        assert_eq!(
+            found(laravel::workflow::waiting_for(centrals.clone()).await)?,
+            Some(untagged)
+        );
+
+        for run in [tagged, untagged] {
+            assert_eq!(found(acme.run(async { find(run).await }).await)?, None);
+            assert_eq!(found(find(run).await)?, None);
+        }
+        assert_eq!(
+            found(acme.run(async { waiting_for(acmes.clone()).await }).await)?,
+            None
+        );
+        assert_eq!(found(waiting_for(centrals.clone()).await)?, None);
+        assert_eq!(found(waiting_for(acmes.clone()).await)?, None);
+        assert_eq!(
+            found(
+                acme.run(async { waiting_for(centrals.clone()).await })
+                    .await
+            )?,
+            None
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_workflow_that_relabels_itself_still_belongs_to_its_tenant() -> laravel::Result<()> {
+    use tenancy::workflow::{find, start};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let id = acme.run(async { start(RelabelStep).await }).await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        // The label now says globex, and the run is still acme's alone.
+        let run = acme.run(async { find(id).await }).await?;
+        let run = run.expect("acme's run");
+        assert_eq!(
+            run.attributes().get("tenant").map(String::as_str),
+            Some("globex")
+        );
+        assert!(globex.run(async { find(id).await }).await?.is_none());
+        assert_eq!(acme.run(names()).await?, ["step ran as acme"]);
+        assert!(globex.run(names()).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenants_unique_workflow_key_never_holds_another_tenants_run() -> laravel::Result<()> {
+    use laravel::workflow::Started;
+    use tenancy::workflow::start;
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let unique = || async { start(RecordStep).unique("report").await };
+
+        let first = acme.run(unique()).await?;
+        let other = globex.run(unique()).await?;
+        let again = acme.run(unique()).await?;
+        assert!(matches!(first, Started::New(_)), "{first:?}");
+        assert!(matches!(other, Started::New(_)), "{other:?}");
+        assert_ne!(first.id(), other.id());
+        assert!(
+            matches!(again, Started::Existing(id) if id == first.id()),
+            "{again:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_job_whose_tenant_id_isnt_text_never_runs(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    // Both halves are there, but the primary key is a number, as no job the package dispatched
+    // carries it.
+    laravel::context::add_hidden("tenancy.tenant", "acme");
+    laravel::context::add_hidden("tenancy.tenant_id", acme.id);
+    let error = RecordTenant
+        .dispatch()
+        .await
+        .expect_err("a damaged tenant id");
+    assert!(
+        format!("{error:#}").contains("without both its key"),
+        "{error}"
+    );
+    assert!(names().await?.is_empty());
+    assert!(acme.run(names()).await?.is_empty());
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_workflow_lookup_moved_to_another_tenant_while_it_reads_returns_an_error()
+-> laravel::Result<()> {
+    use futures_util::FutureExt;
+    use tenancy::workflow::{find, start, token, waiting_for};
+
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let id = acme.run(async { start(WaitForDecision).await }).await?;
+        app.command("queue:work --stop-when-empty").await;
+        let waiting = acme.run(async { token("decision") }).await;
+
+        // Each lookup starts as acme, which passes its check, and is left waiting on the store.
+        let lookups = acme
+            .run(async {
+                let lookups: [futures_util::future::BoxFuture<'static, _>; 2] =
+                    [find(id).boxed(), waiting_for(waiting).boxed()];
+                let mut started = Vec::new();
+                for mut lookup in lookups {
+                    let polled = futures_util::poll!(&mut lookup);
+                    assert!(polled.is_pending(), "the store answered before it was read");
+                    started.push(lookup);
+                }
+                started
+            })
+            .await;
+        // It finishes as globex, which isn't given acme's run.
+        for lookup in lookups {
+            let error = globex
+                .run(lookup)
+                .await
+                .expect_err("a lookup moved to globex");
+            assert!(error.to_string().contains("other work than"), "{error}");
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_central_workflow_start_or_lookup_cant_be_awaited_nowhere() -> laravel::Result<()> {
+    use tenancy::workflow::{find, start, waiting_for};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+        ("TENANCY_STRICT", "true"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --database central --force")
+            .await
+            .assert_successful();
+        let id = tenancy::central(async { start(WaitForDecision).await }).await?;
+
+        // Built centrally, and awaited in strict mode's unscoped work, outside `central(..)`.
+        let (pending, lookup, waiting) =
+            tenancy::central(async { (start(WaitForDecision), find(id), waiting_for("decision")) })
+                .await;
+        let errors = [
+            pending
+                .await
+                .map(drop)
+                .expect_err("a start awaited nowhere"),
+            lookup
+                .await
+                .map(drop)
+                .expect_err("a lookup awaited nowhere"),
+            waiting
+                .await
+                .map(drop)
+                .expect_err("a lookup awaited nowhere"),
+        ];
+        for error in errors {
+            assert!(
+                error.to_string().contains("neither a tenant's nor central"),
+                "{error}"
+            );
+        }
+        let runs = tenancy::central(async { laravel::db::table("workflow_runs").count().await });
+        assert_eq!(runs.await?, 1);
+
+        // Awaited centrally, they work.
+        assert!(tenancy::central(async { find(id).await }).await?.is_some());
+        Ok(())
+    })
+    .await
+}
+
+/// Answers with text only its tenant may read, or fails with it.
+#[derive(laravel::queue::Queueable)]
+pub struct Answer {
+    pub fail: bool,
+}
+
+#[laravel::workflow::workflow(name = "tests.answer")]
+impl Answer {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<String> {
+        let fail = self.fail;
+        run.step("answer", async move {
+            if fail {
+                return Err(laravel::workflow::fatal(laravel::Error::msg(
+                    "acme's failure",
+                )));
+            }
+
+            Ok("acme's answer".to_owned())
+        })
+        .await
+    }
+}
+
+#[laravel::test]
+async fn a_workflows_output_and_error_are_only_its_tenants() -> laravel::Result<()> {
+    use tenancy::workflow::{find, start};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let answered = acme
+            .run(async { start(Answer { fail: false }).await })
+            .await?;
+        let failed = acme
+            .run(async { start(Answer { fail: true }).await })
+            .await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        // Acme reads its runs' output and error.
+        let run = acme.run(async { find(answered).await }).await?;
+        let output: Option<String> = run.expect("acme's answered run").output()?;
+        assert_eq!(output.as_deref(), Some("acme's answer"));
+        let run = acme.run(async { find(failed).await }).await?;
+        let run = run.expect("acme's failed run");
+        assert!(
+            run.error()
+                .is_some_and(|error| error.contains("acme's failure")),
+            "{:?}",
+            run.error()
+        );
+
+        // Neither globex nor central finds them, so neither reads them.
+        for id in [answered, failed] {
+            assert!(globex.run(async { find(id).await }).await?.is_none());
+            assert!(tenancy::central(async { find(id).await }).await?.is_none());
+        }
+        Ok(())
+    })
+    .await
+}
+
+/// Overwrites its run's owner with `owner`, then answers.
+#[derive(laravel::queue::Queueable)]
+pub struct OverwriteOwner {
+    pub owner: String,
+}
+
+#[laravel::workflow::workflow(name = "tests.overwrite-owner")]
+impl OverwriteOwner {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<String> {
+        run.set_attribute("tenancy.owner", self.owner);
+
+        Ok("acme's answer".to_owned())
+    }
+}
+
+#[laravel::test]
+async fn a_workflow_that_overwrites_its_owner_belongs_to_no_one() -> laravel::Result<()> {
+    use tenancy::workflow::{find, start};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        // Acme's runs write the owner globex's runs would have, and central's.
+        let as_globex = format!("tenant:globex:{}", globex.id);
+        let to_globex = acme
+            .run(async {
+                start(OverwriteOwner {
+                    owner: as_globex.clone(),
+                })
+                .await
+            })
+            .await?;
+        let to_central = acme
+            .run(async {
+                start(OverwriteOwner {
+                    owner: "central".to_owned(),
+                })
+                .await
+            })
+            .await?;
+        app.command("queue:work --stop-when-empty").await;
+
+        // The runs finished, and their owner was overwritten.
+        for (id, owner) in [(to_globex, as_globex.as_str()), (to_central, "central")] {
+            let run = laravel::workflow::find(id).await?.expect("the run exists");
+            assert_eq!(
+                run.attributes().get("tenancy.owner").map(String::as_str),
+                Some(owner)
+            );
+        }
+
+        // No one finds them now: not globex or central, which they name, and not acme.
+        for id in [to_globex, to_central] {
+            assert!(globex.run(async { find(id).await }).await?.is_none());
+            assert!(tenancy::central(async { find(id).await }).await?.is_none());
+            assert!(acme.run(async { find(id).await }).await?.is_none());
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_workflow_start_moved_to_another_tenant_while_it_saves_returns_an_error()
+-> laravel::Result<()> {
+    use laravel::workflow::Started;
+    use std::future::IntoFuture;
+    use tenancy::workflow::start;
+
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        // Acme holds the unique key, so a second unique start would return acme's run.
+        let held = acme
+            .run(async { start(WaitForDecision).unique("decision").await })
+            .await?;
+        assert!(matches!(held, Started::New(_)), "{held:?}");
+
+        // Each start begins as acme, which passes its check, and is left saving the run.
+        let (unique, plain) = acme
+            .run(async {
+                let mut unique = start(WaitForDecision).unique("decision").into_future();
+                let polled = futures_util::poll!(&mut unique);
+                assert!(polled.is_pending(), "the unique start finished at once");
+                let mut plain = start(RecordStep).into_future();
+                let polled = futures_util::poll!(&mut plain);
+                assert!(polled.is_pending(), "the start finished at once");
+                (unique, plain)
+            })
+            .await;
+
+        // They finish as globex, which isn't given acme's run IDs.
+        let error = globex
+            .run(unique)
+            .await
+            .expect_err("a unique start moved to globex");
+        assert!(error.to_string().contains("other work than"), "{error}");
+        let error = globex
+            .run(plain)
+            .await
+            .expect_err("a start moved to globex");
+        assert!(error.to_string().contains("other work than"), "{error}");
+        Ok(())
+    })
+    .await
+}
+
+/// Waits for the token `name`, as [`tenancy::workflow::token`] makes it where the run started.
+#[derive(laravel::queue::Queueable)]
+pub struct WaitFor {
+    pub name: String,
+}
+
+#[laravel::workflow::workflow(name = "tests.wait-for")]
+impl WaitFor {
+    async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+        let _approved: bool = run.wait_for(tenancy::workflow::token(&self.name)).await?;
+
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn central_workflow_keys_and_tokens_never_meet_a_tenants() -> laravel::Result<()> {
+    use laravel::workflow::{Resumed, Started};
+    use tenancy::workflow::{start, token, waiting_for};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        // Central names written as the text of acme's.
+        let as_acme = |name: &str| format!("tenant:acme:{}:{name}", acme.id);
+
+        // Central holds acme's `report` key, and waits for acme's `central-decision` token.
+        let central = tenancy::central(async {
+            start(WaitFor {
+                name: as_acme("central-decision"),
+            })
+            .unique(as_acme("report"))
+            .await
+        })
+        .await?;
+        assert!(matches!(central, Started::New(_)), "{central:?}");
+        // Acme holds its `own` key, and waits for its `decision` token.
+        let own = acme
+            .run(async {
+                start(WaitFor {
+                    name: "decision".to_owned(),
+                })
+                .unique("own")
+                .await
+            })
+            .await?;
+        assert!(matches!(own, Started::New(_)), "{own:?}");
+        app.command("queue:work --stop-when-empty").await;
+
+        // Neither one's key returns the other's run.
+        let started = acme
+            .run(async { start(RecordStep).unique("report").await })
+            .await?;
+        assert!(matches!(started, Started::New(_)), "{started:?}");
+        let started =
+            tenancy::central(async { start(RecordStep).unique(as_acme("own")).await }).await?;
+        assert!(matches!(started, Started::New(_)), "{started:?}");
+
+        // Each run waits where its owner looks for it.
+        let id = |run: laravel::Result<Option<laravel::workflow::RunInfo>>| {
+            run.map(|run| run.map(|run| run.id()))
+        };
+        let centrals = tenancy::central(async { token(as_acme("central-decision")) }).await;
+        let acmes = acme.run(async { token("decision") }).await;
+        assert_eq!(
+            id(tenancy::central(async { waiting_for(centrals.clone()).await }).await)?,
+            Some(central.id())
+        );
+        assert_eq!(
+            id(acme.run(async { waiting_for(acmes.clone()).await }).await)?,
+            Some(own.id())
+        );
+
+        // Neither one's resume reaches the other's run.
+        let resumed = acme
+            .run(async { laravel::workflow::resume(token("central-decision"), true).await })
+            .await?;
+        assert_eq!(resumed, Resumed::NotFound);
+        let resumed = tenancy::central(async {
+            laravel::workflow::resume(token(as_acme("decision")), true).await
+        })
+        .await?;
+        assert_eq!(resumed, Resumed::NotFound);
+
+        // Each one's own resume does.
+        let resumed = acme
+            .run(async { laravel::workflow::resume(token("decision"), true).await })
+            .await?;
+        assert_eq!(resumed, Resumed::Delivered);
+        let resumed = tenancy::central(async {
+            laravel::workflow::resume(token(as_acme("central-decision")), true).await
+        })
+        .await?;
+        assert_eq!(resumed, Resumed::Delivered);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn central_and_tenant_claims_on_the_same_text_each_keep_their_own_values()
+-> laravel::Result<()> {
+    use laravel::workflow::{Resumed, Started, Status};
+    use tenancy::workflow::{find, start, token, waiting_for};
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let as_acme = format!("tenant:acme:{}:claimed", acme.id);
+
+        // Central claims the text of acme's token, and acme claims its own, both from the start.
+        let central = tenancy::central(async {
+            start(WaitFor {
+                name: as_acme.clone(),
+            })
+            .claim(&as_acme)
+            .unique("central-claim")
+            .await
+        })
+        .await?;
+        assert!(matches!(central, Started::New(_)), "{central:?}");
+        let own = acme
+            .run(async {
+                start(WaitFor {
+                    name: "claimed".to_owned(),
+                })
+                .claim("claimed")
+                .unique("acme-claim")
+                .await
+            })
+            .await?;
+        assert!(matches!(own, Started::New(_)), "{own:?}");
+
+        // Acme resumes its token before either run reaches its wait: the value is kept for acme's.
+        let resumed = acme
+            .run(async { laravel::workflow::resume(token("claimed"), true).await })
+            .await?;
+        assert_eq!(resumed, Resumed::Delivered);
+        app.command("queue:work --stop-when-empty").await;
+
+        // Acme's run took it and finished. Central's still waits for its own.
+        let run = acme.run(async { find(own.id()).await }).await?;
+        assert_eq!(run.map(|run| run.status()), Some(Status::Completed));
+        let centrals = tenancy::central(async { token(&as_acme) }).await;
+        let waiting = tenancy::central(async { waiting_for(centrals).await }).await?;
+        assert_eq!(waiting.map(|run| run.id()), Some(central.id()));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_unique_key_held_by_a_run_from_before_0_19_returns_no_run() -> laravel::Result<()> {
+    use laravel::workflow::Started;
+    use tenancy::workflow::start;
+    let app = common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("WORKFLOW_STORE", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        // As 0.18 started a central run with a key that's the text of acme's: no owner, and not
+        // finished.
+        let legacy = WaitForDecision
+            .start()
+            .unique(format!("tenant:acme:{}:report", acme.id))
+            .await?;
+        assert!(matches!(legacy, Started::New(_)), "{legacy:?}");
+
+        // Acme's own key is refused, rather than handed the run.
+        let error = acme
+            .run(async { start(RecordStep).unique("report").await })
+            .await
+            .expect_err("acme was handed a run that isn't its own");
+        assert!(error.to_string().contains("isn't this tenant's"), "{error}");
+
+        // Its own unfinished run is still returned to it.
+        let first = acme
+            .run(async { start(WaitForDecision).unique("mine").await })
+            .await?;
+        let again = acme
+            .run(async { start(WaitForDecision).unique("mine").await })
+            .await?;
+        assert_eq!(again, Started::Existing(first.id()));
         Ok(())
     })
     .await

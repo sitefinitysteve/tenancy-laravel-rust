@@ -110,6 +110,9 @@ pub struct Tenancy {
     pub(crate) tenant_commands: Vec<crate::run::TenantCommand>,
     /// Whether tenants have settings, from `TenancyServiceProvider::settings`.
     pub(crate) settings: bool,
+    /// How new tenants are set up, from `TenancyServiceProvider::provision_with`. With one, no
+    /// tenant runs until its provisioning has made it ready.
+    pub(crate) provisioning: Option<crate::provisioning::Recipe>,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -158,6 +161,7 @@ impl Tenancy {
             linked: Mutex::default(),
             tenant_commands: Vec::new(),
             settings: false,
+            provisioning: None,
         }
     }
 
@@ -880,9 +884,15 @@ impl Tenancy {
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
     async fn bind_entry(&self, tenant: &Entry, dropping: bool) -> Result<Bound> {
+        crate::tenant::refuse_mid_rename(tenant)?;
         let key = &tenant.key;
         self.prepare().await?;
         let database = self.database(key, tenant.database.as_deref())?;
+        // With provisioning, no work runs as a tenant until it's ready, however it's reached.
+        // The drop that deletes a tenant's rows is the one exception: it ends the tenant.
+        if !dropping {
+            crate::provisioning::admit(self, tenant).await?;
+        }
         if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
             // tenant would see every row, so no tenant runs until the role has been checked.
@@ -2032,17 +2042,27 @@ pub(crate) fn with_credentials(url: &str, user: &str, password: &str) -> Result<
 /// keeps the passwords of one setting apart from another's. `setting` names what needs it, for the
 /// error without a key.
 fn derived_password(setting: &str, label: &[u8], parts: &[&str]) -> Result<String> {
+    signature(
+        || format!("`{setting}` works out each tenant's password from `APP_KEY`: set it"),
+        label,
+        parts,
+    )
+}
+
+/// A signature of `parts` under `APP_KEY`, after `label`, which keeps the signatures of one use
+/// apart from another's. `missing` says what needs the key, for the error without one.
+pub(crate) fn signature(
+    missing: impl FnOnce() -> String,
+    label: &[u8],
+    parts: &[&str],
+) -> Result<String> {
     let config = laravel::config();
     let key = config
         .app
         .key
         .as_deref()
         .filter(|key| !key.is_empty())
-        .ok_or_else(|| {
-            laravel::Error::msg(format!(
-                "`{setting}` works out each tenant's password from `APP_KEY`: set it"
-            ))
-        })?;
+        .ok_or_else(|| laravel::Error::msg(missing()))?;
     let mut mac = Hmac::<Sha256>::new_from_slice(key.as_bytes())
         .map_err(|error| laravel::Error::msg(error.to_string()))?;
     mac.update(label);

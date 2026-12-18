@@ -52,7 +52,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) route handler |
 | `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
 | `PermissionControlledPostgreSQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL 15+ |
-| `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()` |
+| `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()`, or [`tenant.provision()`](/guide/provisioning) to run it in the background |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` |
 | `SyncMaster`, `Syncable` | [`impl tenancy::Synced`](/guide/syncing) on the central model and optional [`Hooks` guards](/guide/syncing#guarding-the-copy-model) on `TenantModel` |
 | `getSyncedAttributeNames()` | [`Synced::columns()`](/guide/syncing#declaring-synced-columns) returning typed `Columns` pairs |
@@ -80,7 +80,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `tenancy_db_name` | [`Database::column(Tenant::database)`](/guide/tenants#the-tenants-database) in `Tenantable::database()` | A typed column on your model instead of a magic attribute |
 | `DatabaseTenancyBootstrapper::$harden` | Always on | Checked before a tenant's pool is first used, then once every `TENANCY_CHECK_INTERVAL` seconds (default `60`) rather than on every request. Set it to `0` to check every time, as `$harden` does. See [How tenants are kept apart](/guide/isolation) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | `Tenantable::database_server()` | Single connection URL, matching `DATABASE_URL` |
-| `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()` | Direct method call instead of an event/job pipeline |
+| `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()`, or `tenant.provision()` | A direct call, or a [provisioning](/guide/provisioning) recipe whose steps survive a crash and keep the tenant closed until they finish, instead of an event/job pipeline |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()` | Uses "drop", matching SQL and `tenants:migrate-fresh` |
 | `QueueTenancyBootstrapper` | `TenantAware` | Job middleware named alongside `Queueable` |
 | `BelongsToTenant` | `tenancy::rows::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
@@ -89,7 +89,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `PermissionControlledPostgreSQLDatabaseManager` | `TENANCY_DATABASE_USERS` | The same setting on PostgreSQL 15+: each tenant's database gets a login role of its own, with a password derived from `APP_KEY` |
 | `putDownForMaintenance()`, `createPending()` | `MaintenanceMode`, `HasPending` | Opt-in traits on your model, enabled on `TenancyServiceProvider`, matching Laravel Rust's opt-in model traits |
 | `UserImpersonation::makeResponse` | `tenancy::impersonation::sign_in::<User>`, or `redeem` | `sign_in` is a ready-made route handler; `redeem` returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself |
-| `Events\DatabaseCreated`, `DatabaseMigrated`, `DatabaseDeleted` | `tenancy::events::DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | Generic over your tenant model, dispatched after the work in the central context. No job pipelines: call `create_database()` yourself |
+| `Events\DatabaseCreated`, `DatabaseMigrated`, `DatabaseDeleted` | `tenancy::events::DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | Generic over your tenant model, dispatched after the work in the central context. No job pipelines: call `create_database()` yourself, or use [provisioning](/guide/provisioning) |
 | `TenantMaintenanceModeEnabled`, `...Disabled` | `MaintenanceModeEnabled`, `MaintenanceModeDisabled` | Dispatched by `tenants:down` and `tenants:up` |
 | `tenants:run` | `tenants:run` with `.tenant_command::<..>()` | Runs only commands you register on the provider, since Laravel Rust has no way to run a command by name |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
@@ -104,7 +104,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Tenants have no `data` JSON column.** Your tenant model is an ordinary Rust struct with typed columns.
 
-**Creating a tenant row does not create its database.** There is no implicit event pipeline behind model creation; call `create_database()` explicitly when you want provisioning to happen.
+**Creating a tenant row does not create its database.** There is no implicit event pipeline behind model creation; call `create_database()`, or [`provision()`](/guide/provisioning) to set the tenant up in the background, explicitly.
 
 **Early identification is not a setting.** PHP needed it because controller constructors can run before route middleware. Laravel Rust handlers are plain functions, and the provider already installs identification ahead of session startup.
 
@@ -121,7 +121,8 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - Single-database tenancy on MySQL and SQLite: requires global model scopes, which Laravel Rust does not have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) handle this at the database layer.
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
 - `tenants:run` for any command: only commands you [register](/guide/commands#tenants-run) can be run for each tenant, since Laravel Rust can't run a command by its name.
-- Job pipelines behind the events: listeners run where the event is dispatched, so dispatch a job from one.
+- Job pipelines behind the events: listeners run where the event is dispatched, so dispatch a job from one. For a new tenant's setup, use [provisioning](/guide/provisioning).
+- [Provisioning](/guide/provisioning) with shared tables or pending tenants: `.provision_with` is refused with `TENANCY_ISOLATION=rows` or `.pending_tenants()`.
 - Queued event listeners: a package's events are dispatched in the central context and can't be queued yet.
 - Mail settings for each tenant: keep a sender address in [tenant settings](/guide/tenants#settings) and set it on each message yourself.
 - Backups and restore: Laravel Rust 0.4 gives a package no database dump that includes data.

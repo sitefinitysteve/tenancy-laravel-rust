@@ -41,7 +41,7 @@ impl Closing {
             delete_if_due: |id, now| Box::pin(delete_if_due::<T>(id, now)),
             close: |key, at| {
                 Box::pin(async move {
-                    let Some(mut tenant) = crate::tenant::find::<T>(key).await? else {
+                    let Some(mut tenant) = crate::tenant::find_fresh::<T>(key).await? else {
                         return Ok(false);
                     };
                     close_at(&mut tenant, at).await?;
@@ -51,7 +51,7 @@ impl Closing {
             },
             reopen: |key| {
                 Box::pin(async move {
-                    let Some(mut tenant) = crate::tenant::find::<T>(key).await? else {
+                    let Some(mut tenant) = crate::tenant::find_fresh::<T>(key).await? else {
                         return Ok(false);
                     };
 
@@ -172,8 +172,11 @@ async fn delete_if_due<T: Tenantable>(id: String, now: Timestamp) -> Result<bool
         central
             .transaction(async |_| {
                 // The row is locked while it's still due, so a `reopen` waits for the delete,
-                // and one that came first leaves nothing due.
-                let Some(tenant) = framework::find::<T>(key).await? else {
+                // and one that came first leaves nothing due. Locked from the first read, which
+                // `tenant.provision()` waits for too: on MySQL, an ordinary first read would fix
+                // the snapshot later ordinary reads answer from, before a provisioning recorded
+                // meanwhile.
+                let Some(tenant) = framework::find_locked::<T>(key).await? else {
                     return Ok(false);
                 };
                 let still_due = db::table(T::META.table)
@@ -185,6 +188,10 @@ async fn delete_if_due<T: Tenantable>(id: String, now: Timestamp) -> Result<bool
                 if still_due == 0 {
                     return Ok(false);
                 }
+                // Asked again under the lock, which `tenant.provision()` takes too: a provisioning
+                // started since `tenants:prune` first asked would otherwise lose its tenant, and a
+                // run under way would go on building what's being dropped.
+                crate::provisioning::refuse_drop_locked(&tenancy, &Entry::of(&tenant)).await?;
                 // As the model's own delete, so its `deleting` hook runs, and `Deleted` is
                 // dispatched once the transaction commits.
                 framework::delete(tenant).await?;

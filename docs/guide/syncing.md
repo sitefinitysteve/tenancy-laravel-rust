@@ -123,7 +123,9 @@ Memberships live in your central database. Add a migration in `database/migratio
 tenancy::sync::tables!();
 ```
 
-Each membership row records the tenant's primary key and its [tenant key](/guide/tenants#the-tenant-key), along with `synced_at` and `detached_at` timestamps.
+Each membership row records the tenant's primary key and its [tenant key](/guide/tenants#the-tenant-key), along with `synced_at` and `detached_at` timestamps. On MySQL and MariaDB, the table compares keys exactly, case included, so a tenant `abc` never shares memberships with a deleted tenant `AbC`. If you made the table before 0.19, change its collation as the [upgrade guide](/guide/upgrade) shows.
+
+With [provisioning](/guide/provisioning), a tenant that isn't ready yet still has its copies kept up to date once its database is built, though nothing else runs as it, and every copy is brought up to date again just before it opens.
 
 ### Tenant migration
 
@@ -280,6 +282,12 @@ When a copy is created, it gets the synced columns plus your tenant table's data
 
 `detach` works the same way: outside a transaction, a copy that can't be removed leaves the record attached.
 
+`attach` locks the tenant's row in your central database and checks that it's still the tenant you passed: one deleted, or whose primary key now belongs to another tenant, gets an error, and nothing is attached. A `Tenant` value you kept from before can't attach a record to a tenant given its primary key since, and `detach` and `is_attached_to` with it never touch that tenant's attachments.
+
+With [provisioning](/guide/provisioning), a tenant that isn't ready yet stays closed until every attachment made or ended inside a transaction has its copy in place, so it never opens with a copy that should be gone. An attach or detach that comes while the tenant is being opened waits for it to open.
+
+Deleting a tenant through its model forgets its attachments inside the transaction that deletes it, and a tenant created through its model starts with none of the attachments left under its primary key. Never give a new tenant a primary key an earlier tenant had: see [A primary key is for good](/guide/tenants#a-primary-key-is-for-good).
+
 ### Attaching in a seeder
 
 Laravel runs each `db:seed` in one transaction, so a record attached in a seeder gets its copy only once the seed commits. If your seed also writes rows that need the copies, such as a member's role or a project that points at a member, attach after the commit with `db::after_commit`. By then no transaction is open, so `attach` makes each copy before it returns:
@@ -319,7 +327,7 @@ if user.is_attached_to(&acme).await? {
 }
 ```
 
-Deleting a tenant automatically removes that tenant's membership rows from your central database. Changing a tenant's key keeps them: memberships also record the tenant's primary key, and follow the tenant to its new key.
+Deleting a tenant through its model removes that tenant's membership rows from your central database. Renaming it with [`rename`](/guide/tenants#a-primary-key-is-for-good) keeps them: those made under the key its row had follow it to its new key, before the model's `Updated` is dispatched, so a listener inside the rename's transaction finds them there. `rename` refuses a key under which attachments are recorded for the tenant's primary key, as ones a tenant removed without its model's events left. A record attached or detached in the same transaction as the rename is brought up to date under the new key once it commits. An update that changes the model's route key returns an error and carries nothing. A tenant renamed by a query, or by such an update outside a transaction, loses them until it's given its old key back and renamed, since nothing tells it from a tenant given another's primary key. `tenants:check` warns about memberships under a key their tenant doesn't have.
 
 Only one copy job runs for a given tenant and record at a time. Each holds a lock on the membership until the copy matches it, so a detach and a late update can't race to bring back a copy that was just removed.
 

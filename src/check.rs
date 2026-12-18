@@ -54,6 +54,29 @@ impl Finding {
     }
 }
 
+impl Report {
+    /// Makes pending or unreadable tenant migrations a problem rather than a warning, for
+    /// `--require-migrated`. Rows mode keeps no tenant migrations of its own to check, so it's
+    /// refused there rather than passed.
+    pub(crate) fn require_migrated(&mut self, isolation: Option<Isolation>) {
+        for finding in &mut self.findings {
+            if matches!(finding.code, "migrations-pending" | "migrations-unverified") {
+                finding.level = Level::Fail;
+            }
+        }
+        if isolation == Some(Isolation::Rows) {
+            self.findings.push(Finding::fail(
+                "migrations-unsupported",
+                None,
+                "`--require-migrated` checks each tenant's own database, and with shared tables \
+                 tenants have none: they use your central migrations. `migrate:status --database` \
+                 with your central connection's name lists them, but exits with `0` even when \
+                 some are pending",
+            ));
+        }
+    }
+}
+
 /// What `tenants:check` found, and how many tenants it looked at.
 pub(crate) struct Report {
     pub tenants: usize,
@@ -64,6 +87,14 @@ impl Tenancy {
     /// Looks over the application's tenants and their databases, and reports what's wrong.
     pub(crate) async fn check(&self) -> Report {
         let mut findings = Vec::new();
+        if !self.config.strict {
+            findings.push(Finding::warn(
+                "strict-off",
+                None,
+                "`TENANCY_STRICT` is off, so work that loses its tenant, such as a job without \
+                 `TenantAware`, runs on your central database instead of failing: turn it on",
+            ));
+        }
         let isolation = match self.isolation() {
             Ok(isolation) => isolation,
             Err(error) => {
@@ -74,6 +105,7 @@ impl Tenancy {
                 };
             }
         };
+        findings.extend(cache_findings(&laravel::config().cache, isolation));
         if isolation == Isolation::Rows {
             let checked = match db::connection(&self.central.0) {
                 Ok(central) => crate::rows::check_role(&central).await,
@@ -193,6 +225,9 @@ impl Tenancy {
             self.find_orphans(isolation, &claimed, &mut findings).await;
         }
         find_unowned_records(&tenants, &mut findings).await;
+        find_attachments_under_other_keys(&tenants, &mut findings).await;
+        find_case_blind_attachments(&mut findings).await;
+        find_reused_primary_keys(self.catalog.table, &mut findings).await;
 
         Report {
             tenants: tenants.len(),
@@ -204,6 +239,41 @@ impl Tenancy {
     /// fully migrated, and that its own role, if it has one, can't reach the central database.
     async fn check_tenant(&self, tenant: &Entry, database: &str, findings: &mut Vec<Finding>) {
         let key = tenant.key.as_str();
+        // A tenant that isn't ready yet has no work running as it, and its database is its
+        // provisioning's to build, so there's nothing to check until it's ready.
+        match crate::provisioning::readiness(self, tenant).await {
+            Ok(crate::provisioning::Readiness::Ready) => {}
+            Ok(crate::provisioning::Readiness::NeedsAdoption) => {
+                findings.push(Finding::warn(
+                    "needs-adoption",
+                    Some(key),
+                    "the tenant is set up, but not under the key or at the database its \
+                     provisioning was recorded with, so nothing runs as it: check it as it is \
+                     with `provisioning:adopt`",
+                ));
+                return;
+            }
+            Ok(crate::provisioning::Readiness::NotReady) => {
+                findings.push(Finding::warn(
+                    "not-ready",
+                    Some(key),
+                    "the tenant isn't ready, so nothing runs as it: its provisioning hasn't finished, \
+                     or it was made before provisioning was turned on and needs `provisioning:adopt`",
+                ));
+                return;
+            }
+            // No tenant whose readiness can't be read can work, so it isn't a mere warning.
+            Err(error) => {
+                findings.push(Finding::fail(
+                    "provisioning-unreadable",
+                    Some(key),
+                    format!(
+                        "whether the tenant is ready can't be read, so nothing can run as it: {error}"
+                    ),
+                ));
+                return;
+            }
+        }
         // Connecting to a SQLite file that isn't there would make it, and the check changes
         // nothing.
         if matches!(self.sqlite_file_missing(tenant, database), Ok(true)) {
@@ -224,12 +294,22 @@ impl Tenancy {
             ));
             return;
         }
-        if !matches!(self.is_built(tenant).await, Ok(true)) {
-            findings.push(Finding::warn(
+        match self.is_built(tenant).await {
+            Ok(true) => {}
+            Ok(false) => findings.push(Finding::warn(
                 "migrations-pending",
                 Some(key),
                 "the tenant's database hasn't run every tenant migration: run `tenants:migrate`",
-            ));
+            )),
+            // Kept apart from pending: running `tenants:migrate` can't fix a history that can't
+            // be read.
+            Err(error) => findings.push(Finding::warn(
+                "migrations-unverified",
+                Some(key),
+                format!(
+                    "which tenant migrations the tenant's database has run can't be read: {error}"
+                ),
+            )),
         }
         if let Err(error) = self.check_role_reach(tenant, database).await {
             findings.push(Finding::warn(
@@ -389,7 +469,11 @@ impl Tenancy {
 /// now gives them in lowercase.
 async fn find_unowned_records(tenants: &[Entry], findings: &mut Vec<Finding>) {
     let ids: BTreeSet<&str> = tenants.iter().map(|tenant| tenant.id.as_str()).collect();
-    for table in [crate::settings::TABLE, crate::sync::TABLE] {
+    for table in [
+        crate::settings::TABLE,
+        crate::sync::TABLE,
+        crate::provisioning::TABLE,
+    ] {
         let recorded = crate::scope::central(async {
             if !db::manager()
                 .default_connection()?
@@ -399,7 +483,12 @@ async fn find_unowned_records(tenants: &[Entry], findings: &mut Vec<Finding>) {
             {
                 return Ok(Vec::new());
             }
-            db::table(table).pluck::<String>("tenant_id").await
+            // From the writer, like the tenants: a replica that's behind would still have rows
+            // a tenant deleted a moment ago left.
+            db::table(table)
+                .use_write_connection()
+                .pluck::<String>("tenant_id")
+                .await
         })
         .await;
         let recorded = match recorded {
@@ -431,6 +520,241 @@ async fn find_unowned_records(tenants: &[Entry], findings: &mut Vec<Finding>) {
                 ),
             ));
         }
+    }
+}
+
+/// Warns about synced records' attachments recorded under a key their tenant doesn't have now:
+/// left by a tenant removed without its model's events, whose primary key a later tenant was
+/// given, or made before the tenant was renamed without `rename`. They reach no tenant.
+async fn find_attachments_under_other_keys(tenants: &[Entry], findings: &mut Vec<Finding>) {
+    let keys: std::collections::BTreeMap<&str, &str> = tenants
+        .iter()
+        .map(|tenant| (tenant.id.as_str(), tenant.key.as_str()))
+        .collect();
+    let recorded = crate::scope::central(async {
+        if !db::manager()
+            .default_connection()?
+            .schema()
+            .has_table(crate::sync::TABLE)
+            .await?
+        {
+            return Ok(Vec::new());
+        }
+        db::table(crate::sync::TABLE)
+            .select(["tenant_id", "tenant_key"])
+            .use_write_connection()
+            .get::<(String, String)>()
+            .await
+    })
+    .await;
+    let recorded = match recorded {
+        Ok(recorded) => recorded,
+        Err(error) => {
+            findings.push(Finding::warn(
+                "records-unreadable",
+                None,
+                format!("`{}` couldn't be read: {error}", crate::sync::TABLE),
+            ));
+            return;
+        }
+    };
+    let elsewhere: BTreeSet<&str> = recorded
+        .iter()
+        .filter(|(id, key)| keys.get(id.as_str()).is_some_and(|now| now != key))
+        .map(|(id, _)| id.as_str())
+        .collect();
+    for id in elsewhere {
+        findings.push(Finding::warn(
+            "attachments-under-another-key",
+            keys.get(id).copied(),
+            format!(
+                "`{}` has attachments under this tenant's primary key made under another key, so \
+                 they reach no one: left by a tenant removed without its model's events, or made \
+                 before this tenant was renamed without `tenant.rename(..)`. Give it its old \
+                 key back and then rename it, or delete them once you're sure they're no one's",
+                crate::sync::TABLE
+            ),
+        ));
+    }
+}
+
+/// Warns when SQLite can give a new tenant the primary key of a deleted one: a table whose
+/// `INTEGER PRIMARY KEY` isn't `AUTOINCREMENT` hands out the highest primary key again once its
+/// row is deleted. The package tells tenants apart by their primary keys.
+async fn find_reused_primary_keys(table: &'static str, findings: &mut Vec<Finding>) {
+    let reused = crate::scope::central(async {
+        let central = db::manager().default_connection()?;
+        if central.driver() != Driver::Sqlite {
+            return Ok(false);
+        }
+        let made = central
+            .query(
+                // SQLite's names ignore case: a table made as `Tenants` is the `tenants` table.
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ? COLLATE NOCASE",
+            )
+            .bind(table)
+            .use_write_connection()
+            .select()
+            .await?;
+        let Some(sql) = made
+            .first()
+            .map(|row| row.try_get::<Option<String>>(0))
+            .transpose()?
+            .flatten()
+        else {
+            return Ok(false);
+        };
+        // SQLite hands a deleted row's primary key out again only when the key is the table's
+        // rowid and isn't `AUTOINCREMENT`. A table without a rowid, or whose primary key isn't
+        // its rowid, as one declared `DESC` isn't, keeps that key in an index of its own.
+        if declares_autoincrement(&sql) {
+            return Ok(false);
+        }
+        let indexed = central
+            .query("SELECT COUNT(*) FROM pragma_index_list(?) WHERE origin = 'pk'")
+            .bind(table)
+            .use_write_connection()
+            .select()
+            .await?;
+        let indexed: i64 = indexed.first().map_or(Ok(0), |row| row.try_get(0))?;
+        if indexed > 0 {
+            return Ok(false);
+        }
+        let keys = central
+            .query("SELECT type FROM pragma_table_info(?) WHERE pk > 0")
+            .bind(table)
+            .use_write_connection()
+            .select()
+            .await?;
+        let types = keys
+            .iter()
+            .map(|row| row.try_get::<String>(0))
+            .collect::<laravel::Result<Vec<_>>>()?;
+
+        Ok::<_, laravel::Error>(
+            matches!(types.as_slice(), [only] if only.eq_ignore_ascii_case("INTEGER")),
+        )
+    })
+    .await;
+    if matches!(reused, Ok(true)) {
+        findings.push(Finding::warn(
+            "primary-keys-reused",
+            None,
+            format!(
+                "the `{table}` table's primary key isn't `AUTOINCREMENT`, so SQLite gives a new \
+                 tenant the primary key of the last tenant deleted. A tenant is told apart from the \
+                 tenants before it by its primary key: make the column `AUTOINCREMENT`, as \
+                 `table.id()` does, or use ULIDs"
+            ),
+        ));
+    }
+}
+
+/// Whether the `CREATE TABLE` statement `sql` declares a column `AUTOINCREMENT`, as a keyword:
+/// the word in a comment, a string, or a quoted name doesn't count.
+fn declares_autoincrement(sql: &str) -> bool {
+    let mut words = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '-' if chars.peek() == Some(&'-') => {
+                for c in chars.by_ref() {
+                    if c == '\n' {
+                        break;
+                    }
+                }
+                words.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut last = ' ';
+                for c in chars.by_ref() {
+                    if last == '*' && c == '/' {
+                        break;
+                    }
+                    last = c;
+                }
+                words.push(' ');
+            }
+            '\'' | '"' | '`' | '[' => {
+                let close = if c == '[' { ']' } else { c };
+                for c in chars.by_ref() {
+                    if c == close {
+                        break;
+                    }
+                }
+                words.push(' ');
+            }
+            c => words.push(c),
+        }
+    }
+
+    // A name SQLite reads without quotes can hold `$` and any character outside ASCII, so
+    // `name$AUTOINCREMENT` is one name, not the keyword.
+    words
+        .split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()))
+        .any(|word| word.eq_ignore_ascii_case("AUTOINCREMENT"))
+}
+
+/// Fails when the table of synced records' attachments compares tenants' primary keys without
+/// regard to case, as MySQL's default collation does in one made before 0.19. Then a tenant `abc`
+/// shares a key in it with a deleted tenant `AbC`, and the package can't keep both of their
+/// attachments.
+async fn find_case_blind_attachments(findings: &mut Vec<Finding>) {
+    let collations = crate::scope::central(async {
+        let central = db::manager().default_connection()?;
+        if !matches!(central.driver(), Driver::MySql | Driver::MariaDb) {
+            return Ok(Vec::new());
+        }
+        let rows = central
+            .query(
+                "SELECT CAST(column_name AS CHAR), CAST(collation_name AS CHAR) \
+                 FROM information_schema.columns \
+                 WHERE table_schema = DATABASE() AND table_name = 'tenant_resources' \
+                 AND column_name IN ('resource_id', 'tenant_id')",
+            )
+            .use_write_connection()
+            .select()
+            .await?;
+
+        rows.iter()
+            .map(|row| Ok((row.try_get::<String>(0)?, row.try_get::<Option<String>>(1)?)))
+            .collect::<laravel::Result<Vec<_>>>()
+    })
+    .await;
+    match collations {
+        Ok(collations) => {
+            let blind: Vec<&str> = collations
+                .iter()
+                .filter(|(_, collation)| !collation.as_deref().is_some_and(|c| c.ends_with("_bin")))
+                .map(|(column, _)| column.as_str())
+                .collect();
+            if !blind.is_empty() {
+                findings.push(Finding::fail(
+                    "attachments-ignore-case",
+                    None,
+                    format!(
+                        "`{}` compares {} without regard to case, so a tenant `abc` shares \
+                         attachments with a deleted tenant `AbC`: give them the `utf8mb4_bin` \
+                         collation (see the upgrade guide)",
+                        crate::sync::TABLE,
+                        blind
+                            .iter()
+                            .map(|column| format!("`{column}`"))
+                            .collect::<Vec<_>>()
+                            .join(" and ")
+                    ),
+                ));
+            }
+        }
+        Err(error) => findings.push(Finding::warn(
+            "records-unreadable",
+            None,
+            format!(
+                "`{}`'s collation couldn't be read: {error}",
+                crate::sync::TABLE
+            ),
+        )),
     }
 }
 
@@ -501,6 +825,210 @@ fn scrub_query(query: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("&")
+}
+
+/// What `tenants:check` says about the default cache store: whether every tenant shares its
+/// keys, as a Redis, memory or custom store does, and a database store does in rows isolation or
+/// when it's pinned to one connection or schema. A failover store is looked at through each store
+/// it uses, and its locks through its first store, the only one Laravel keeps locks in.
+pub(crate) fn cache_findings(
+    cache: &laravel::config::cache::Cache,
+    isolation: Isolation,
+) -> Vec<Finding> {
+    let mut walk = CacheWalk {
+        cache,
+        isolation,
+        findings: Vec::new(),
+        seen: BTreeSet::new(),
+        apart_before: false,
+    };
+    walk.store(&cache.default, None, true);
+
+    walk.findings
+}
+
+/// The walk `cache_findings` takes through the cache stores.
+struct CacheWalk<'a> {
+    cache: &'a laravel::config::cache::Cache,
+    isolation: Isolation,
+    findings: Vec<Finding>,
+    seen: BTreeSet<String>,
+    /// Whether a store an earlier failover member tried first keeps each tenant apart.
+    apart_before: bool,
+}
+
+impl CacheWalk<'_> {
+    /// Looks at the store `name`, which the failover store `through` leads to, if it isn't the
+    /// default store itself. `locks` says whether it's the store that holds the default store's
+    /// locks.
+    fn store(&mut self, name: &str, through: Option<&str>, locks: bool) {
+        use laravel::config::cache::StoreConfig;
+
+        if !self.seen.insert(name.to_owned()) {
+            return;
+        }
+        let Some(store) = self.cache.stores.get(name) else {
+            return;
+        };
+        let which = match through {
+            None => format!("the default cache store `{name}`"),
+            Some(failover) => format!("the cache store `{name}`, which `{failover}` fails over to"),
+        };
+        let shared = match store {
+            StoreConfig::Discard => false,
+            StoreConfig::Failover(failover) => {
+                for (index, member) in failover.stores.iter().enumerate() {
+                    self.store(member, Some(name), locks && index == 0);
+                }
+                return;
+            }
+            StoreConfig::Database(_) if self.isolation == Isolation::Rows => true,
+            StoreConfig::Database(database) => {
+                self.database(name, &which, database, locks);
+                false
+            }
+            _ => true,
+        };
+        if !shared {
+            return;
+        }
+        // Laravel keeps unique-job locks in the store that holds locks, and its password reset
+        // tokens and login throttles with the values.
+        let built_ins = if locks {
+            "Laravel's own password reset tokens, login throttles and unique-job locks are kept \
+             there too, under keys that don't name the tenant"
+        } else {
+            "Laravel's own password reset tokens and login throttles are kept there too, under \
+             keys that don't name the tenant"
+        };
+        let (code, message) = if through.is_some() && self.apart_before {
+            (
+                "cache-failover-shared",
+                format!(
+                    "{which} keeps one set of keys for every tenant, so values written while the \
+                     stores before it are down are shared between tenants: prefix your keys with \
+                     `tenancy::cache::key`, or fail over to another database store. {built_ins}"
+                ),
+            )
+        } else {
+            (
+                "cache-shared",
+                format!(
+                    "{which} ({}) keeps one set of keys for every tenant: prefix your keys with \
+                     `tenancy::cache::key`. {built_ins}",
+                    store.driver()
+                ),
+            )
+        };
+        self.findings.push(Finding::warn(code, None, message));
+    }
+
+    /// Looks at a database store in database or schema isolation, where it's each tenant's own
+    /// unless a connection, or in schema isolation a table's schema, pins it in one place.
+    fn database(
+        &mut self,
+        name: &str,
+        which: &str,
+        database: &laravel::config::cache::DatabaseStore,
+        locks: bool,
+    ) {
+        // Laravel reads the `DB_CACHE_*` variables for its `database` store only. A store the
+        // application defines, or one it sets up again under that name, is set up in code.
+        let built_in = name == "database";
+        // A table named with its schema is that schema's, whatever the search path.
+        let in_one_schema =
+            |table: &str| self.isolation == Isolation::Schema && table.contains('.');
+        // Every place the entries are pinned, and what to change for each, so following the
+        // advice leaves no second warning behind.
+        let mut pinned = Vec::new();
+        let mut fixes = Vec::new();
+        if let Some(connection) = &database.connection {
+            pinned.push(format!("on the connection `{connection}`"));
+            fixes.push(if built_in {
+                format!(
+                    "unset `DB_CACHE_CONNECTION`, or remove `.connection(\"{connection}\")` if you \
+                     set the store up in code"
+                )
+            } else {
+                format!("remove `.connection(\"{connection}\")` from the `{name}` store")
+            });
+        }
+        if in_one_schema(&database.table) {
+            pinned.push(format!(
+                "in the table `{}`, which names its schema",
+                database.table
+            ));
+            fixes.push(if built_in {
+                "set `DB_CACHE_TABLE` to a name without a schema, or give the store such a \
+                 `.table(..)` if you set it up in code"
+                    .to_owned()
+            } else {
+                format!("give the `{name}` store a `.table(..)` without a schema")
+            });
+        }
+        if !pinned.is_empty() {
+            // Locks follow the store's connection unless they have one of their own, and unique
+            // jobs need theirs kept centrally, as the queues guide says.
+            let locks_follow = match &database.connection {
+                Some(connection) if locks && database.lock_connection.is_none() => format!(
+                    " Its locks are kept there too: once it's removed, keep unique jobs' locks \
+                     there with {}",
+                    if built_in {
+                        format!(
+                            "`DB_CACHE_LOCK_CONNECTION={connection}`, or \
+                             `.lock_connection(\"{connection}\")` in code"
+                        )
+                    } else {
+                        format!("`.lock_connection(\"{connection}\")`")
+                    }
+                ),
+                _ => String::new(),
+            };
+            self.findings.push(Finding::warn(
+                "cache-pinned",
+                None,
+                format!(
+                    "{which} keeps every tenant's entries {}: {}, so each tenant's cache stays \
+                     in its own database or schema.{locks_follow}",
+                    pinned.join(" and "),
+                    fixes.join(", and ")
+                ),
+            ));
+        }
+        if locks {
+            if let Some(connection) = &database.lock_connection {
+                self.findings.push(Finding::warn(
+                    "cache-locks-pinned",
+                    None,
+                    format!(
+                        "{which} keeps every tenant's cache locks on the connection \
+                         `{connection}`, under one set of names: name your locks with \
+                         `tenancy::cache::key`, and put the tenant in each unique job's \
+                         `unique_id` the same way"
+                    ),
+                ));
+            } else if database.connection.is_none() && in_one_schema(&database.lock_table) {
+                self.findings.push(Finding::warn(
+                    "cache-locks-pinned",
+                    None,
+                    format!(
+                        "{which} keeps every tenant's cache locks in the table `{}`, which names \
+                         its schema, under one set of names: name your locks with \
+                         `tenancy::cache::key`, and put the tenant in each unique job's \
+                         `unique_id` the same way. Naming the schema doesn't pick a connection, \
+                         so keep unique jobs' locks on your central connection with {}",
+                        database.lock_table,
+                        if name == "database" {
+                            "`DB_CACHE_LOCK_CONNECTION`, or `.lock_connection(..)` in code"
+                        } else {
+                            "`.lock_connection(..)`"
+                        }
+                    ),
+                ));
+            }
+        }
+        self.apart_before |= database.connection.is_none() && !in_one_schema(&database.table);
+    }
 }
 
 #[cfg(test)]

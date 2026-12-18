@@ -29,7 +29,7 @@ use tenancy::{Database, HasPending, MaintenanceMode, Synced, TenancyServiceProvi
 laravel::db::migrations!(fn tenant_migrations = "tests/database/migrations/tenant");
 laravel::db::migrations!(fn central_migrations = "tests/database/migrations");
 
-#[model(connection = "central", route_key = "slug")]
+#[model(connection = "central", route_key = "slug", hooks)]
 pub struct Tenant {
     pub id: i64,
     pub slug: String,
@@ -40,6 +40,32 @@ pub struct Tenant {
     pub updated_at: Timestamp,
     #[has_many]
     pub domains: HasMany<Domain>,
+}
+
+/// A new key starting `refused-` is refused, one starting `undone-` is put back (and one starting
+/// `undone-reviewed-` also names the tenant `Reviewed`), and one starting `hooked-` gets `-final`
+/// added, so tests can see how a rename treats the model's own hook.
+impl Hooks for Tenant {
+    async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        if !changes.has(Tenant::slug) {
+            return Ok(());
+        }
+        if self.slug.starts_with("refused-") {
+            return Err(laravel::Error::msg("the model refused the key"));
+        }
+        if self.slug.starts_with("undone-") {
+            // One that's reviewed is saved with another change all the same.
+            if self.slug.starts_with("undone-reviewed-") {
+                self.name = "Reviewed".to_owned();
+            }
+            self.slug = changes.old(Tenant::slug).clone();
+        }
+        if self.slug.starts_with("hooked-") && !self.slug.ends_with("-final") {
+            self.slug.push_str("-final");
+        }
+
+        Ok(())
+    }
 }
 
 /// A domain of a tenant's own, kept in the central database beside it.
@@ -136,8 +162,14 @@ impl MaintenanceMode for Tenant {
         update!(self { name: "Down" }).await
     }
 
+    // With a query, as an application may write it: the value it's called on is left as it was.
     async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
-        update!(self { name: "Up" }).await
+        Tenant::query()
+            .filter(Tenant::id.eq(self.id))
+            .update()
+            .name("Up")
+            .await
+            .map(drop)
     }
 }
 
@@ -164,6 +196,7 @@ impl HasPending for Tenant {
     async fn only_pending() -> laravel::Result<Vec<Self>> {
         Tenant::query()
             .filter(Tenant::name.eq("Pending"))
+            .use_write_connection()
             .get()
             .await
     }
@@ -477,12 +510,28 @@ pub async fn projects_watch() -> laravel::Result<()> {
     Ok(())
 }
 
+/// The test tenant migrations, for a test that adds to them.
+pub fn test_tenant_migrations() -> laravel::db::Migrations {
+    tenant_migrations()
+}
+
 /// The package's provider with the test tenant migrations, and nothing synced.
 pub fn bare_provider() -> TenancyServiceProvider<Tenant> {
     TenancyServiceProvider::<Tenant>::new()
         .maintenance_mode()
         .pending_tenants()
         .migrations(tenant_migrations())
+}
+
+/// The package's provider with the test tenant migrations, synced accounts, settings and closing
+/// tenants, and no pending tenants, which provisioning can't be turned on with. Add `.provision_with::<..>()`.
+pub fn provisioning_provider() -> TenancyServiceProvider<Tenant> {
+    TenancyServiceProvider::<Tenant>::new()
+        .maintenance_mode()
+        .migrations(tenant_migrations())
+        .sync::<Account>()
+        .settings()
+        .closing_tenants(Tenant::closes_at)
 }
 
 /// As [`configure`], with the package's provider set up another way.
@@ -503,6 +552,17 @@ pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> Applicat
                     route
                         .get("/signed", signed_by_header)
                         .middleware(laravel::http::middleware::ValidateSignature);
+                    route
+                        .get("/anywhere/signed", signed_anywhere_by_header)
+                        .middleware(laravel::http::middleware::ValidateSignature);
+                    route
+                        .prefix("/{tenant}")
+                        .middleware(IdentifyTenantByPath)
+                        .group(|route| {
+                            route
+                                .get("/signed", signed_api_by_path)
+                                .middleware(laravel::http::middleware::ValidateSignature);
+                        });
                 })
                 // In neither group, as a package's routes or a metrics endpoint might be.
                 .routes(|route: &mut Router| {
@@ -544,6 +604,10 @@ fn routes(route: &mut Router) {
     // A route for central and tenants alike, behind a signature.
     route
         .get("/anywhere/signed", signed_anywhere)
+        .middleware(laravel::http::middleware::ValidateSignature);
+    // A route with a `{tenant}` parameter that doesn't identify the tenant by it.
+    route
+        .get("/lookalike/{tenant}/signed", signed_anywhere_lookalike)
         .middleware(laravel::http::middleware::ValidateSignature);
     // A route whose own parameter would take a signed URL's tenant into its path.
     route
@@ -647,6 +711,8 @@ fn routes(route: &mut Router) {
         route
             .get("/signed/{project}", signed_project)
             .middleware(laravel::http::middleware::ValidateSignature);
+        // Signs a link during a request to the tenant's own domain.
+        route.get("/sign/{project}", sign_project);
         route.post("/finish", async || -> laravel::Result<&'static str> {
             // Once the request is done, records which tenant the callback ran as, in whichever
             // database it reaches.
@@ -675,6 +741,9 @@ fn routes(route: &mut Router) {
             route.get("/dashboard", async || tenancy::key().unwrap_or_default());
             route
                 .get("/signed", signed_by_path)
+                .middleware(laravel::http::middleware::ValidateSignature);
+            route
+                .get("/signed/recall", signed_recall_by_path)
                 .middleware(laravel::http::middleware::ValidateSignature);
             route.get("/assets/{*path}", tenancy::storage::asset);
         });
@@ -744,19 +813,61 @@ pub async fn signed_project(Params(project): Params<String>) -> String {
     format!("{project} for {:?}", tenancy::key())
 }
 
+/// A link to [`signed_project`], signed for the tenant the request is to.
+pub async fn sign_project(Params(project): Params<String>) -> laravel::Result<String> {
+    tenancy::url::signed_route(signed_project, [("project", project)])
+}
+
+/// How many times [`signed_loose`] was entered.
+pub static SIGNED_LOOSE: AtomicU32 = AtomicU32::new(0);
+
+/// A catch-all route in neither group that doesn't identify a tenant, for a test to add.
+pub async fn signed_loose() -> &'static str {
+    SIGNED_LOOSE.fetch_add(1, Ordering::SeqCst);
+    "loose"
+}
+
+/// A path-identified tenant route behind a signature, that reads the session's secret.
+pub async fn signed_recall_by_path(session: Session) -> String {
+    format!(
+        "{} for {:?}",
+        session.get::<String>("secret").unwrap_or_default(),
+        tenancy::key()
+    )
+}
+
+/// A path-identified `api` route behind a signature.
+pub async fn signed_api_by_path() -> String {
+    format!("for {:?}", tenancy::key())
+}
+
 /// A path-identified tenant route behind a signature.
 pub async fn signed_by_path() -> String {
     format!("for {:?}", tenancy::key())
 }
 
+/// How many times [`signed_anywhere`] was entered, counted before anything that could fail, so a
+/// handler that runs at all is seen even when it can reach no database.
+pub static SIGNED_ENTERED: AtomicU32 = AtomicU32::new(0);
+/// How many times [`signed_anywhere`] found a tenant's or central's secret.
+pub static SIGNED_READS: AtomicU32 = AtomicU32::new(0);
+
 /// A route behind a signature that runs as whichever tenant it's asked of, or centrally, and
-/// lists the projects it finds there.
+/// lists the projects it finds there. Only `a_tenants_signed_link_never_runs_centrally` requests
+/// it and the other counted routes, so their counts are its own.
 pub async fn signed_anywhere() -> laravel::Result<String> {
-    Ok(format!(
-        "{:?}: {}",
-        tenancy::key(),
-        names().await?.join(",")
-    ))
+    SIGNED_ENTERED.fetch_add(1, Ordering::SeqCst);
+    let data = names().await?;
+    if data.iter().any(|name| name.ends_with(" secret")) {
+        SIGNED_READS.fetch_add(1, Ordering::SeqCst);
+        create!(Project { name: "handler" }).await?;
+        laravel::context::on_finish(async || {
+            create!(Project { name: "finished" }).await?;
+            Ok(())
+        });
+        RecordTenant.dispatch().await?;
+    }
+    Ok(format!("for {:?}: {}", tenancy::key(), data.join(",")))
 }
 
 /// [`signed_anywhere`], on a route in neither group.
@@ -764,14 +875,29 @@ pub async fn signed_anywhere_ungrouped() -> laravel::Result<String> {
     signed_anywhere().await
 }
 
-/// See [`signed_anywhere`].
-pub async fn signed_claiming() -> laravel::Result<String> {
+/// [`signed_anywhere`], on a `web` route with a `{tenant}` parameter and no
+/// `IdentifyTenantByPath`.
+pub async fn signed_anywhere_lookalike() -> laravel::Result<String> {
     signed_anywhere().await
 }
 
-/// An `api` route behind a signature, whose tenant a header names.
-pub async fn signed_by_header() -> String {
+/// [`signed_anywhere`], on an `api` route whose tenant a header names.
+pub async fn signed_anywhere_by_header() -> laravel::Result<String> {
+    signed_anywhere().await
+}
+
+/// A route whose own `{_tenant}` parameter would take a signed URL's tenant into its path.
+pub async fn signed_claiming() -> String {
     format!("for {:?}", tenancy::key())
+}
+
+/// An `api` route behind a signature, whose tenant a header names.
+pub async fn signed_by_header() -> laravel::Result<String> {
+    Ok(format!(
+        "for {:?}: {}",
+        tenancy::key(),
+        names().await?.join(",")
+    ))
 }
 
 async fn whoami() -> laravel::Result<String> {
@@ -899,4 +1025,47 @@ pub async fn tenant(slug: &str) -> laravel::Result<Tenant> {
     tenant.create_database().await?;
 
     Ok(tenant)
+}
+
+/// A replica of the central database that has fallen behind, for SQLite runs: `builder` with the
+/// central connection's reads sent to a file of its own. Call [`Replica::fall_behind`] once the
+/// central tables are migrated, and the replica keeps every table and none of the rows saved
+/// after it.
+pub struct Replica {
+    path: std::path::PathBuf,
+}
+
+impl Replica {
+    /// `builder` reading from a new replica, with the replica.
+    pub fn of(builder: ApplicationBuilder) -> (ApplicationBuilder, Self) {
+        let directory = tempfile::tempdir().expect("a temporary directory").keep();
+        let path = directory.join("replica.sqlite");
+        let reads = format!("sqlite://{}?mode=rwc", path.display());
+        let builder = builder.with_config(move |config, _| {
+            let central = config
+                .database
+                .connections
+                .get_mut("central")
+                .expect("the central connection");
+            central.read = Some(laravel::config::database::Endpoint::new(reads.clone()));
+            central.sticky = false;
+        });
+
+        (builder, Self { path })
+    }
+
+    /// Copies the central database to the replica as it is now. Nothing saved after this
+    /// reaches the replica.
+    pub async fn fall_behind(&self) -> laravel::Result<()> {
+        let path = self.path.display().to_string();
+        tenancy::central(async move {
+            laravel::db::manager()
+                .default_connection()?
+                .query(laravel::db::AssertSqlSafe(format!("VACUUM INTO '{path}'")))
+                .statement()
+                .await
+                .map(drop)
+        })
+        .await
+    }
 }

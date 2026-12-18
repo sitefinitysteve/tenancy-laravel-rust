@@ -5,6 +5,7 @@ mod common;
 use common::{Tenant, tenant};
 use laravel::db;
 use laravel::model::create;
+use tenancy::Synced as _;
 use tenancy::testing::prelude::*;
 
 fn mode() -> String {
@@ -13,7 +14,15 @@ fn mode() -> String {
 
 /// The findings `tenants:check --json` prints, as `(level, code, tenant)`.
 async fn findings(app: &Application) -> (bool, Vec<(String, String, Option<String>)>) {
-    let output = app.command("tenants:check --json").await;
+    findings_of(app, "tenants:check --json").await
+}
+
+/// The findings `command`, a `tenants:check --json` with options, prints.
+async fn findings_of(
+    app: &Application,
+    command: &str,
+) -> (bool, Vec<(String, String, Option<String>)>) {
+    let output = app.command(command).await;
     let json: serde_json::Value =
         serde_json::from_str(output.output()).expect("tenants:check prints JSON");
     let found = json["findings"]
@@ -56,15 +65,36 @@ async fn healthy_tenants_pass_the_check(app: Application) -> laravel::Result<()>
     let (ok, found) = findings(&app).await;
     assert!(ok);
     // On PostgreSQL every role may connect to a database unless that's revoked, which is only
-    // a warning.
+    // a warning. So is leaving strict mode off, as this application does, and caching in the
+    // memory store, which every tenant shares.
     assert!(
-        found
-            .iter()
-            .all(|(level, code, _)| level == "warn" && code == "role-reaches-central"),
+        found.iter().all(|(level, code, _)| level == "warn"
+            && (code == "role-reaches-central" || code == "strict-off" || code == "cache-shared")),
         "{found:?}"
     );
+    assert!(has(&found, "warn", "strict-off", None), "{found:?}");
 
     Ok(())
+}
+
+#[laravel::test]
+async fn strict_mode_isnt_warned_about() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_STRICT", "true")]);
+
+    app.scope(async || {
+        app.command("migrate --database central --force")
+            .await
+            .assert_successful();
+        let (ok, found) = findings(&app).await;
+        assert!(ok, "{found:?}");
+        assert!(
+            found.iter().all(|(_, code, _)| code != "strict-off"),
+            "{found:?}"
+        );
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = common::create)]
@@ -226,4 +256,518 @@ async fn settings_no_tenant_owns_are_warned_about(app: Application) -> laravel::
     assert!(has(&found, "warn", "records-unowned", None), "{found:?}");
 
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn attachments_made_under_another_key_are_warned_about(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    // Under `acme`'s primary key, made under a key it doesn't have, as a tenant removed without
+    // its model's events leaves for a later tenant given its primary key.
+    tenancy::central(async {
+        db::table("tenant_resources")
+            .insert(db::values! {
+                resource: "accounts",
+                resource_id: "1",
+                tenant_id: acme.id.to_string(),
+                tenant_key: "former",
+            })
+            .await
+    })
+    .await?;
+
+    let (ok, found) = findings(&app).await;
+    // They reach no tenant: it's only a warning.
+    assert!(ok, "{found:?}");
+    assert!(
+        has(
+            &found,
+            "warn",
+            "attachments-under-another-key",
+            Some("acme")
+        ),
+        "{found:?}"
+    );
+
+    Ok(())
+}
+
+/// Runs only on SQLite.
+#[laravel::test(app = common::create)]
+async fn a_sqlite_tenants_table_that_reuses_primary_keys_is_warned_about(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let (_, found) = findings(&app).await;
+    // `table.id()` makes the column `AUTOINCREMENT`.
+    assert!(
+        !has(&found, "warn", "primary-keys-reused", None),
+        "{found:?}"
+    );
+
+    // Made by hand without it, however the column is written, SQLite gives a new tenant the last
+    // deleted tenant's primary key.
+    for (key, reused) in [
+        ("id INTEGER PRIMARY KEY", true),
+        ("id integer not null primary key", true),
+        ("id INTEGER, PRIMARY KEY (id)", true),
+        ("id BIGINT PRIMARY KEY", false),
+        ("id INTEGER PRIMARY KEY AUTOINCREMENT", false),
+        ("id INTEGER PRIMARY KEY /* AUTOINCREMENT later */", true),
+        ("id INTEGER PRIMARY KEY DESC", false),
+        ("id INTEGER PRIMARY KEY, \"AUTOINCREMENT\" TEXT", true),
+        // One name each, which SQLite reads without quotes.
+        ("id INTEGER PRIMARY KEY, name$AUTOINCREMENT TEXT", true),
+        ("id INTEGER PRIMARY KEY, éAUTOINCREMENT TEXT", true),
+    ] {
+        replace_tenants_table(key, "tenants").await?;
+        let (_, found) = findings(&app).await;
+        assert_eq!(
+            has(&found, "warn", "primary-keys-reused", None),
+            reused,
+            "{key}: {found:?}"
+        );
+    }
+
+    // Made with a name in another case, it's still the tenants table.
+    replace_tenants_table("id INTEGER PRIMARY KEY", "Tenants").await?;
+    let (_, found) = findings(&app).await;
+    assert!(
+        has(&found, "warn", "primary-keys-reused", None),
+        "{found:?}"
+    );
+
+    Ok(())
+}
+
+/// Makes the tenants table again by hand, with its primary key declared as `key`, and named
+/// `name`.
+async fn replace_tenants_table(key: &str, name: &str) -> laravel::Result<()> {
+    tenancy::central(async {
+        let central = db::manager().default_connection()?;
+        for sql in [
+            format!(
+                "CREATE TABLE tenants_plain (slug TEXT NOT NULL UNIQUE, name TEXT NOT NULL, \
+                 database TEXT, closes_at TEXT, created_at TEXT, updated_at TEXT, {key})"
+            ),
+            "INSERT INTO tenants_plain (id, slug, name, database, closes_at, created_at, \
+             updated_at) SELECT id, slug, name, database, closes_at, created_at, updated_at \
+             FROM tenants"
+                .to_owned(),
+            "DROP TABLE tenants".to_owned(),
+            format!("ALTER TABLE tenants_plain RENAME TO {name}"),
+        ] {
+            central.query(db::AssertSqlSafe(sql)).statement().await?;
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// The codes of the cache findings `tenants:check` reports with `env`.
+async fn cache_codes<const N: usize>(
+    env: [(&'static str, &'static str); N],
+) -> laravel::Result<Vec<String>> {
+    Ok(cache_findings(common::configure().with_envs(env))
+        .await?
+        .into_iter()
+        .map(|(code, _)| code)
+        .collect())
+}
+
+/// The cache warnings `tenants:check` gives the application, as `(code, message)`.
+async fn cache_findings(
+    builder: laravel::foundation::ApplicationBuilder,
+) -> laravel::Result<Vec<(String, String)>> {
+    let app = common::create_from(builder);
+    app.scope(async || {
+        app.command("migrate --database central --force")
+            .await
+            .assert_successful();
+        let output = app.command("tenants:check --json").await;
+        let json: serde_json::Value =
+            serde_json::from_str(output.output()).expect("tenants:check prints JSON");
+        // Only warnings: a shared cache is the application's to key, as the docs say.
+        assert_eq!(json["ok"], true, "{json}");
+
+        Ok(json["findings"]
+            .as_array()
+            .expect("a list of findings")
+            .iter()
+            .filter(|finding| finding["level"] == "warn")
+            .filter_map(|finding| {
+                let code = finding["code"].as_str()?;
+                code.starts_with("cache-").then(|| {
+                    (
+                        code.to_owned(),
+                        finding["message"].as_str().unwrap_or_default().to_owned(),
+                    )
+                })
+            })
+            .collect())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_cache_store_every_tenant_shares_is_warned_about() -> laravel::Result<()> {
+    assert_eq!(
+        cache_codes([("CACHE_STORE", "memory")]).await?,
+        ["cache-shared"]
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_database_cache_store_is_warned_about_only_where_tenants_share_it() -> laravel::Result<()>
+{
+    let codes = cache_codes([("CACHE_STORE", "database")]).await?;
+    if mode() == "rows" {
+        // Every tenant's cache is in the one central table.
+        assert_eq!(codes, ["cache-shared"]);
+    } else {
+        assert!(codes.is_empty(), "{codes:?}");
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_database_cache_store_pinned_to_one_connection_is_warned_about() -> laravel::Result<()> {
+    let codes = cache_codes([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_CONNECTION", "central"),
+        ("DB_CACHE_LOCK_CONNECTION", "central"),
+    ])
+    .await?;
+    if mode() == "rows" {
+        assert_eq!(codes, ["cache-shared"]);
+    } else {
+        assert_eq!(codes, ["cache-pinned", "cache-locks-pinned"]);
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_cache_that_fails_over_to_a_shared_store_is_warned_about() -> laravel::Result<()> {
+    // Laravel's `failover` store tries `database`, then `memory`.
+    let codes = cache_codes([("CACHE_STORE", "failover")]).await?;
+    if mode() == "rows" {
+        assert_eq!(codes, ["cache-shared", "cache-shared"]);
+    } else {
+        assert_eq!(codes, ["cache-failover-shared"]);
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_failover_caches_locks_are_warned_about_only_in_its_first_store() -> laravel::Result<()> {
+    if mode() == "rows" {
+        return Ok(());
+    }
+    // Laravel's `failover` store tries `database`, then `memory`, and keeps every lock in
+    // `database`.
+    let found = cache_findings(common::configure().with_envs([
+        ("CACHE_STORE", "failover"),
+        ("DB_CACHE_LOCK_CONNECTION", "central"),
+    ]))
+    .await?;
+    let codes: Vec<&str> = found.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["cache-locks-pinned", "cache-failover-shared"]);
+    assert!(!found[1].1.contains("unique-job"), "{}", found[1].1);
+
+    // With memory first, the locks are in memory, and the database store's lock connection
+    // holds none.
+    let builder = common::configure()
+        .with_envs([
+            ("CACHE_STORE", "resilient"),
+            ("DB_CACHE_LOCK_CONNECTION", "central"),
+        ])
+        .with_config(|config, _| {
+            config.cache.add_store(
+                "resilient",
+                laravel::config::cache::StoreConfig::failover(["memory", "database"]),
+            );
+        });
+    let found = cache_findings(builder).await?;
+    let codes: Vec<&str> = found.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["cache-shared"]);
+    assert!(found[0].1.contains("unique-job locks"), "{}", found[0].1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn unpinning_a_cache_store_says_where_unique_jobs_keep_their_locks() -> laravel::Result<()> {
+    if mode() == "rows" {
+        return Ok(());
+    }
+    let found = cache_findings(common::configure().with_envs([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_CONNECTION", "central"),
+    ]))
+    .await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "cache-pinned");
+    assert!(
+        found[0].1.contains("DB_CACHE_LOCK_CONNECTION"),
+        "{}",
+        found[0].1
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_cache_store_you_define_is_told_how_to_change_it_in_code() -> laravel::Result<()> {
+    if mode() == "rows" {
+        return Ok(());
+    }
+    let builder = common::configure()
+        .with_env("CACHE_STORE", "reports")
+        .with_config(|config, _| {
+            config.cache.add_store(
+                "reports",
+                laravel::config::cache::DatabaseStore::new().connection("central"),
+            );
+        });
+    let found = cache_findings(builder).await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "cache-pinned");
+    // Laravel reads `DB_CACHE_*` for its own `database` store only.
+    assert!(
+        found[0].1.contains(r#"`.connection("central")`"#),
+        "{}",
+        found[0].1
+    );
+    assert!(
+        found[0].1.contains(r#"`.lock_connection("central")`"#),
+        "{}",
+        found[0].1
+    );
+    assert!(!found[0].1.contains("DB_CACHE"), "{}", found[0].1);
+
+    // Laravel's own `database` store set up again in code may have been changed either way.
+    let builder = common::configure()
+        .with_env("CACHE_STORE", "database")
+        .with_config(|config, _| {
+            config.cache.add_store(
+                "database",
+                laravel::config::cache::DatabaseStore::new().connection("central"),
+            );
+        });
+    let found = cache_findings(builder).await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1.contains("DB_CACHE_CONNECTION"), "{}", found[0].1);
+    assert!(
+        found[0].1.contains(r#"`.connection("central")`"#),
+        "{}",
+        found[0].1
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_cache_table_named_with_its_schema_is_warned_about() -> laravel::Result<()> {
+    if mode() != "schema" {
+        return Ok(());
+    }
+    let codes = cache_codes([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_TABLE", "shared.cache"),
+    ])
+    .await?;
+    assert_eq!(codes, ["cache-pinned"]);
+    let found = cache_findings(common::configure().with_envs([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_LOCK_TABLE", "shared.cache_locks"),
+    ]))
+    .await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].0, "cache-locks-pinned");
+    // The schema picks no connection, which unique jobs' locks need.
+    assert!(
+        found[0].1.contains("DB_CACHE_LOCK_CONNECTION"),
+        "{}",
+        found[0].1
+    );
+    // Pinned by both, the warning names both changes.
+    let found = cache_findings(common::configure().with_envs([
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_CONNECTION", "central"),
+        ("DB_CACHE_TABLE", "shared.cache"),
+    ]))
+    .await?;
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].1.contains("DB_CACHE_CONNECTION"), "{}", found[0].1);
+    assert!(found[0].1.contains("DB_CACHE_TABLE"), "{}", found[0].1);
+    // Without a schema, each tenant's table is in its own.
+    let codes = cache_codes([("CACHE_STORE", "database"), ("DB_CACHE_TABLE", "cache")]).await?;
+    assert!(codes.is_empty(), "{codes:?}");
+
+    Ok(())
+}
+
+/// Runs `sql` on the tenant's database.
+async fn on_tenant(tenant: &Tenant, sql: &'static str) -> laravel::Result<()> {
+    tenant
+        .run(async {
+            db::manager()
+                .default_connection()?
+                .query(sql)
+                .statement()
+                .await
+                .map(drop)
+        })
+        .await
+}
+
+#[laravel::test(app = common::create)]
+async fn requiring_migrations_fails_the_check_for_a_tenant_with_one_pending(
+    app: Application,
+) -> laravel::Result<()> {
+    if mode() == "rows" {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    tenant("globex").await?;
+    app.command("tenants:check --require-migrated")
+        .await
+        .assert_successful();
+
+    let acme = tenant("acme").await?;
+    on_tenant(
+        &acme,
+        "DELETE FROM migrations WHERE migration LIKE '%projects%'",
+    )
+    .await?;
+
+    // Without the option it's a warning, as before.
+    let (ok, found) = findings(&app).await;
+    assert!(ok, "{found:?}");
+    assert!(
+        has(&found, "warn", "migrations-pending", Some("acme")),
+        "{found:?}"
+    );
+    // With it, the check fails for that tenant alone, and other warnings stay warnings.
+    let (ok, found) = findings_of(&app, "tenants:check --require-migrated --json").await;
+    assert!(!ok, "{found:?}");
+    assert!(
+        has(&found, "fail", "migrations-pending", Some("acme")),
+        "{found:?}"
+    );
+    assert!(
+        !found
+            .iter()
+            .any(|(_, _, tenant)| tenant.as_deref() == Some("globex")),
+        "{found:?}"
+    );
+    assert!(has(&found, "warn", "strict-off", None), "{found:?}");
+    assert!(
+        found
+            .iter()
+            .all(|(level, code, _)| level == "warn" || code == "migrations-pending"),
+        "{found:?}"
+    );
+    app.command("tenants:check --require-migrated")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("migrations-pending");
+
+    // The check changed nothing: the migration is still pending.
+    let (_, found) = findings(&app).await;
+    assert!(
+        has(&found, "warn", "migrations-pending", Some("acme")),
+        "{found:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_migration_history_that_cant_be_read_is_told_apart_from_a_pending_one(
+    app: Application,
+) -> laravel::Result<()> {
+    if mode() == "rows" {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    on_tenant(
+        &acme,
+        "ALTER TABLE migrations RENAME COLUMN migration TO name",
+    )
+    .await?;
+
+    let (ok, found) = findings(&app).await;
+    assert!(ok, "{found:?}");
+    assert!(
+        has(&found, "warn", "migrations-unverified", Some("acme")),
+        "{found:?}"
+    );
+    assert!(
+        !has(&found, "warn", "migrations-pending", Some("acme")),
+        "{found:?}"
+    );
+    let (ok, found) = findings_of(&app, "tenants:check --require-migrated --json").await;
+    assert!(!ok, "{found:?}");
+    assert!(
+        has(&found, "fail", "migrations-unverified", Some("acme")),
+        "{found:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_check_reads_its_records_from_the_writer_when_a_replica_is_behind()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with SQLite files for the replica. The lookups are the same on every server.
+        return Ok(());
+    }
+    let (builder, replica) = common::Replica::of(common::configure());
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let ada = create!(common::Account {
+            name: "Ada",
+            email: "ada@example.com",
+            plan: "free",
+        })
+        .await?;
+        ada.attach(&acme).await?;
+        globex.settings().put("plan", "pro").await?;
+        replica.fall_behind().await?;
+
+        // Both succeed on the writer; the replica still has the attachment under the old key
+        // and the deleted tenant's setting.
+        acme.rename("acme-corp").await?;
+        globex.drop_database().await?;
+        globex.delete().await?;
+
+        let (_, found) = findings(&app).await;
+        let codes: Vec<&str> = found.iter().map(|(_, code, _)| code.as_str()).collect();
+        assert!(
+            !codes.contains(&"attachments-under-another-key"),
+            "{found:?}"
+        );
+        assert!(!codes.contains(&"records-unowned"), "{found:?}");
+
+        Ok(())
+    })
+    .await
 }

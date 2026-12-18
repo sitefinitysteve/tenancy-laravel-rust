@@ -114,7 +114,7 @@ impl<T: Tenantable, S: Send + Sync> FromRequestParts<S> for TenantChannel<T> {
         let tenant = T::current().await?.ok_or_else(|| laravel::abort(403))?;
         let id = crate::framework::key_text(&tenant);
         // A primary key the channel helpers refuse names no channel of the tenant's.
-        if !scope::nameable(&id) || segment(&tenant.tenant_key(), &id) != named {
+        if !scope::nameable(&id) || segment(&tenant.tenant_key(), &scope::name_id(&id)) != named {
             return Err(laravel::abort(403));
         }
 

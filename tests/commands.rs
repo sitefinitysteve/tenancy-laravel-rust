@@ -5,6 +5,9 @@ use laravel::model::{create, update};
 use tenancy::HasPending as _;
 use tenancy::testing::prelude::*;
 
+// A package's tenant migrations, as a dependency would expose them.
+laravel::db::migrations!(fn billing_tenant_migrations = "tests/database/provisioning_later");
+
 #[laravel::test(app = common::create)]
 async fn tenants_are_listed_with_their_databases(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
@@ -472,6 +475,36 @@ async fn a_rollout_stops_when_a_tenant_tried_first_fails(app: Application) -> la
 }
 
 #[laravel::test(app = common::create)]
+async fn requiring_migrations_names_the_tenants_a_stopped_rollout_left_behind(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let canary = common::tenant("canary").await?;
+    let globex = common::tenant("globex").await?;
+    break_migrations(&canary).await?;
+    unmigrate(&globex).await?;
+    app.command("tenants:migrate --first canary --force")
+        .await
+        .assert_exit_code(1);
+
+    let output = app.command("tenants:check --require-migrated --json").await;
+    output.assert_exit_code(1);
+    let json: serde_json::Value = serde_json::from_str(output.output()).expect("JSON");
+    let mut pending: Vec<&str> = json["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .filter(|finding| finding["code"] == "migrations-pending" && finding["level"] == "fail")
+        .filter_map(|finding| finding["tenant"].as_str())
+        .collect();
+    pending.sort_unstable();
+    assert_eq!(pending, ["canary", "globex"], "{json}");
+    assert_eq!(json["ok"], false);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn a_rollout_stops_after_the_first_group_with_a_failure(
     app: Application,
 ) -> laravel::Result<()> {
@@ -515,6 +548,90 @@ async fn a_rollout_refuses_a_first_tenant_it_wouldnt_migrate(
         .await
         .assert_exit_code(2);
     assert!(!has_projects(&acme).await?);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_rollout_plan_lists_its_stages_and_changes_nothing(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let mut built = Vec::new();
+    for slug in ["first", "second", "acme", "globex", "skipped"] {
+        let tenant = common::tenant(slug).await?;
+        unmigrate(&tenant).await?;
+        built.push(tenant);
+    }
+    // And one whose database was never made.
+    create!(Tenant {
+        slug: "unbuilt",
+        name: "Unbuilt"
+    })
+    .await?;
+    // An update moves a row to the end of a PostgreSQL table, where a listing without an order
+    // would find it last.
+    tenancy::central(async {
+        laravel::db::manager()
+            .default_connection()?
+            .query("UPDATE tenants SET name = 'Acme, renamed' WHERE slug = 'acme'")
+            .statement()
+            .await
+            .map(drop)
+    })
+    .await?;
+
+    let output = app
+        .command(
+            "tenants:migrate --first second --first first --first second --skip-tenant skipped \
+             --chunk 2 --seed --plan",
+        )
+        .await;
+    output.assert_successful();
+    let lines: Vec<&str> = output
+        .output()
+        .lines()
+        .filter(|line| line.starts_with("Stage "))
+        .collect();
+    // The tenants named first, once each and in the order given, then the rest two at a time,
+    // with the last group partial.
+    assert_eq!(lines.len(), 4, "{lines:?}");
+    assert_eq!(lines[0], "Stage 1 (first): second");
+    assert_eq!(lines[1], "Stage 2 (first): first");
+    // The rest go by primary key, so the groups are the same from one run to the next.
+    assert_eq!(lines[2], "Stage 3: acme, globex");
+    assert_eq!(lines[3], "Stage 4: unbuilt");
+    output
+        .assert_error_output_contains("5 tenant(s) in 4 stage(s)")
+        .assert_error_output_contains("seeded with the default seeder");
+
+    // Nothing ran: no migration, and no database for the tenant that had none.
+    for tenant in &built {
+        assert!(!has_projects(tenant).await?, "{}", tenant.slug);
+    }
+    let check = app.command("tenants:check --json").await;
+    let json: serde_json::Value = serde_json::from_str(check.output()).expect("JSON");
+    assert!(
+        json["findings"]
+            .as_array()
+            .expect("findings")
+            .iter()
+            .any(|finding| {
+                finding["code"] == "database-unreachable" && finding["tenant"] == "unbuilt"
+            }),
+        "{json}"
+    );
+
+    // A plan refuses what the run would refuse, before it reaches any tenant.
+    app.command("tenants:migrate --first nobody --plan")
+        .await
+        .assert_exit_code(1);
+    app.command("tenants:migrate --chunk 0 --plan")
+        .await
+        .assert_exit_code(2);
+    app.command("tenants:migrate --seeder Nonexistent --plan")
+        .await
+        .assert_exit_code(1);
 
     Ok(())
 }
@@ -639,6 +756,222 @@ async fn a_command_that_runs_until_stopped_cant_be_run_for_each_tenant() -> lara
         format!("{error:#}").contains("runs until it's stopped"),
         "{error:#}"
     );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_packages_tenant_migrations_build_each_tenant_and_never_the_central_database()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("rows") {
+        return Ok(());
+    }
+    let mut migrations = common::test_tenant_migrations();
+    migrations.add(billing_tenant_migrations());
+    let app = common::create_from(common::configure_providing(
+        common::bare_provider().migrations(migrations),
+    ));
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = common::tenant("acme").await?;
+        let count = "SELECT COUNT(*) FROM invoices";
+        // Both sets built the tenant's database.
+        acme.run(async {
+            laravel::db::manager()
+                .default_connection()?
+                .query(count)
+                .select()
+                .await
+        })
+        .await?;
+        assert!(has_projects(&acme).await?);
+        // Neither reached the central database.
+        let central = tenancy::central(async {
+            laravel::db::manager()
+                .default_connection()?
+                .query(count)
+                .select()
+                .await
+        })
+        .await;
+        assert!(
+            central.is_err(),
+            "the central database has an invoices table"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_migration_added_twice_keeps_the_application_from_starting() {
+    let mut migrations = common::test_tenant_migrations();
+    migrations
+        .add(billing_tenant_migrations())
+        .add(billing_tenant_migrations());
+    let app = common::create_from(common::configure_providing(
+        common::bare_provider().migrations(migrations),
+    ));
+
+    let booted =
+        futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(app.scope(async || {})))
+            .await;
+    let error = booted.expect_err("the application started");
+    let message = error
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| error.downcast_ref::<&str>().copied())
+        .unwrap_or_default();
+    assert!(message.contains("create_invoices_table"), "{message}");
+}
+
+#[laravel::test]
+async fn deploy_commands_see_a_tenant_a_replica_thats_behind_doesnt_have() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with two SQLite files. The queries are the same on every server.
+        return Ok(());
+    }
+    let (builder, replica) = common::Replica::of(common::configure());
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        replica.fall_behind().await?;
+        let acme = common::tenant("acme").await?;
+        unmigrate(&acme).await?;
+
+        let plan = app.command("tenants:migrate --tenant acme --plan").await;
+        plan.assert_successful();
+        assert!(plan.output().contains("Stage 1: acme"), "{}", plan.output());
+        let check = app.command("tenants:check --require-migrated --json").await;
+        check.assert_exit_code(1);
+        let json: serde_json::Value = serde_json::from_str(check.output()).expect("JSON");
+        assert_eq!(json["tenants"], 1, "{json}");
+        assert!(
+            json["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .any(|finding| {
+                    finding["code"] == "migrations-pending" && finding["tenant"] == "acme"
+                }),
+            "{json}"
+        );
+
+        app.command("tenants:migrate --force")
+            .await
+            .assert_successful();
+        assert!(has_projects(&acme).await?);
+
+        // Changing a tenant reads it from the writer too.
+        app.command("tenants:down --tenant acme")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("acme: down.");
+        app.command("tenants:up --tenant acme")
+            .await
+            .assert_successful();
+        app.command("tenants:close --tenant acme --in 7d")
+            .await
+            .assert_successful();
+        app.command("tenants:reopen --tenant acme")
+            .await
+            .assert_successful();
+        let closes_at = tenancy::central(async {
+            Tenant::query()
+                .filter(Tenant::slug.eq("acme"))
+                .use_write_connection()
+                .first()
+                .await
+        })
+        .await?
+        .expect("acme")
+        .closes_at;
+        assert_eq!(closes_at, None);
+
+        // As does a pending tenant cleared away.
+        app.command("tenants:pending-create --count 1")
+            .await
+            .assert_successful();
+        app.command("tenants:pending-clear")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("deleted.");
+        let pending = tenancy::central(async {
+            Tenant::query()
+                .filter(Tenant::name.eq("Pending"))
+                .use_write_connection()
+                .count()
+                .await
+        })
+        .await?;
+        assert_eq!(pending, 0);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_command_of_your_own_finds_a_tenant_a_replica_thats_behind_doesnt_have()
+-> laravel::Result<()> {
+    use laravel::console::clap::{self, Parser as _};
+
+    /// A command of the application's own, taking the tenants as the docs show.
+    #[derive(clap::Parser)]
+    struct Report {
+        #[command(flatten)]
+        tenants: tenancy::console::Tenants,
+    }
+
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with two SQLite files. The queries are the same on every server.
+        return Ok(());
+    }
+    let (builder, replica) = common::Replica::of(common::configure());
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        replica.fall_behind().await?;
+        common::tenant("acme").await?;
+
+        let named = Report::parse_from(["reports:send", "--tenant", "acme"]);
+        let found = named.tenants.get::<Tenant>().await?;
+        let slugs: Vec<&str> = found.iter().map(|tenant| tenant.slug.as_str()).collect();
+        assert_eq!(slugs, ["acme"]);
+        let every = Report::parse_from(["reports:send"]);
+        assert_eq!(every.tenants.get::<Tenant>().await?.len(), 1);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_named_twice_in_two_spellings_is_migrated_once(
+    app: Application,
+) -> laravel::Result<()> {
+    // MySQL compares the key column without regard to case, so `ACME` finds `acme`. A key that
+    // can't be spelled two ways elsewhere isn't found twice there.
+    if !std::env::var("TENANCY_TEST_SERVER").is_ok_and(|server| server.starts_with("mysql")) {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    common::tenant("acme").await?;
+
+    let plan = app
+        .command("tenants:migrate --tenant acme --tenant ACME --plan")
+        .await;
+    plan.assert_successful();
+    let stages: Vec<&str> = plan
+        .output()
+        .lines()
+        .filter(|line| line.starts_with("Stage "))
+        .collect();
+    assert_eq!(stages, ["Stage 1: acme"]);
 
     Ok(())
 }

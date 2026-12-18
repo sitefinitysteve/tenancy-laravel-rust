@@ -279,6 +279,46 @@ async fn deleting_a_tenant_forgets_its_attachments(app: Application) -> laravel:
 }
 
 #[laravel::test(app = common::create)]
+async fn a_tenant_given_a_deleted_tenants_primary_key_in_the_same_transaction_keeps_only_its_own_attachments(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let ada = account("Ada").await?;
+    let bob = account("Bob").await?;
+    ada.attach(&acme).await?;
+    acme.drop_database().await?;
+
+    // Boxed, as a transaction is a deep future.
+    let reborn = Box::pin(db::transaction(async |_| {
+        let id = acme.id;
+        acme.delete().await?;
+        let reborn = create!(Tenant {
+            id,
+            slug: "reborn",
+            name: "Reborn"
+        })
+        .await?;
+        assert_eq!(reborn.id, id);
+        // Acme's attachment went with it, and Bob's is the new tenant's own.
+        assert!(ada.attached_tenants::<Tenant>().await?.is_empty());
+        bob.attach(&reborn).await?;
+
+        Ok(reborn)
+    }))
+    .await?;
+    reborn.create_database().await?;
+    app.command("tenants:sync").await.assert_successful();
+
+    assert!(ada.attached_tenants::<Tenant>().await?.is_empty());
+    assert_eq!(slugs(&bob.attached_tenants::<Tenant>().await?), ["reborn"]);
+    assert_eq!(copies(&reborn).await?, [copy("Bob", "member")]);
+    assert_eq!(strays().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
 async fn tenants_sync_repairs_a_drifted_copy(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let acme = tenant("acme").await?;
@@ -643,7 +683,20 @@ async fn a_tenant_keeps_its_copies_when_its_key_changes(app: Application) -> lar
     let mut ada = account("Ada").await?;
     ada.attach(&acme).await?;
 
-    update!(acme { slug: "acme-corp" }).await?;
+    // An update can't say which key the row had before it, so it's refused, and rolled back with
+    // the transaction it's in.
+    let mut updating = acme.clone();
+    let updated = db::transaction(async |_| {
+        update!(updating { slug: "acme-corp" }).await?;
+
+        Ok(())
+    })
+    .await;
+    assert!(updated.is_err());
+    assert_eq!(tenant_by_slug("acme").await?.id, acme.id);
+
+    acme.rename("acme-corp").await?;
+    assert_eq!(acme.slug, "acme-corp");
     update!(ada {
         name: "Ada Lovelace"
     })
@@ -655,6 +708,197 @@ async fn a_tenant_keeps_its_copies_when_its_key_changes(app: Application) -> lar
     assert_eq!(strays().await?, 0);
 
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_record_detached_as_its_tenant_is_renamed_in_one_transaction_leaves_no_copy(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    // A database named apart from the key, so it stays the tenant's when the key changes.
+    let mut acme = create!(Tenant {
+        slug: "acme",
+        name: "acme_data",
+        database: Some("acme_data".to_owned())
+    })
+    .await?;
+    acme.create_database().await?;
+    let ada = account("Ada").await?;
+    ada.attach(&acme).await?;
+    assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
+
+    // The detach is delivered once the transaction commits, under the key the tenant had.
+    db::transaction(async |_| {
+        ada.detach(&acme).await?;
+        acme.rename("acme-corp").await?;
+
+        Ok(())
+    })
+    .await?;
+
+    let renamed = tenant_by_slug("acme-corp").await?;
+    assert!(copies(&renamed).await?.is_empty());
+    assert!(!ada.is_attached_to(&renamed).await?);
+    assert_eq!(strays().await?, 0);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_inserted_by_hand_with_a_deleted_tenants_primary_key_gets_none_of_its_copies(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    // A database named apart from the key, which the next tenant is given too.
+    let acme = create!(Tenant {
+        slug: "acme",
+        name: "Acme",
+        database: Some("shared_name".to_owned())
+    })
+    .await?;
+    acme.create_database().await?;
+    let ada = account("Ada").await?;
+    ada.attach(&acme).await?;
+    acme.drop_database().await?;
+
+    // Deleted and replaced by queries, so its attachment stays behind under its primary key, made
+    // under its key.
+    tenancy::central(async {
+        db::table("tenants")
+            .filter(col("id").eq(acme.id))
+            .delete()
+            .await?;
+        db::table("tenants")
+            .insert([values! {
+                id: acme.id,
+                slug: "globex",
+                name: "Globex",
+                database: "shared_name",
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
+            }])
+            .await
+    })
+    .await?;
+    let globex = tenant_by_slug("globex").await?;
+    globex.create_database().await?;
+    app.command("tenants:sync").await.assert_successful();
+
+    assert!(copies(&globex).await?.is_empty());
+    assert!(!ada.is_attached_to(&globex).await?);
+    assert!(
+        ada.attached_tenants::<Tenant>()
+            .await?
+            .iter()
+            .all(|tenant| tenant.slug != "globex")
+    );
+
+    // A value kept from before Acme was removed can't rename Globex, which has its primary key
+    // now, and hand it what Acme left.
+    let mut kept = acme.clone();
+    assert!(kept.rename("acme-new").await.is_err());
+    assert_eq!(tenant_by_slug("globex").await?.id, acme.id);
+    assert!(!ada.is_attached_to(&globex).await?);
+
+    // Renamed itself, it takes nothing made under Acme's key with it.
+    let mut globex = globex;
+    globex.rename("globex-new").await?;
+    app.command("tenants:sync").await.assert_successful();
+    assert!(copies(&globex).await?.is_empty());
+    assert!(!ada.is_attached_to(&globex).await?);
+
+    // Nor can it take Acme's key, which would hand it Acme's attachment.
+    assert!(globex.rename("acme").await.is_err());
+    assert_eq!(globex.slug, "globex-new");
+    assert_eq!(tenant_by_slug("globex-new").await?.id, acme.id);
+    app.command("tenants:sync").await.assert_successful();
+    assert!(copies(&globex).await?.is_empty());
+    assert!(!ada.is_attached_to(&globex).await?);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_rename_whose_model_hook_picks_a_deleted_tenants_key_gets_none_of_its_copies(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    // Under a key the test model's `updating` hook gives a rename to `hooked-s1`.
+    let acme = create!(Tenant {
+        slug: "hooked-s1-final",
+        name: "Acme",
+        database: Some("s1_shared".to_owned())
+    })
+    .await?;
+    acme.create_database().await?;
+    let ada = account("Ada").await?;
+    ada.attach(&acme).await?;
+    acme.drop_database().await?;
+    tenancy::central(async {
+        db::table("tenants")
+            .filter(col("id").eq(acme.id))
+            .delete()
+            .await?;
+        db::table("tenants")
+            .insert([values! {
+                id: acme.id,
+                slug: "s1-globex",
+                name: "Globex",
+                database: "s1_shared",
+                created_at: Timestamp::now(),
+                updated_at: Timestamp::now(),
+            }])
+            .await
+    })
+    .await?;
+    let mut globex = tenant_by_slug("s1-globex").await?;
+    globex.create_database().await?;
+
+    // Asked for a key of its own, it's given Acme's by the hook, so it's refused.
+    assert!(globex.rename("hooked-s1").await.is_err());
+    assert_eq!(globex.slug, "s1-globex");
+    assert_eq!(tenant_by_slug("s1-globex").await?.id, acme.id);
+    app.command("tenants:sync").await.assert_successful();
+    assert!(copies(&globex).await?.is_empty());
+    assert!(!ada.is_attached_to(&globex).await?);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_kept_past_its_deletion_never_reaches_the_attachments_of_its_successor(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let kept = tenant_by_slug("acme").await?;
+    let ada = account("Ada").await?;
+
+    // Deleted through its model, and its primary key given to a tenant under another key.
+    acme.drop_database().await?;
+    let id = acme.id;
+    acme.delete().await?;
+    let globex = create!(Tenant {
+        id: id,
+        slug: "globex",
+        name: "Globex"
+    })
+    .await?;
+    globex.create_database().await?;
+    ada.attach(&globex).await?;
+
+    assert!(!ada.is_attached_to(&kept).await?);
+    assert_eq!(ada.detach(&kept).await?, 0);
+    assert!(ada.is_attached_to(&globex).await?);
+    assert_eq!(copies(&globex).await?.len(), 1);
+
+    Ok(())
+}
+
+async fn tenant_by_slug(slug: &str) -> laravel::Result<Tenant> {
+    tenancy::central(Tenant::query().filter(Tenant::slug.eq(slug)).first())
+        .await?
+        .ok_or_else(|| laravel::Error::msg(format!("no tenant `{slug}`")))
 }
 
 #[laravel::test]
@@ -830,6 +1074,62 @@ async fn an_attach_waiting_for_room_holds_up_no_central_writes() -> laravel::Res
         attached?;
         assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
         assert!(copies(&globex).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn attaching_inside_a_tenant_a_replica_has_at_its_old_database_keeps_the_tenants_connection()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        // Shown with SQLite files for the replica. The lookups are the same on every server.
+        return Ok(());
+    }
+    let (builder, replica) = common::Replica::of(common::configure());
+    let app = common::create_from(builder);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let moved = create!(Tenant {
+            slug: "acme",
+            name: "Acme",
+            database: Some("acme_before_move".to_owned())
+        })
+        .await?;
+        moved.create_database().await?;
+        replica.fall_behind().await?;
+        // The writer has the tenant moved to a new database; the replica still has the old one.
+        tenancy::central(async {
+            db::table("tenants")
+                .filter(col("id").eq(moved.id))
+                .update(values! { database: "acme_after_move" })
+                .await
+        })
+        .await?;
+        let acme = tenancy::central(async {
+            Tenant::query()
+                .filter(col("id").eq(moved.id))
+                .use_write_connection()
+                .first()
+                .await
+        })
+        .await?
+        .expect("the moved tenant");
+        acme.create_database().await?;
+        let ada = account("Ada").await?;
+
+        let projects = acme
+            .run(async {
+                ada.attach(&acme).await?;
+                // The tenant's own connection still works after syncing bound it.
+                common::Project::query().count().await
+            })
+            .await?;
+
+        assert_eq!(projects, 0);
+        assert_eq!(copies(&acme).await?, [copy("Ada", "member")]);
 
         Ok(())
     })
