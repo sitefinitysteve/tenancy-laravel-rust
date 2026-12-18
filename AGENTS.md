@@ -99,3 +99,9 @@ Write docs the way the existing pages are written: short, plain sentences, secon
 - Don't create branches. Don't commit or push unless asked. When you do commit, write the message as plain sentences that say what changed and why, like the existing history ("Limit how many tenants keep a connection pool, add try_run, ...").
 - Report what you ran honestly: which backends the tests ran on, what failed, and what you skipped.
 - Don't commit `.env` files or database files. `Cargo.lock` is not committed, because this is a library.
+
+## Skills
+
+Load the relevant skill under `.agents/skills/` when working on these areas:
+
+- `taylor-review`: Reviews a new or changed feature as if Taylor Otwell had built this crate as a first-party Laravel Rust package. Run it after adding or changing a feature or public API, and before a release.
