@@ -21,7 +21,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) parameter |
 | `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
 | `RootUrlBootstrapper` | [`tenancy::url::to(..)`](/guide/files-and-urls#urls) for the current tenant, or `tenant.url(..)` for any tenant |
-| `CacheTenancyBootstrapper` | [Database cache store](/guide/cache) or `tenancy::cache::key` |
+| `CacheTenancyBootstrapper` | A [tenant store](/guide/cache#tenant-stores): `tenant-memory`, `tenant-database` or `tenant-redis` |
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
 | `database/migrations/tenant` | Same directory |
 | Multi-database tenancy | `TENANCY_ISOLATION=database` (default) |
@@ -34,7 +34,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `central_connection`, `CentralConnection` | Your default connection with `#[model(connection = "..")]`; [`TENANCY_STRICT`](/guide/central#strict-mode) rejects unscoped work |
 | `PreventAccessFromUnwantedDomains` | Built in: every request runs through [global identification](/guide/central#where-central-code-runs), and unknown hosts return `404` |
 | `central_domains` | `TENANCY_CENTRAL_DOMAINS` |
-| Rate limiting with `CacheTenancyBootstrapper` | [`tenancy::http::Throttle`](/guide/central#rate-limits) |
+| Rate limiting with `CacheTenancyBootstrapper` | Laravel's own throttles on a [tenant store](/guide/cache#tenant-stores), or [`tenancy::http::Throttle`](/guide/central#rate-limits) on any store |
 | User impersonation | [`tenancy::impersonation`](/guide/impersonation) |
 | Universal routes | Any route without `RequireTenant` or `RequireCentral` |
 | `tenants:migrate`, `tenants:list`, `tenants:seed`, `tenants:migrate-fresh` | Same commands |
@@ -53,7 +53,9 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
 | `PermissionControlledPostgreSQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL 15+ |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()`, or [`tenant.provision()`](/guide/provisioning) to run it in the background |
-| `Jobs\DeleteDatabase` | `tenant.drop_database()` |
+| `Jobs\DeleteDatabase` | `tenant.drop_database()`, or [`tenant.deprovision()`](/guide/tenants#tearing-a-tenant-down-now) for a teardown that resumes after a failure |
+| `JobPipeline` on `TenantCreated` | A [provisioning](/guide/provisioning) recipe, or a `#[listener(queued)]` on [`TenantReady`](/guide/tenants#tenantready) that starts a [`laravel::queue::chain`](/guide/queues#chains-and-batches) inside `event.run(..)` |
+| `JobPipeline` on `TenantDeleted` | [`tenant.deprovision()`](/guide/tenants#tearing-a-tenant-down-now), or [`close_in`](/guide/tenants#closing-tenants) and `tenants:prune`, with a [`TenantDeprovisioned`](/guide/tenants#tenantdeprovisioned) listener for your own cleanup |
 | `SyncMaster`, `Syncable` | [`impl tenancy::Synced`](/guide/syncing) on the central model and optional [`Hooks` guards](/guide/syncing#guarding-the-copy-model) on `TenantModel` |
 | `getSyncedAttributeNames()` | [`Synced::columns()`](/guide/syncing#declaring-synced-columns) returning typed `Columns` pairs |
 | `$centralUser->tenants()->attach($tenant)` | [`user.attach(&tenant).await?`](/guide/syncing#attaching-and-detaching) (and `user.detach(&tenant).await?`) |
@@ -80,16 +82,17 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `tenancy_db_name` | [`Database::column(Tenant::database)`](/guide/tenants#the-tenants-database) in `Tenantable::database()` | A typed column on your model instead of a magic attribute |
 | `DatabaseTenancyBootstrapper::$harden` | Always on | Checked before a tenant's pool is first used, then once every `TENANCY_CHECK_INTERVAL` seconds (default `60`) rather than on every request. Set it to `0` to check every time, as `$harden` does. See [How tenants are kept apart](/guide/isolation) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | `Tenantable::database_server()` | Single connection URL, matching `DATABASE_URL` |
-| `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()`, or `tenant.provision()` | A direct call, or a [provisioning](/guide/provisioning) recipe whose steps survive a crash and keep the tenant closed until they finish, instead of an event/job pipeline |
-| `Jobs\DeleteDatabase` | `tenant.drop_database()` | Uses "drop", matching SQL and `tenants:migrate-fresh` |
+| `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()`, or `tenant.provision()` | A direct call, or a [provisioning](/guide/provisioning) recipe whose steps survive a crash and keep the tenant closed until they finish. For jobs that run once a tenant is ready, start a chain from [`TenantReady`](/guide/tenants#tenantready) |
+| `Jobs\DeleteDatabase` | `tenant.drop_database()`, or `tenant.deprovision()` | Uses "drop", matching SQL and `tenants:migrate-fresh`. `deprovision` is the [teardown](/guide/tenants#tearing-a-tenant-down-now) that closes the tenant for good, keeps its row, and takes up where it stopped after a failure |
+| `JobPipeline::make([...])->shouldBeQueued(true)` | `#[listener(queued)]` with `laravel::queue::chain((..))` | Laravel Rust's own queued listeners and job chains. Give each job in the chain `TenantAware`, so it checks its tenant before it runs |
 | `QueueTenancyBootstrapper` | `TenantAware` | Job middleware named alongside `Queueable` |
 | `BelongsToTenant` | `tenancy::rows::belongs_to_tenant(tx, "table")` | Configured once in the migration; models need no changes |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES` and `TENANCY_SCHEMA_USERS` | Environment variables instead of a manager class. With roles alone, connections switch to the tenant's role with `SET ROLE`; add users to sign in as it, as stancl does |
 | `PermissionControlledMySQLDatabaseManager` | `TENANCY_DATABASE_USERS` | Same pattern for MySQL |
 | `PermissionControlledPostgreSQLDatabaseManager` | `TENANCY_DATABASE_USERS` | The same setting on PostgreSQL 15+: each tenant's database gets a login role of its own, with a password derived from `APP_KEY` |
 | `putDownForMaintenance()`, `createPending()` | `MaintenanceMode`, `HasPending` | Opt-in traits on your model, enabled on `TenancyServiceProvider`, matching Laravel Rust's opt-in model traits |
-| `UserImpersonation::makeResponse` | `tenancy::impersonation::sign_in::<User>`, or `redeem` | `sign_in` is a ready-made route handler; `redeem` returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself |
-| `Events\DatabaseCreated`, `DatabaseMigrated`, `DatabaseDeleted` | `tenancy::events::DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | Generic over your tenant model, dispatched after the work in the central context. No job pipelines: call `create_database()` yourself, or use [provisioning](/guide/provisioning) |
+| `UserImpersonation::makeResponse` | `tenancy::impersonation::sign_in::<User>`, or `redeem` | `sign_in` is a ready-made route handler; `redeem` returns an `Impersonation` with `user_id::<K>()?`, `impersonator_id::<K>()?` and `redirect()` so you perform the login yourself. `sign_in` dispatches `tenancy::events::ImpersonationSignedIn` |
+| `Events\DatabaseCreated`, `DatabaseMigrated`, `DatabaseDeleted` | `tenancy::events::DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | Name the tenant by key and primary key instead of carrying the model, can be queued, and `event.run(..)` runs as the tenant only while it's still the one the event is about. Dispatched after the work in the central context. Queue a listener with `#[listener(queued)]`, and start a chain inside `event.run(..)` for jobs that run in order |
 | `TenantMaintenanceModeEnabled`, `...Disabled` | `MaintenanceModeEnabled`, `MaintenanceModeDisabled` | Dispatched by `tenants:down` and `tenants:up` |
 | `tenants:run` | `tenants:run` with `.tenant_command::<..>()` | Runs only commands you register on the provider, since Laravel Rust has no way to run a command by name |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
@@ -121,14 +124,12 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - Single-database tenancy on MySQL and SQLite: requires global model scopes, which Laravel Rust does not have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) handle this at the database layer.
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
 - `tenants:run` for any command: only commands you [register](/guide/commands#tenants-run) can be run for each tenant, since Laravel Rust can't run a command by its name.
-- Job pipelines behind the events: listeners run where the event is dispatched, so dispatch a job from one. For a new tenant's setup, use [provisioning](/guide/provisioning).
 - [Provisioning](/guide/provisioning) with shared tables or pending tenants: `.provision_with` is refused with `TENANCY_ISOLATION=rows` or `.pending_tenants()`.
-- Queued event listeners: a package's events are dispatched in the central context and can't be queued yet.
 - Mail settings for each tenant: keep a sender address in [tenant settings](/guide/tenants#settings) and set it on each message yourself.
 - Backups and restore: Laravel Rust 0.4 gives a package no database dump that includes data.
-- Stopping an impersonation without logging out: an admin who [impersonates](/guide/impersonation) a user stays signed in as them until they log out.
-- Closing tenants with [shared tables](/guide/isolation-modes#shared-tables): a closed tenant's key would be free before its rows were deleted, so `.closing_tenants` is refused with `TENANCY_ISOLATION=rows`.
-- A cache store that prefixes every key for you: Laravel Rust's `cache::memo()` keys aren't prefixed by the store, so a memo read on both sides of identification would cross from central to tenant. Use `tenancy::cache::key`.
+- Stopping an impersonation without logging out: an admin who [impersonates](/guide/impersonation) a user stays signed in as them until they log out. Signing in dispatches `ImpersonationSignedIn`, but nothing announces the end.
+- Closing and tearing down tenants with [shared tables](/guide/isolation-modes#shared-tables): a closed tenant's key would be free before its rows were deleted, so `.closing_tenants` and `.deprovisioning()` are refused with `TENANCY_ISOLATION=rows`.
+- Prefixing memoized keys for you: Laravel Rust's `cache::memo()` finds a memo by the key you pass before any store sees it, so even a [tenant store](/guide/cache#tenant-stores) can't keep a memo read on both sides of identification apart. Use `tenancy::cache::key` for memoized keys.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
 - Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.4 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

@@ -35,6 +35,8 @@ Dispatch the job normally. When dispatched inside a tenant request or `tenant.ru
 
 With [strict mode](/guide/central#strict-mode) enabled, any job without `TenantAware` fails instead of silently running against the central database.
 
+A job queued for a tenant that's [torn down](/guide/tenants#tearing-a-tenant-down-now) before it runs fails without running. So does a workflow step that runs as the tenant with `as_tenant`, and `tenancy::workflow::start` returns an error for a run that would belong to a torn-down tenant, even from a job that only carries the tenant.
+
 The worker reloads the tenant from the central database on every attempt. If the tenant has been deleted, the job fails rather than running without a tenant. The job also stores the tenant's primary key alongside its tenant key, so if a deleted tenant's key is later reused by a new tenant, the old job still fails instead of running under the wrong tenant. A job that names a tenant's key without its primary key, as a forged or damaged payload would, doesn't run at all.
 
 ::: danger A job without `TenantAware` runs on your central database
@@ -48,6 +50,29 @@ If a tenant needs to dispatch a job that should run centrally (such as recording
 ```rust
 tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
 ```
+
+## Waiting out maintenance
+
+A tenant's jobs keep running while it's [down for maintenance](/guide/tenants#maintenance-mode), so a repair job can fix it while it's offline. For a job that should wait until the tenant is back up instead, use `TenantAware.wait_for_maintenance()`:
+
+```rust
+use laravel::time::ToSpan;
+
+#[job(retry_for = 1.hours())]
+impl IndexProjects {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        TenantAware.wait_for_maintenance()
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        // ...
+    }
+}
+```
+
+While the tenant is down, the worker puts the job back on its queue to try again a minute later, without running it. In a chain, the next job waits too. Each wait is an attempt, so give the job `tries` or `retry_for` to outlast your longest maintenance. A job that runs out fails without running, and its `failed` hook runs as usual. A job that's already running when the tenant goes down carries on.
+
+The tenant is checked first, as `TenantAware` checks it: a job whose tenant was deleted or [torn down](/guide/tenants#tearing-a-tenant-down-now), or whose key belongs to a later tenant, fails rather than waiting. The `sync` connection can't put a job back, so there a job for a tenant that's down fails with an error. Without `.maintenance_mode()` on the provider, and for a job dispatched from the central context, it's the same as `TenantAware`.
 
 ## Notifications and mail
 
@@ -139,12 +164,44 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 
 Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run without job middleware, starting in the central context. Wrap any tenant work inside them with `tenancy::queue::as_tenant`.
 
+A [queued event listener](/guide/tenants#events) starts as a job with no tenant, whoever dispatched the event. Run its tenant work with the event's `run`, which checks the tenant is still the one the event is about.
+
+To run several steps in order once a tenant is ready, start a chain from [`TenantReady`](/guide/tenants#tenantready) inside `run`, so each job carries the tenant:
+
+```rust
+#[listener]
+pub async fn onboard(event: Event<TenantReady>) -> laravel::Result<()> {
+    event
+        .run(async {
+            laravel::queue::chain((ImportSamples, SendWelcome, NotifySales))
+                .catch(OnboardingFailed)
+                .await
+                .map(drop)
+        })
+        .await
+}
+```
+
+The jobs wait in your central jobs table. Give each one `TenantAware`: each link checks its tenant again before it runs. If the tenant is deleted or torn down, or its key given to another tenant, between links, the next link fails and the chain stops. A link that waits for a free pool under [`TENANCY_OPEN_TENANT_WAIT`](/guide/isolation-modes#a-limit-that-holds-under-load) checks again once it has one. A link released for maintenance waits without moving the chain on. The `catch` callback runs outside job middleware, so wrap its tenant work in `tenancy::queue::as_tenant`, which runs it only as the tenant the chain was started for:
+
+```rust
+#[callback]
+impl OnboardingFailed {
+    async fn catch(self, _error: &laravel::Error) -> laravel::Result<()> {
+        tenancy::queue::as_tenant(async { Onboarding::mark_failed().await }).await
+    }
+}
+```
+
+Pass IDs, not models, and load models inside each handler.
+
 ## Debounced jobs
 
 Laravel tracks debounced jobs in your cache under keys that do not include the tenant:
 
 - On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
 - On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked against the central database when the worker runs, so debouncing does not work. Use a shared cache store for debounced jobs.
+- On a [tenant store](/guide/cache#tenant-stores), the claim is the tenant's, and the worker's check, which runs before `TenantAware`, can't read it, so every dispatch runs. The check never reads central's claim for a tenant's job, or another tenant's. Keep a shared default for debounced jobs, as [Queued jobs](/guide/cache#queued-jobs) shows.
 
 ## Unique jobs
 
@@ -173,6 +230,9 @@ Where the lock is kept matters too:
 
 - On a store every tenant shares, such as Redis, keying the ID is all you need.
 - On the database cache store in `database` or `schema` isolation, the lock is taken in the tenant's database when the tenant dispatches the job, but the worker lets go of it from the central context, so it's never released. The tenant's next dispatch is dropped until `unique_for` runs out, or for good with plain `unique`. Keep the store's locks on your central connection with `DB_CACHE_LOCK_CONNECTION=central` (your central connection's name), or use a shared store for the cache. Either way, every tenant's locks then share one place, so name your own locks with `tenancy::cache::key` too.
+- On a [tenant store](/guide/cache#tenant-stores) as your default, the lock is the tenant's, and the worker lets go of it outside the tenant, where it can't name it. A plain `unique` job then stays locked for good once it has run, whether it succeeded or failed, and later dispatches of it are dropped. A `unique_for` job stays locked until `unique_for` runs out, however soon it finishes. In a chain, a unique link after the first stops the chain, and with [strict mode](/guide/central#strict-mode) any unique link that has another after it does, after running again. See [Queued jobs](/guide/cache#queued-jobs). Keep a shared store as your default for unique jobs, with the tenant in the ID as above, and use a tenant store by name for your own values. [`tenants:check`](/guide/commands#tenants-check) warns about this (`cache-tenant-queue-locks`).
+
+To keep a job from running twice at once, rather than from being dispatched twice, take a lock in its handler instead: inside `TenantAware`, a tenant store's lock is the tenant's, and the worker never sees it.
 
 ## Workflows
 
@@ -238,3 +298,5 @@ Queue workers poll your central database, so all tenant jobs are queued there. T
 If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_WORKFLOW_CONNECTION`, or a custom batch store connection, the package respects your setting.
 
 If you register an extra database queue or workflow store in your own configuration (which runs after the provider), assign its connection explicitly. The application refuses to start if a database queue or workflow store has no pinned connection, and the error names the one to fix.
+
+An SQS or Laravel Cloud connection that keeps overflowing payloads in the cache needs a store every tenant shares, since a worker reads the payload before it knows the job's tenant. The application refuses to start when the overflow store is a tenant store. See [SQS and Laravel Cloud overflow](/guide/cache#sqs-and-laravel-cloud-overflow).

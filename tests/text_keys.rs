@@ -8,6 +8,7 @@ mod sweep;
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use laravel::Application;
 use laravel::model::{Changes, Draft, Hooks, create, model, update};
@@ -26,11 +27,32 @@ laravel::db::migrations!(fn plan_copy_migrations = "tests/database/text_keys_ten
 pub struct Tenant {
     pub id: String,
     pub slug: String,
+    /// `down` while the tenant is down for maintenance.
+    pub state: Option<String>,
+    /// When the tenant closes, for `tenants:prune`.
+    pub closes_at: Option<Timestamp>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl Tenantable for Tenant {}
+
+impl tenancy::MaintenanceMode for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.state.as_deref() == Some("down")
+    }
+
+    async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self {
+            state: Some("down".to_owned())
+        })
+        .await
+    }
+
+    async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { state: None }).await
+    }
+}
 
 /// A customer's account, kept in the central database and copied into each tenant it's attached
 /// to.
@@ -191,7 +213,379 @@ impl tenancy::provisioning::Provision for Welcome {
     }
 }
 
+#[laravel::test]
+async fn a_stale_value_never_closes_or_reopens_a_successor_whose_id_differs_only_in_case()
+-> laravel::Result<()> {
+    use laravel::time::ToSpan as _;
+
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .closing_tenants(Tenant::closes_at),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let created = create!(Tenant {
+            id: "acme-AbC".to_owned(),
+            slug: "acme",
+        })
+        .await?;
+        created.create_database().await?;
+        let mut stale = created.clone();
+        delete(created).await?;
+        // MySQL finds the successor for the stale value's primary key.
+        let successor = create!(Tenant {
+            id: "acme-abc".to_owned(),
+            slug: "acme-successor",
+        })
+        .await?;
+        successor.create_database().await?;
+        let successor_now = async || {
+            tenancy::central(async {
+                Tenant::query()
+                    .filter(Tenant::slug.eq("acme-successor"))
+                    .use_write_connection()
+                    .first()
+                    .await
+            })
+            .await
+            .map(|found| found.expect("the successor"))
+        };
+
+        assert!(stale.close_in(1.day()).await.is_err(), "not its tenant");
+        assert_eq!(successor_now().await?.closes_at, None);
+
+        // Closing on its own, the successor isn't reopened by the stale value either.
+        let mut closing = successor_now().await?;
+        closing.close_in(1.day()).await?;
+        assert!(!stale.reopen().await?);
+        assert!(successor_now().await?.closes_at.is_some());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_stale_value_never_renames_a_successor_with_its_key_whose_id_differs_only_in_case()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new().migrations(tenant_migrations()),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let created = create!(Tenant {
+            id: "renamed-AbC".to_owned(),
+            slug: "renamed",
+        })
+        .await?;
+        created.create_database().await?;
+        let mut stale = created.clone();
+        delete(created).await?;
+        // The successor has the stale value's key, and on MySQL its primary key too.
+        let successor = create!(Tenant {
+            id: "renamed-abc".to_owned(),
+            slug: "renamed",
+        })
+        .await?;
+        successor.create_database().await?;
+
+        let error = stale
+            .rename("renamed-elsewhere")
+            .await
+            .expect_err("deleted");
+        assert!(error.to_string().contains("it was deleted"), "{error}");
+        assert_eq!(stale.id, "renamed-AbC", "still the stale value");
+        let found = tenancy::central(async {
+            Tenant::query()
+                .filter(Tenant::id.eq("renamed-abc"))
+                .use_write_connection()
+                .first()
+                .await
+        })
+        .await?
+        .expect("the successor");
+        assert_eq!(found.slug, "renamed", "the successor keeps its key");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Without `TenantAware`, so it carries the tenant that dispatched it, and starts a run for it.
+#[derive(Queueable)]
+struct StartWaiting;
+
+#[laravel::queue::job]
+impl StartWaiting {
+    async fn handle(self) -> laravel::Result<()> {
+        tenancy::workflow::start(WaitForDecision).await.map(drop)
+    }
+}
+
+#[laravel::test]
+async fn a_job_queued_with_an_uppercase_ulid_starts_no_run_for_a_torn_down_tenant()
+-> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .deprovisioning(),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let id = "01jabcdefghjkmnpqrstvwxyz0";
+        let tenant = tenant_with(id, "ulid").await?;
+        tenant
+            .run(async { StartWaiting.dispatch().await.map(drop) })
+            .await?;
+        tenant.deprovision().await?;
+        // As a job queued before Laravel Rust 0.4 carries it: the ULID in uppercase.
+        let upper = id.to_ascii_uppercase();
+        tenancy::central(async {
+            let jobs = laravel::db::table("jobs").into_query().select().await?;
+            let mut carried = 0;
+            for job in jobs {
+                let job_id: i64 = job.try_get("id")?;
+                let payload: String = job.try_get("payload")?;
+                if !payload.contains(id) {
+                    continue;
+                }
+                carried += 1;
+                laravel::db::table("jobs")
+                    .filter(laravel::db::col("id").eq(job_id))
+                    .update(laravel::db::values! { payload: payload.replace(id, &upper) })
+                    .await?;
+            }
+            assert_eq!(carried, 1, "the job carries the tenant");
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+
+        app.command("queue:work --stop-when-empty").await;
+
+        let runs = tenancy::central(laravel::db::table("workflow_runs").count()).await?;
+        assert_eq!(runs, 0, "no run for the torn-down tenant");
+
+        Ok(())
+    })
+    .await
+}
+
+/// Not on MySQL, whose tenants table here can't hold two keys that differ only in case.
+#[laravel::test]
+async fn two_torn_down_tenants_whose_ids_differ_only_in_case_both_stay_closed()
+-> laravel::Result<()> {
+    if on_mysql() || std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .deprovisioning(),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let id = "01jabcdefghjkmnpqrstvwxyz1";
+        let lower = tenant_with(id, "case-lower").await?;
+        let upper = tenant_with(&id.to_ascii_uppercase(), "case-upper").await?;
+        lower.deprovision().await?;
+        upper.deprovision().await?;
+
+        // Each finds its own teardown, whichever record a lookup in both cases comes to first.
+        for tenant in [&lower, &upper] {
+            let error = tenant.create_database().await.expect_err("closed for good");
+            assert!(error.to_string().contains("closed for good"), "{error}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs on MySQL, whose tenants table here tells `pad` and `pad ` apart, as MySQL 8's default
+/// collation does, while the settings table's `utf8mb4_bin` doesn't.
+#[laravel::test]
+async fn a_tenant_whose_key_ends_in_a_space_never_reaches_another_tenants_settings()
+-> laravel::Result<()> {
+    if !on_mysql() || std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .settings(),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let pad = tenant_with("pad", "pad").await?;
+        let spaced = tenant_with("pad ", "pad-spaced").await?;
+        pad.settings().put("plan", "pro").await?;
+
+        let error = spaced
+            .settings()
+            .get::<String>("plan")
+            .await
+            .expect_err("can't be told apart");
+        assert!(error.to_string().contains("ends in a space"), "{error}");
+        assert!(spaced.settings().put("plan", "free").await.is_err());
+        assert!(spaced.settings().forget("plan").await.is_err());
+
+        // Deleting it leaves the other tenant's settings.
+        delete(spaced).await?;
+        assert_eq!(
+            pad.settings().get::<String>("plan").await?.as_deref(),
+            Some("pro")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs on MySQL. Settings and a provisioning kept before this release for a tenant whose key
+/// ends in a space stay that tenant's, and go with it.
+#[laravel::test]
+async fn what_a_tenant_whose_key_ends_in_a_space_kept_before_stays_its_own() -> laravel::Result<()>
+{
+    if !on_mysql() || std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .settings()
+            .provision_with::<Welcome>(),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let pad = create!(Tenant {
+            id: "pad".to_owned(),
+            slug: "pad",
+        })
+        .await?;
+        let _ = pad.provision().await?;
+        app.command("queue:work --stop-when-empty").await;
+        let spaced = create!(Tenant {
+            id: "pad ".to_owned(),
+            slug: "pad-spaced",
+        })
+        .await?;
+        pad.settings().put("plan", "pro").await?;
+        // As the earlier release kept it: a setting saved by `pad `.
+        tenancy::central(async {
+            laravel::db::table("tenant_settings")
+                .insert([laravel::db::values! {
+                    tenant_id: "pad ",
+                    name: "theme",
+                    value: "\"dark\"",
+                }])
+                .await
+        })
+        .await?;
+
+        // `pad` neither reads, overwrites nor deletes it.
+        assert_eq!(pad.settings().get::<String>("theme").await?, None);
+        let error = pad
+            .settings()
+            .put("theme", "light")
+            .await
+            .expect_err("held by the other");
+        assert!(error.to_string().contains("trailing space"), "{error}");
+        assert!(!pad.settings().forget("theme").await?);
+
+        // As the earlier release could keep it too: the provisioning both keys share kept by
+        // `pad `, which isn't adopted again.
+        tenancy::central(async {
+            laravel::db::table("tenant_provisions")
+                .filter(laravel::db::col("tenant_id").eq("pad"))
+                .update(laravel::db::values! { tenant_id: "pad ", tenant_key: "pad-spaced" })
+                .await
+        })
+        .await?;
+        app.command("provisioning:adopt --tenant pad-spaced")
+            .await
+            .assert_error_output_contains("ends in a space");
+
+        // Deleting `pad ` takes what it kept, and leaves `pad`'s.
+        delete(spaced).await?;
+        let left = tenancy::central(async {
+            let settings = laravel::db::table("tenant_settings").count().await?;
+            let provisions = laravel::db::table("tenant_provisions").count().await?;
+            Ok::<_, laravel::Error>((settings, provisions))
+        })
+        .await?;
+        assert_eq!(left, (1, 0), "only `pad`'s setting is left");
+        app.command("provisioning:adopt --tenant pad")
+            .await
+            .assert_successful();
+        assert_eq!(
+            pad.settings().get::<String>("plan").await?.as_deref(),
+            Some("pro")
+        );
+        pad.settings().put("theme", "light").await?;
+
+        Ok(())
+    })
+    .await
+}
+
+/// A primary key longer than the package's tables hold, ending in spaces PostgreSQL and MySQL
+/// would cut off to fit, is refused before anything is recorded for it.
+#[laravel::test]
+async fn a_primary_key_longer_than_the_packages_tables_hold_is_refused() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|mode| mode == "rows") {
+        return Ok(());
+    }
+    let app = application_providing(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .settings()
+            .deprovisioning(),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let long = create!(Tenant {
+            id: format!("{} ", "a".repeat(191)),
+            slug: "long",
+        })
+        .await?;
+
+        let error = long.deprovision().await.expect_err("too long");
+        assert!(format!("{error:#}").contains("longer than"), "{error:#}");
+        let error = long
+            .settings()
+            .put("plan", "pro")
+            .await
+            .expect_err("too long");
+        assert!(format!("{error:#}").contains("longer than"), "{error:#}");
+        let recorded = tenancy::central(laravel::db::table("tenant_deprovisions").count()).await?;
+        assert_eq!(recorded, 0);
+
+        Ok(())
+    })
+    .await
+}
+
 fn application_providing(provider: TenancyServiceProvider<Tenant>) -> Application {
+    application_configured(provider, |builder| builder)
+}
+
+/// As [`application_providing`], configured further by `configure`.
+fn application_configured(
+    provider: TenancyServiceProvider<Tenant>,
+    configure: impl FnOnce(
+        laravel::foundation::ApplicationBuilder,
+    ) -> laravel::foundation::ApplicationBuilder,
+) -> Application {
     static TESTS: AtomicU32 = AtomicU32::new(0);
 
     let builder = Application::configure()
@@ -206,6 +600,7 @@ fn application_providing(provider: TenancyServiceProvider<Tenant>) -> Applicatio
         .with_providers(move |providers| {
             providers.add(provider);
         });
+    let builder = configure(builder);
     let Ok(server) = std::env::var("TENANCY_TEST_SERVER") else {
         let directory = tempfile::tempdir().expect("a temporary directory").keep();
         let url = format!("sqlite://{}/central.sqlite?mode=rwc", directory.display());
@@ -800,6 +1195,293 @@ async fn deleting_a_synced_record_never_ends_the_attachments_of_one_whose_key_di
         };
         assert_eq!(copies(acme).await?, ["Starter"]);
         assert!(copies(globex).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+/// A store that compares names without case, as a MySQL table with a case-insensitive collation
+/// does.
+#[derive(Default)]
+struct CaseBlind(laravel::cache::MemoryStore);
+
+impl laravel::cache::Store for CaseBlind {
+    async fn get(&self, key: &str) -> laravel::Result<Option<String>> {
+        self.0.get(&key.to_lowercase()).await
+    }
+
+    async fn put(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<()> {
+        self.0.put(&key.to_lowercase(), value, ttl).await
+    }
+
+    async fn add(&self, key: &str, value: String, ttl: Duration) -> laravel::Result<bool> {
+        self.0.add(&key.to_lowercase(), value, ttl).await
+    }
+
+    async fn increment(&self, key: &str, by: i64) -> laravel::Result<Option<i64>> {
+        self.0.increment(&key.to_lowercase(), by).await
+    }
+
+    async fn forget(&self, key: &str) -> laravel::Result<bool> {
+        self.0.forget(&key.to_lowercase()).await
+    }
+
+    async fn flush(&self) -> laravel::Result<()> {
+        self.0.flush().await
+    }
+
+    async fn acquire_lock(&self, name: &str, owner: &str, ttl: Duration) -> laravel::Result<bool> {
+        self.0.acquire_lock(&name.to_lowercase(), owner, ttl).await
+    }
+
+    async fn lock_owner(&self, name: &str) -> laravel::Result<Option<String>> {
+        self.0.lock_owner(&name.to_lowercase()).await
+    }
+}
+
+#[laravel::test]
+async fn case_distinct_text_ids_have_distinct_cache_names() -> laravel::Result<()> {
+    use laravel::cache::Store;
+
+    let app = application();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let store = tenancy::cache::TenantStore::new(CaseBlind::default());
+        let hour = Duration::from_secs(3600);
+        let first = acme("AbC").await?;
+        first
+            .run(async {
+                store.put("report", "AbC's".to_owned(), hour).await?;
+                assert!(store.acquire_lock("import", "AbC", hour).await?);
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        delete(first).await?;
+
+        // A store that ignores case still keeps the second tenant's names apart from the first's.
+        let second = acme("abc").await?;
+        let (report, owner) = second
+            .run(async {
+                Ok::<_, laravel::Error>((
+                    store.get("report").await?,
+                    store.lock_owner("import").await?,
+                ))
+            })
+            .await?;
+        assert_eq!(report, None, "abc read what AbC cached");
+        assert_eq!(owner, None, "abc found AbC's lock");
+
+        Ok(())
+    })
+    .await
+}
+
+/// What the queued listener for new databases did, as `what:tenant-id`.
+static SEEDED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+#[laravel::event::listener(queued)]
+async fn seed_later(event: laravel::event::Event<tenancy::events::DatabaseCreated>) {
+    let ran = event.run(async { Ok(()) }).await;
+    let what = match &ran {
+        Ok(()) => "entered",
+        Err(error) if error.is::<tenancy::events::StaleTenantEvent>() => "stale",
+        Err(_) => "refused",
+    };
+    SEEDED
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(format!("{what}:{}", event.tenant_id()));
+}
+
+/// Replaces the tenant `second` with one whose primary key differs only in case once `first` is
+/// down, as a deletion and a sign-up between the two would.
+async fn replace_on_down(
+    event: laravel::event::Event<tenancy::events::MaintenanceModeEnabled>,
+) -> laravel::Result<()> {
+    if event.tenant_key() != "first" {
+        return Ok(());
+    }
+    let second = tenancy::central(async {
+        Tenant::query()
+            .filter(Tenant::slug.eq("second"))
+            .first()
+            .await
+    })
+    .await?
+    .expect("the second tenant");
+    delete(second).await?;
+    let successor = create!(Tenant {
+        id: "second-abc".to_owned(),
+        slug: "second",
+    })
+    .await?;
+    successor.create_database().await
+}
+
+#[laravel::test]
+async fn a_successor_whose_id_differs_only_in_case_is_never_put_down() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_configured(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .maintenance_mode(),
+        |builder| {
+            builder.with_events(|events, _| {
+                events.listen(replace_on_down);
+            })
+        },
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        for (id, slug) in [("first", "first"), ("second-AbC", "second")] {
+            create!(Tenant {
+                id: id.to_owned(),
+                slug: slug,
+            })
+            .await?
+            .create_database()
+            .await?;
+        }
+
+        app.command("tenants:down --tenant first --tenant second")
+            .await
+            .assert_exit_code(1);
+
+        // MySQL finds `second-abc` for `second-AbC`. The command selected `second-AbC`, so the
+        // tenant that has its key now is left up.
+        let successor = tenancy::central(async {
+            Tenant::query()
+                .filter(Tenant::slug.eq("second"))
+                .use_write_connection()
+                .first()
+                .await
+        })
+        .await?
+        .expect("the new tenant");
+        assert_eq!(successor.id, "second-abc");
+        assert!(!tenancy::MaintenanceMode::is_down_for_maintenance(
+            &successor
+        ));
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_text_id_that_looks_like_a_ulid_still_matches_exactly() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_configured(
+        TenancyServiceProvider::<Tenant>::new().migrations(tenant_migrations()),
+        |builder| {
+            builder.with_events(|events, _| {
+                events.listen(seed_later);
+            })
+        },
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // Text primary keys that would be one ULID, if the model's keys were ULIDs.
+        let first = acme("01ARZ3NDEKTSV4RRFFQ69G5FAV").await?;
+        delete(first).await?;
+        acme("01arz3ndektsv4rrffq69g5fav").await?;
+
+        app.command("queue:work --stop-when-empty").await;
+
+        let seeded = SEEDED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        assert_eq!(
+            seeded,
+            [
+                "stale:01ARZ3NDEKTSV4RRFFQ69G5FAV",
+                "entered:01arz3ndektsv4rrffq69g5fav"
+            ]
+        );
+        Ok(())
+    })
+    .await
+}
+
+/// Replaces the other closed tenant, whichever `tenants:prune` reaches second, with one whose
+/// primary key differs only in case and that's closed too, as a deletion and a sign-up between
+/// the two would.
+async fn replace_on_drop(
+    event: laravel::event::Event<tenancy::events::DatabaseDropped>,
+) -> laravel::Result<()> {
+    static REPLACED: AtomicBool = AtomicBool::new(false);
+
+    if REPLACED.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    let others = tenancy::central(async {
+        Tenant::query()
+            .filter(Tenant::slug.ne(event.tenant_key()))
+            .use_write_connection()
+            .get()
+            .await
+    })
+    .await?;
+    let other = others.into_iter().next().expect("the other closed tenant");
+    let (id, slug, closes_at) = (other.id.to_lowercase(), other.slug.clone(), other.closes_at);
+    delete(other).await?;
+    let successor = create!(Tenant {
+        id: id,
+        slug: slug,
+        closes_at: closes_at,
+    })
+    .await?;
+    successor.create_database().await
+}
+
+#[laravel::test]
+async fn prune_never_deletes_a_successor_whose_id_differs_only_in_case() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").is_ok_and(|isolation| isolation == "rows") {
+        return Ok(());
+    }
+    let app = application_configured(
+        TenancyServiceProvider::<Tenant>::new()
+            .migrations(tenant_migrations())
+            .closing_tenants(Tenant::closes_at),
+        |builder| {
+            builder.with_events(|events, _| {
+                events.listen(replace_on_drop);
+            })
+        },
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let closed = laravel::now().timestamp();
+        for (id, slug) in [("first-AbC", "first"), ("second-AbC", "second")] {
+            create!(Tenant {
+                id: id.to_owned(),
+                slug: slug,
+                closes_at: Some(closed),
+            })
+            .await?
+            .create_database()
+            .await?;
+        }
+
+        app.command("tenants:prune").await;
+
+        // MySQL finds the successor for the tenant the command listed in its place. The command
+        // listed another tenant, so the successor is kept, with its database.
+        let left =
+            tenancy::central(async { Tenant::query().use_write_connection().get().await }).await?;
+        let ids: Vec<&str> = left.iter().map(|tenant| tenant.id.as_str()).collect();
+        assert_eq!(ids.len(), 1, "{ids:?}");
+        assert!(ids[0].ends_with("-abc"), "{ids:?}");
+        let projects = left[0]
+            .run(async { laravel::db::table("projects").count().await })
+            .await?;
+        assert_eq!(projects, 0);
 
         Ok(())
     })

@@ -195,6 +195,7 @@ impl<W: Workflow, S> PendingStart<W, S> {
     {
         let owner = self.owner.clone();
         let caller = self.caller;
+        let starter = self.owner.clone();
 
         // Checked on every poll, not only the first: a start moved to another tenant's work
         // while Laravel saves it would otherwise hand that tenant the first one's run ID.
@@ -202,7 +203,13 @@ impl<W: Workflow, S> PendingStart<W, S> {
             owner,
             caller,
             check: same_starter,
-            inner: Box::pin(async move { send(self.checked()?).await }),
+            inner: Box::pin(async move {
+                // A run's owner may only be carried, with no binding to have checked it.
+                if let Some((key, id)) = &starter {
+                    crate::lifecycle::admit_owner(key, id).await?;
+                }
+                send(self.checked()?).await
+            }),
         })
     }
 }

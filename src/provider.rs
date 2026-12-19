@@ -1,6 +1,8 @@
 use std::marker::PhantomData;
 
+use laravel::cache::MemoryStore;
 use laravel::config::app::Environment;
+use laravel::config::cache::StoreConfig as CacheStore;
 use laravel::config::queue::{ConnectionConfig as QueueConnection, FailedJobs};
 use laravel::config::workflow::StoreConfig as WorkflowStore;
 use laravel::config::{Config, Env};
@@ -109,7 +111,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     }
 
     /// Gives each tenant settings of its own, kept in your central database: see
-    /// [`tenancy::settings`](crate::settings) for the table they need.
+    /// [`tenancy::settings`](mod@crate::settings) for the table they need.
     ///
     /// ```ignore
     /// TenancyServiceProvider::<Tenant>::new()
@@ -195,6 +197,22 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         self
     }
 
+    /// Lets tenants be torn down for good with
+    /// [`deprovision`](crate::TenantOperations::deprovision), which keeps each one's row closed.
+    /// `tenants:prune`, which the provider schedules hourly, takes up a teardown that stopped
+    /// partway. [`closing_tenants`](Self::closing_tenants) turns this on too.
+    ///
+    /// ```ignore
+    /// TenancyServiceProvider::<Tenant>::new()
+    ///     .migrations(tenant_migrations())
+    ///     .deprovisioning();
+    /// ```
+    #[must_use]
+    pub fn deprovisioning(mut self) -> Self {
+        self.abilities.deprovisioning = true;
+        self
+    }
+
     /// Loads these relations of the tenant whenever the current tenant is read, so
     /// `Tenant::current()` and [`Current<Tenant>`](crate::http::Current) hand them over already
     /// loaded.
@@ -256,6 +274,14 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             }
         }
         config.queue.batches.connection.get_or_insert(central);
+
+        // The package's tenant stores, unless the application defines a store of the same name,
+        // which boot then refuses.
+        for &name in crate::cache::STORES {
+            if !config.cache.stores.contains_key(name) {
+                config.cache.add_store(name, CacheStore::custom(name));
+            }
+        }
     }
 
     fn register(&self, app: &mut Registrar) {
@@ -271,6 +297,22 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
 
         app.discover(env!("CARGO_CRATE_NAME"));
+        app.cache()
+            .extend(crate::cache::MEMORY, |app, definition| async move {
+                Ok(crate::cache::TenantStore::packaged(
+                    MemoryStore::default(),
+                    &app.config().cache.prefix,
+                    definition.name(),
+                ))
+            })
+            .extend(crate::cache::DATABASE, |app, definition| async move {
+                crate::cache::database_store(app.config(), definition.name())
+            })
+            // Registered without the `redis` feature too, so a store using the driver reaches
+            // boot, which says how to turn the feature on.
+            .extend(crate::cache::REDIS, |app, definition| async move {
+                crate::cache::redis_store(app.config(), definition.name())
+            });
         // A tenant is put down for maintenance on purpose, so its `503`s aren't failures to log.
         app.errors()
             .dont_report::<crate::http::TenantDownForMaintenance>();
@@ -411,7 +453,18 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                 .without_overlapping();
         }
 
-        if self.abilities.closes_at.is_some() {
+        let teardown = self.abilities.deprovisioning || self.abilities.closes_at.is_some();
+        if self.provisioning.is_some() || self.abilities.pool.is_some() || teardown {
+            // A lifecycle event is recorded with the change it announces and delivered by a
+            // queued job. A process that stops before the job is queued, or a listener that
+            // fails, leaves it to this sweep.
+            app.schedule()
+                .command("tenants:dispatch-events")
+                .every_minute()
+                .without_overlapping();
+        }
+
+        if teardown {
             app.schedule()
                 .command("tenants:prune")
                 .hourly()
@@ -455,6 +508,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         tenancy.isolation()?;
         tenancy.search_path()?;
         tenancy.central_url()?;
+        check_tenant_stores(tenancy.isolation()?, tenancy.config.strict)?;
         tenancy.central_schema()?;
         // A reserved key that isn't a key would never match one, and reserve nothing.
         if let Some(entry) = tenancy
@@ -472,6 +526,12 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             return Err(laravel::Error::msg(
                 "synced models aren't supported with `TENANCY_ISOLATION=rows` yet: a copy's link column \
                  would need to be unique within each tenant. Use `database` or `schema` isolation",
+            ));
+        }
+        if tenancy.catalog.deprovisioning && tenancy.isolation()? == Isolation::Rows {
+            return Err(laravel::Error::msg(
+                "deprovisioning isn't supported with `TENANCY_ISOLATION=rows` yet: a torn-down tenant's \
+                 rows in the shared tables can't be checked gone. Use `database` or `schema` isolation",
             ));
         }
         if tenancy.catalog.closing.is_some() && tenancy.isolation()? == Isolation::Rows {
@@ -735,6 +795,132 @@ fn is_fifo(queue: &str, suffix: &str) -> bool {
     }
 
     queue.ends_with(".fifo") || format!("{queue}{suffix}").ends_with(".fifo")
+}
+
+/// Refuses a cache store your application defines under the name of one of the package's tenant
+/// stores with another driver: code that picks the store by its name would expect tenants kept
+/// apart, and get a store that shares every entry.
+fn check_tenant_stores(isolation: Isolation, strict: bool) -> laravel::Result<()> {
+    let config = laravel::config();
+    let cache = &config.cache;
+    for &name in crate::cache::RESERVED {
+        let Some(store) = cache.stores.get(name) else {
+            continue;
+        };
+        if !matches!(store, CacheStore::Custom(_)) || !store.driver().eq_ignore_ascii_case(name) {
+            return Err(laravel::Error::msg(format!(
+                "the cache store `{name}` needs the `{name}` driver, which keeps each tenant's \
+                 entries apart, but your application defines it with the `{driver}` driver: \
+                 rename your store",
+                driver = store.driver(),
+            )));
+        }
+    }
+
+    // `tenant-redis` without the feature would otherwise be an unknown store, or one the
+    // application defines with a driver every tenant shares, and never a tenant store.
+    let wants_redis = cache.default.eq_ignore_ascii_case(crate::cache::REDIS)
+        || cache.stores.contains_key(crate::cache::REDIS)
+        || cache.stores.values().any(|store| {
+            matches!(store, CacheStore::Custom(_))
+                && store.driver().eq_ignore_ascii_case(crate::cache::REDIS)
+        });
+    if cfg!(not(feature = "redis")) && wants_redis {
+        return Err(crate::cache::missing_redis_feature());
+    }
+
+    // A queue that keeps oversized payloads in the cache reads each one back in the worker
+    // before it knows the job's tenant. In a tenant store the worker can't find it, and neither
+    // in a database store on the work's own connection, which a tenant's dispatch writes to the
+    // tenant's database, or, in strict mode, where the worker reads before it's central; Laravel
+    // then drops the job as unreadable.
+    for (name, connection) in &config.queue.connections {
+        let (overflow, remedy) = match connection {
+            QueueConnection::Sqs(sqs) => (
+                sqs.overflow.as_ref(),
+                "set `SQS_OVERFLOW_STORE` to it, or name it with \
+                 `SqsOverflow::new().store(..)` if you set the connection up in code",
+            ),
+            QueueConnection::Cloud(cloud) => (
+                cloud.connection.overflow.as_ref(),
+                "pick it as the managed queue's overflow store in Laravel Cloud, or set \
+                 `CLOUD_QUEUE_OVERFLOW_STORE` to it if the overflow isn't set up there",
+            ),
+            _ => (None, ""),
+        };
+        let Some(overflow) = overflow else {
+            continue;
+        };
+        let store = overflow.store.as_deref().unwrap_or(&cache.default);
+        let leaves = crate::check::cache_leaves(cache, store);
+        let why = if leaves
+            .iter()
+            .any(|(_, store)| crate::check::is_tenant_store(store))
+        {
+            "a tenant store"
+        } else if (isolation != Isolation::Rows || strict)
+            && leaves.iter().any(|(_, store)| {
+                matches!(store, CacheStore::Database(database) if database.connection.is_none())
+            })
+        {
+            "a database store on the work's own connection"
+        } else {
+            continue;
+        };
+        return Err(laravel::Error::msg(format!(
+            "the queue connection `{name}` keeps oversized payloads in the cache store `{store}`, \
+             {why}, where a worker can't read them before it knows the job's tenant, so those \
+             jobs would be lost: give it a store every worker shares, such as `redis` or a \
+             database store on a central connection with no read replicas, and {remedy}"
+        )));
+    }
+
+    // A failover store that mixes tenant stores with others would hand an operation a tenant
+    // store refuses, or a key it can't name, to a store that shares every tenant's entries.
+    for (name, store) in &cache.stores {
+        if !matches!(store, CacheStore::Failover(_)) {
+            continue;
+        }
+        let leaves = crate::check::cache_leaves(cache, name);
+        let tenant = leaves
+            .iter()
+            .filter(|(_, store)| crate::check::is_tenant_store(store))
+            .count();
+        if tenant > 0 && tenant < leaves.len() {
+            return Err(laravel::Error::msg(format!(
+                "the failover cache store `{name}` mixes tenant stores with stores that every \
+                 tenant shares: fail over only between tenant stores, or only between others"
+            )));
+        }
+    }
+
+    // The persistent stores the application uses: the default and what it fails over to, and
+    // any it defines under a name of its own. The package's own unused stores need nothing.
+    let mut used = crate::check::cache_leaves(cache, &cache.default);
+    for name in cache.stores.keys() {
+        if crate::cache::RESERVED.contains(&name.as_str()) {
+            continue;
+        }
+        for (leaf, store) in crate::check::cache_leaves(cache, name) {
+            if !used.iter().any(|(used, _)| *used == leaf) {
+                used.push((leaf, store));
+            }
+        }
+    }
+    for (name, store) in used {
+        if !matches!(store, CacheStore::Custom(_))
+            || !crate::cache::is_persistent_driver(store.driver())
+        {
+            continue;
+        }
+        crate::cache::persistent_prefix(&cache.prefix, &name)?;
+        #[cfg(feature = "redis")]
+        if store.driver().eq_ignore_ascii_case(crate::cache::REDIS) {
+            crate::cache::redis_connections(&config, &name)?;
+        }
+    }
+
+    Ok(())
 }
 
 #[cfg(test)]

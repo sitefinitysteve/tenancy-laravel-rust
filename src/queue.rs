@@ -4,8 +4,11 @@ use laravel::event::{Event, listener};
 use laravel::queue::events::{JobOutcome, JobProcessed};
 use laravel::queue::{Attempt, Middleware, Next};
 
-use crate::scope;
+use laravel::time::ToSpan as _;
+
+use crate::scope::{self, Bound};
 use crate::tenancy::Tenancy;
+use crate::tenant::Entry;
 
 /// Runs a job as the tenant that dispatched it.
 ///
@@ -69,13 +72,62 @@ pub struct TenantAware;
 /// Returns an error when the tenant no longer exists, or its key now belongs to a later tenant,
 /// and otherwise whatever `future` returns.
 pub async fn as_tenant<T>(future: impl Future<Output = laravel::Result<T>>) -> laravel::Result<T> {
-    // Half a tenant, or one that isn't text, isn't central work: it's refused.
-    let Some((key, dispatcher)) = scope::carried()? else {
+    let tenancy = Tenancy::resolve().await;
+    let Some(tenant) = carried_tenant(&tenancy).await? else {
         // Dispatched from the central context, so it's central work, and says so: where
         // central has a connection of its own, that's the connection it runs on.
         return scope::central(future).await;
     };
-    let tenancy = Tenancy::resolve().await;
+    let (bound, _) = bound_carried(&tenancy, &tenant).await?;
+
+    scope::enter(bound, future).await
+}
+
+/// Binds the carried `tenant`, then reads it again, and returns the binding with the tenant as
+/// it is now. Binding can wait for room under `TENANCY_MAX_OPEN_TENANTS`, and meanwhile the tenant
+/// may have been deleted, given another key, moved, or closed: the job then fails rather than
+/// running against a database that's no longer that tenant's.
+async fn bound_carried(tenancy: &Tenancy, tenant: &Entry) -> laravel::Result<(Bound, Entry)> {
+    let bound = tenancy.bound(tenant).await?;
+    let latest = carried_tenant(tenancy).await?.ok_or_else(|| {
+        laravel::Error::msg(format!(
+            "the tenant `{}` that dispatched this job no longer carries over to it",
+            tenant.key
+        ))
+    })?;
+    let same = scope::same_id(&tenant.id, &latest.id, latest.ulid)
+        && latest.key == tenant.key
+        && latest.database == tenant.database
+        && latest.server == tenant.server;
+    if !same {
+        return Err(laravel::Error::msg(format!(
+            "the tenant `{}` that dispatched this job changed while the job waited to start, so \
+             it didn't run",
+            tenant.key
+        )));
+    }
+    // Let in again as it is now, as an event's entry is: not torn down, and with provisioning,
+    // ready.
+    Box::pin(crate::lifecycle::admit(tenancy, &latest)).await?;
+    Box::pin(scope::central_read(crate::provisioning::admit(
+        tenancy, &latest,
+    )))
+    .await??;
+
+    Ok((bound, latest))
+}
+
+/// The tenant that dispatched the current job or started the current workflow run, read again
+/// from the central database's writer, or `None` for work dispatched from the central context.
+///
+/// # Errors
+///
+/// Returns an error when the tenant no longer exists, or its key now belongs to a later tenant.
+async fn carried_tenant(tenancy: &Tenancy) -> laravel::Result<Option<Entry>> {
+    // Half a tenant, or one that isn't text, isn't central work: it's refused.
+    let Some((key, dispatcher)) = scope::carried()? else {
+        return Ok(None);
+    };
     // From the writer: a job can run a moment after its tenant was saved, before a replica has
     // it.
     let Some(tenant) = (tenancy.catalog.keyed)(key.clone())
@@ -97,7 +149,107 @@ pub async fn as_tenant<T>(future: impl Future<Output = laravel::Result<T>>) -> l
         )));
     }
 
-    scope::enter(tenancy.bound(&tenant).await?, future).await
+    Ok(Some(tenant))
+}
+
+impl TenantAware {
+    /// Runs the job as the tenant that dispatched it, like [`TenantAware`], but puts it back on
+    /// its queue while that tenant is down for maintenance, to try again a minute later:
+    ///
+    /// ```ignore
+    /// #[job(retry_for = 1.hours())]
+    /// impl IndexProjects {
+    ///     fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+    ///         TenantAware.wait_for_maintenance()
+    ///     }
+    ///
+    ///     async fn handle(self) -> laravel::Result<()> {
+    ///         // ...
+    ///     }
+    /// }
+    /// ```
+    ///
+    /// Each wait is an attempt, so give the job tries or `retry_for` to outlast your longest
+    /// maintenance: a job that runs out fails without running, as any other does. A job already
+    /// running when the tenant goes down carries on. Without
+    /// [`maintenance_mode`](crate::TenancyServiceProvider::maintenance_mode) it's the same as
+    /// [`TenantAware`], and so is a job dispatched from the central context.
+    ///
+    /// The tenant is checked first, as [`TenantAware`] checks it: a job whose tenant was deleted,
+    /// or whose key belongs to a later tenant, fails rather than waiting. On the `sync`
+    /// connection, which can't put a job back, a job for a tenant that's down fails.
+    #[must_use]
+    pub fn wait_for_maintenance(self) -> impl Middleware {
+        WaitForMaintenance
+    }
+}
+
+/// [`TenantAware::wait_for_maintenance`].
+#[derive(Debug, Clone, Copy)]
+struct WaitForMaintenance;
+
+impl Middleware for WaitForMaintenance {
+    async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        let tenancy = Tenancy::resolve().await;
+        if tenancy.catalog.maintain.is_none() {
+            return TenantAware.handle(attempt, next).await;
+        }
+        let output = async {
+            let Some(tenant) = carried_tenant(&tenancy).await? else {
+                // Dispatched centrally: central work, as under `TenantAware`.
+                return scope::central(next.run()).await;
+            };
+            // Bound first when it's up, and read again once bound: it may have gone down while
+            // the job waited for room.
+            let (bound, tenant) = if tenant.down {
+                (None, tenant)
+            } else {
+                let (bound, latest) = bound_carried(&tenancy, &tenant).await?;
+                (Some(bound), latest)
+            };
+            if let (Some(bound), false) = (bound, tenant.down) {
+                scope::enter(bound, next.run()).await
+            } else {
+                // Only a tenant that may run would wait: one that's mid-rename, or not ready,
+                // fails as it would under `TenantAware`.
+                crate::tenant::refuse_mid_rename(&tenant)?;
+                // A tenant torn down while down fails the job rather than put it back to wait.
+                Box::pin(crate::lifecycle::admit(&tenancy, &tenant)).await?;
+                // In the caller's central transaction when there is one, as binding reads it: a
+                // job on the `sync` connection runs inside its caller's work.
+                Box::pin(scope::central_read(crate::provisioning::admit(
+                    &tenancy, &tenant,
+                )))
+                .await??;
+                if runs_now(attempt.connection()) {
+                    return Err(laravel::Error::msg(format!(
+                        "the tenant `{}` is down for maintenance, and a job on the `{}` connection \
+                         can't be put back to wait for it",
+                        tenant.key,
+                        attempt.connection()
+                    )));
+                }
+                attempt.release(60.seconds());
+
+                Ok(())
+            }
+        }
+        .await;
+        // Noted for the same reason as `TenantAware`'s, whether the job ran, was put back or was
+        // refused: none of them ran it centrally without the middleware.
+        laravel::context::add_hidden(RAN, attempt.name());
+
+        output
+    }
+}
+
+/// Whether the queue connection runs jobs as they're dispatched, so it can't put one back.
+pub(crate) fn runs_now(connection: &str) -> bool {
+    connection == "sync"
+        || matches!(
+            laravel::config().queue.connections.get(connection),
+            Some(laravel::config::queue::ConnectionConfig::Sync)
+        )
 }
 
 impl Middleware for TenantAware {

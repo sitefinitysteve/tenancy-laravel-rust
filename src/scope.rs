@@ -136,6 +136,29 @@ fn holding(context: &Context) -> Option<Arc<Bound>> {
     framework::local::<Holding>(context).0.get().cloned()
 }
 
+/// Set on the context `central` makes inside work that carries a tenant without binding it, as
+/// a job without `TenantAware` dispatched by a tenant does, or a workflow's step before
+/// `as_tenant`. The central work leaves the carried tenant behind, but it's that tenant's work
+/// all the same, so what only central work may do stays refused there.
+#[derive(Default)]
+struct Carrying(OnceLock<()>);
+
+fn carrying(context: &Context) -> bool {
+    framework::local::<Carrying>(context).0.get().is_some()
+}
+
+/// Whether the current work is a tenant's: bound to one, carrying one, or central work inside
+/// either, through `tenancy::central`.
+///
+/// # Errors
+///
+/// Returns an error when the work carries a damaged tenant identity.
+pub(crate) fn in_tenant_work() -> laravel::Result<bool> {
+    Ok(holds_tenant()
+        || carried()?.is_some()
+        || Context::current().is_some_and(|context| carrying(&context)))
+}
+
 #[derive(Default)]
 struct Slot(OnceLock<Arc<Bound>>);
 
@@ -190,6 +213,11 @@ pub(crate) fn current() -> Option<Arc<Bound>> {
     held(&context).filter(|_| !on_central() && !nowhere())
 }
 
+/// The tenant the current work is bound to, even while it runs on another connection.
+pub(crate) fn held_tenant() -> Option<Arc<Bound>> {
+    held(&Context::current()?)
+}
+
 /// Whether the current request, or other work, has been bound to a tenant at any point, even
 /// when the code asking runs around that binding, back on the central database.
 pub(crate) fn ever_bound() -> bool {
@@ -238,6 +266,88 @@ pub(crate) fn tenant_in(helper: &str) -> Option<(String, String)> {
     assert_nameable(helper, &bound.key, &bound.id);
 
     Some((bound.key.clone(), name_id(&bound.id)))
+}
+
+/// Whose entry a tenant cache store reads or writes for the current work.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Owner {
+    Central,
+    /// A tenant's key and primary key, as the primary key is written in a name.
+    Tenant {
+        key: String,
+        id: String,
+    },
+}
+
+/// Whose entry a tenant cache store reads or writes for the current work, asked again on every
+/// operation.
+///
+/// Work bound to a tenant is that tenant's only while it's on the tenant's connection: the code
+/// around a request's identification shares its context but runs on the central connection, and
+/// so is neither. Work bound to no tenant is central only when it's clean: on the central
+/// connection, carrying no tenant a job or workflow step would run as.
+///
+/// # Errors
+///
+/// Returns an error outside the application; in work that carries a tenant but isn't bound to it
+/// yet, such as a queued job before `TenantAware` runs; in work that names half a tenant; with
+/// `TENANCY_STRICT` in work that's neither a tenant's nor central; and in work on another
+/// connection than its own. None of them can be told whose entries they'd read, and none is
+/// central.
+pub(crate) fn owner() -> laravel::Result<Owner> {
+    let Some(context) = Context::current() else {
+        return Err(laravel::Error::msg(
+            "a tenant cache store was used outside the application, where there's no telling \
+             which tenant the work belongs to: use it while a request, command or job runs, or \
+             in a task spawned with `laravel::task::spawn`",
+        ));
+    };
+    let carried = carried()?;
+    let default = db::manager().default_connection_name();
+    if let Some(bound) = held(&context) {
+        if default != bound.connection {
+            return Err(laravel::Error::msg(
+                "a tenant cache store was used by work bound to a tenant but no longer on its \
+                 connection, such as a global middleware after the request's tenant was \
+                 identified: run that work inside `tenancy::central(..)`, or as the tenant",
+            ));
+        }
+        let carries_another = carried
+            .as_ref()
+            .is_some_and(|(key, id)| *key != bound.key || !same_id(id, &bound.id, bound.ulid));
+        if !crate::tenancy::is_key(&bound.key) || !nameable(&bound.id) || carries_another {
+            return Err(laravel::Error::msg(
+                "a tenant cache store can't name this work's tenant: its key or primary key can't \
+                 go in a name, or the work carries another tenant",
+            ));
+        }
+
+        return Ok(Owner::Tenant {
+            key: bound.key.clone(),
+            id: name_id(&bound.id),
+        });
+    }
+    if carried.is_some() {
+        return Err(laravel::Error::msg(
+            "a tenant cache store was used by work that carries a tenant but doesn't run as it \
+             yet, such as a queued job before its `TenantAware` middleware: use the cache inside \
+             the job's handler, or in `tenancy::central(..)` for central entries",
+        ));
+    }
+    if default == NOWHERE {
+        return Err(laravel::Error::msg(
+            "a tenant cache store was used in work that's neither a tenant's nor central: with \
+             `TENANCY_STRICT`, use it as a tenant, or inside `tenancy::central(..)`",
+        ));
+    }
+    if default != central_connection() {
+        return Err(laravel::Error::msg(
+            "a tenant cache store was used by work on a connection that's neither the central one \
+             nor a tenant's: use it inside `tenancy::central(..)` for central entries",
+        ));
+    }
+
+    Ok(Owner::Central)
 }
 
 /// A primary key as it goes in a name. Some stores compare names without regard to case, such as
@@ -307,7 +417,7 @@ pub(crate) fn same_id(recorded: &str, id: &str, ulid: bool) -> bool {
 
 /// Whether `text` is a ULID, in either case: 26 characters of Crockford's base 32, the first no
 /// higher than `7`.
-fn is_ulid(text: &str) -> bool {
+pub(crate) fn is_ulid(text: &str) -> bool {
     text.len() == 26
         && text.starts_with(|first: char| ('0'..='7').contains(&first))
         && text.bytes().all(|byte| {
@@ -432,9 +542,14 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     }
 
     let holder = held(&context).or_else(|| holding(&context));
+    let carries =
+        hidden.contains_key(HIDDEN) || hidden.contains_key(HIDDEN_ID) || carrying(&context);
     let fresh = framework::fresh(&context);
     if let Some(holder) = holder {
         let _ = framework::local::<Holding>(&fresh).0.set(holder);
+    }
+    if carries {
+        let _ = framework::local::<Carrying>(&fresh).0.set(());
     }
     logged.remove(VALUE);
     hidden.remove(HIDDEN);
@@ -445,6 +560,58 @@ pub async fn central<F: Future>(future: F) -> F::Output {
         framework::finishing(future),
     )))
     .await
+}
+
+/// Runs `future` in a central context of its own that starts empty: none of the caller's context
+/// values, `once` results, request or transactions, on the central connection. For the package's
+/// own work that serves many tenants one after another, such as delivering lifecycle events, so
+/// nothing one tenant's listener leaves in its context reaches the next tenant's.
+pub(crate) async fn clean_central<F: Future>(future: F) -> F::Output {
+    let fresh = framework::fresh(&context("tenancy::central()"));
+
+    Box::pin(fresh.scope(db::using_connection(
+        central_connection(),
+        framework::finishing(future),
+    )))
+    .await
+}
+
+/// Runs `future`, the package's own read or write of central data, as [`central`] does, but inside
+/// the caller's transaction on the central connection when there is one, whatever tenant the work
+/// runs as and whatever connection it has selected. A tenant created in that transaction, or a pending
+/// tenant handed out in it, is then seen as the transaction left it, not as it was committed.
+///
+/// # Errors
+///
+/// Returns an error when the central connection isn't configured.
+pub(crate) async fn central_read<F: Future>(future: F) -> laravel::Result<F::Output> {
+    if !db::connection(&central_connection())?.in_transaction() {
+        return Ok(central(future).await);
+    }
+    let context = context("tenancy::central()");
+    let (mut logged, mut hidden) = framework::values(&context);
+    if held(&context).is_none() && !hidden.contains_key(HIDDEN) && on_central() {
+        return Ok(future.await);
+    }
+
+    // A context of its own, as `central` makes, that keeps the caller's transactions. Only the
+    // central one is reached from it: no tenant is bound to it, so a tenant's connection refuses
+    // its queries.
+    let holder = held(&context).or_else(|| holding(&context));
+    let fresh = framework::fresh_in_transaction(&context);
+    if let Some(holder) = holder {
+        let _ = framework::local::<Holding>(&fresh).0.set(holder);
+    }
+    logged.remove(VALUE);
+    hidden.remove(HIDDEN);
+    hidden.remove(HIDDEN_ID);
+    framework::restore_values(&fresh, logged, hidden);
+
+    Ok(Box::pin(fresh.scope(db::using_connection(
+        central_connection(),
+        framework::finishing(future),
+    )))
+    .await)
 }
 
 tokio::task_local! {

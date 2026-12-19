@@ -3,6 +3,7 @@
 mod common;
 
 use common::{Tenant, tenant};
+use laravel::config::cache::StoreConfig;
 use laravel::db;
 use laravel::model::create;
 use tenancy::Synced as _;
@@ -420,6 +421,114 @@ async fn a_cache_store_every_tenant_shares_is_warned_about() -> laravel::Result<
     assert_eq!(
         cache_codes([("CACHE_STORE", "memory")]).await?,
         ["cache-shared"]
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenant_store_default_gets_only_the_queue_lock_warning() -> laravel::Result<()> {
+    for store in ["tenant-memory", "tenant-database"] {
+        let findings = cache_findings(common::configure().with_env("CACHE_STORE", store)).await?;
+        let codes: Vec<&str> = findings.iter().map(|(code, _)| code.as_str()).collect();
+        assert_eq!(codes, ["cache-tenant-queue-locks"], "{store}: {findings:?}");
+    }
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_checker_recognizes_drivers_even_under_other_names() -> laravel::Result<()> {
+    let findings = cache_findings(
+        common::configure()
+            .with_env("CACHE_STORE", "shared")
+            .with_config(|config, _| {
+                config
+                    .cache
+                    .add_store("shared", StoreConfig::custom("TENANT-DATABASE"));
+            }),
+    )
+    .await?;
+    let codes: Vec<&str> = findings.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["cache-tenant-queue-locks"]);
+    assert!(findings[0].1.contains("`shared`"), "{}", findings[0].1);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn renaming_a_raw_store_does_not_hide_its_warning() -> laravel::Result<()> {
+    let findings = cache_findings(
+        common::configure()
+            .with_env("CACHE_STORE", "tenant-cache")
+            .with_config(|config, _| {
+                config.cache.add_store("tenant-cache", StoreConfig::Memory);
+            }),
+    )
+    .await?;
+    let codes: Vec<&str> = findings.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["cache-shared"]);
+    assert!(
+        findings[0].1.contains("`tenant-memory`"),
+        "{}",
+        findings[0].1
+    );
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn the_checker_warns_once_for_a_tenant_default_even_through_failover() -> laravel::Result<()>
+{
+    let codes = cache_findings(
+        common::configure()
+            .with_env("CACHE_STORE", "scoped")
+            .with_config(|config, _| {
+                config.cache.add_store(
+                    "scoped",
+                    StoreConfig::failover(["tenant-database", "tenant-memory"]),
+                );
+            }),
+    )
+    .await?;
+    let codes: Vec<&str> = codes.iter().map(|(code, _)| code.as_str()).collect();
+    assert_eq!(codes, ["cache-tenant-queue-locks"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_tenant_store_used_by_name_alone_gets_no_queue_lock_warning() -> laravel::Result<()> {
+    // The default is Laravel's memory store; the tenant stores are only there to use by name.
+    let codes = cache_codes([("CACHE_STORE", "memory")]).await?;
+    assert_eq!(codes, ["cache-shared"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_custom_driver_is_warned_about_as_unverified() -> laravel::Result<()> {
+    let findings = cache_findings(
+        common::configure()
+            .with_env("CACHE_STORE", "reports")
+            .with_config(|config, _| {
+                config
+                    .cache
+                    .add_store("reports", StoreConfig::custom("reports"));
+            })
+            .with_services(|app| {
+                app.cache().extend("reports", |_app, _definition| async {
+                    Ok(laravel::cache::MemoryStore::default())
+                });
+            }),
+    )
+    .await?;
+    assert_eq!(findings.len(), 1, "{findings:?}");
+    assert_eq!(findings[0].0, "cache-shared");
+    assert!(
+        findings[0].1.contains("could not verify"),
+        "{}",
+        findings[0].1
     );
 
     Ok(())

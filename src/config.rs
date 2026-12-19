@@ -256,6 +256,17 @@ pub enum Isolation {
     Rows,
 }
 
+impl Isolation {
+    /// The isolation's name, as `TENANCY_ISOLATION` gives it.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Database => "database",
+            Self::Schema => "schema",
+            Self::Rows => "rows",
+        }
+    }
+}
+
 impl FromStr for Isolation {
     type Err = String;
 

@@ -38,6 +38,23 @@ pub async fn impersonate(/* tenant and user from your admin screen */) -> larave
 
 `url` makes a token and returns the link on the tenant's domain. The third argument is where the admin lands once signed in: a path on the tenant's domain. `sign_in` redeems the token, signs the admin in as the user, and redirects. Its response is never cached and sends no referrer, so the token isn't left anywhere. A token that's refused, or names a user the tenant doesn't have, gets a `403`.
 
+Once the admin is signed in, before the redirect, `sign_in` dispatches `tenancy::events::ImpersonationSignedIn`, so you can keep an audit log:
+
+```rust
+use laravel::event::{Event, listener};
+use tenancy::events::ImpersonationSignedIn;
+
+#[listener(queued)]
+pub async fn audit_impersonation(event: Event<ImpersonationSignedIn>) -> laravel::Result<()> {
+    tenancy::central(async {
+        AuditEntry::record(event.tenant_id(), event.user_id(), event.impersonator_id()).await
+    })
+    .await
+}
+```
+
+It names the tenant by `tenant_key()` and `tenant_id()`, the user by `user_id()`, their primary key as your user model writes it, and whoever the token named with `impersonator` by `impersonator_id()`, all as text. It holds nothing else: no token, no redirect, nothing from the session. It's dispatched only when someone is signed in. Making a token, a refused token and a missing user dispatch nothing. A listener's error is reported, and the admin is still signed in. It's a record, so it has no `run`. Redeeming a token yourself with [`redeem`](#signing-in-yourself) dispatches nothing, and there's no event when an impersonation ends, since the package doesn't end one.
+
 ::: danger Protect this route
 Anyone who can generate an impersonation token can sign in as any user of any tenant. Always protect this route with your central app's admin authentication and authorization.
 :::

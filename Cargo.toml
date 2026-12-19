@@ -14,12 +14,19 @@ include = ["/src/**", "/docs/guide/**", "/skills/**", "/Cargo.toml", "/README.md
 [lib]
 name = "tenancy"
 
+[features]
+# The `tenant-redis` cache store, on Laravel Rust's Redis support.
+redis = ["laravel-rust/redis"]
+
 [dependencies]
 # Any 0.4 release. `src/framework.rs` uses internals that a patch release could change,
 # so CI runs every job on the oldest version and on the newest, and checks the newest every day.
 laravel-rust = { version = ">=0.4.0, <0.5", default-features = false, features = ["database"] }
 laravel-internals = { package = "laravel-rust-database", version = ">=0.4.0, <0.5", default-features = false, features = ["database"] }
 hmac = "0.13"
+# To catch a panicking listener, as Laravel Rust's queue worker does. Laravel Rust already depends
+# on it.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

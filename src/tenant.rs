@@ -9,7 +9,7 @@ use laravel::db::{self, Value};
 use laravel::model::{Column, IntoEager, Model, ModelList};
 use laravel::time::Timestamp;
 
-use crate::events::{Announce, Happened};
+use crate::events::Happened;
 use crate::tenancy::Tenancy;
 use crate::{framework, scope};
 
@@ -229,6 +229,10 @@ fn text_of<T: Model>(tenant: &T, column: &str) -> Option<String> {
 ///
 /// A tenant that's down answers its requests with a `503`, and its jobs and your commands still
 /// run.
+///
+/// The commands call the two methods inside a central transaction, with the tenant's row locked.
+/// Write through the model, or a query on its connection, so the write joins that transaction: a
+/// write through another connection to the central database would wait for the lock.
 pub trait MaintenanceMode: Tenantable {
     /// Whether the tenant is down for maintenance.
     fn is_down_for_maintenance(&self) -> bool;
@@ -295,6 +299,12 @@ pub trait HasPending: Tenantable {
     ///     Ok(claimed == 1)
     /// }
     /// ```
+    ///
+    /// Make the update on the model's own connection, as above, with nothing else: no other
+    /// connection, no remote calls, and nothing that commits on its own.
+    /// [`pull_pending`](TenantOperations::pull_pending) and `tenants:pending-clear` call it inside
+    /// a central transaction with the tenant's row locked, so an update made through another
+    /// connection would wait for that lock for good.
     ///
     /// `tenants:pending-clear` claims each tenant before it deletes it, so it never deletes one a
     /// customer has just been given.
@@ -421,7 +431,9 @@ pub trait TenantOperations: Tenantable {
         async move {
             let tenancy = Tenancy::resolve().await;
             tenancy.refuse_reserved(&tenant.key)?;
-            tenancy.build(&tenant).await?;
+            // Boxed, like the other two: a build in a caller's transaction, with listeners that
+            // run at once, nests deep enough to overflow a thread's stack in a debug build.
+            Box::pin(tenancy.build(&tenant)).await?;
 
             Ok(())
         }
@@ -436,7 +448,7 @@ pub trait TenantOperations: Tenantable {
     fn migrate(&self) -> impl Future<Output = Result<usize>> + Send {
         let tenant = Entry::of(self);
 
-        async move { Tenancy::resolve().await.migrate(&tenant, |_| {}).await }
+        async move { Box::pin(Tenancy::resolve().await.migrate(&tenant, |_| {})).await }
     }
 
     /// Drops the tenant's database, with everything in it. Delete the tenant's row afterwards.
@@ -447,10 +459,10 @@ pub trait TenantOperations: Tenantable {
     fn drop_database(&self) -> impl Future<Output = Result<()>> + Send {
         let tenant = Entry::of(self);
 
-        async move { Tenancy::resolve().await.drop_database(&tenant).await }
+        async move { Box::pin(Tenancy::resolve().await.drop_database(&tenant)).await }
     }
 
-    /// The tenant's own [settings](crate::settings), which you can read and write from anywhere,
+    /// The tenant's own [settings](crate::settings()), which you can read and write from anywhere,
     /// without running as the tenant:
     ///
     /// ```ignore
@@ -704,8 +716,65 @@ pub trait TenantOperations: Tenantable {
         crate::closing::reopen(self)
     }
 
-    /// Claims a pending tenant for a new customer, or returns `None` when there are none left.
-    /// Only a tenant whose database is fully built is handed out.
+    /// Tears the tenant down for good: no new work runs as it from the moment the teardown is
+    /// claimed, then its database, schema or file, and its accounts, are dropped, and its row is
+    /// kept, closed, for billing or audit. Returns the teardown, which finishes here unless an
+    /// attempt fails, or another process is working on it at that moment: then it's returned
+    /// as it is, and that process finishes it.
+    ///
+    /// ```ignore
+    /// let teardown = acme.deprovision().await?;
+    /// if !teardown.is_complete() {
+    ///     // Another process, such as `tenants:prune`, is tearing it down now.
+    /// }
+    /// ```
+    ///
+    /// Calling it again returns the same teardown, and never starts another. A teardown that
+    /// fails partway keeps the tenant closed, and `tenants:prune`, which the provider schedules
+    /// hourly, takes it up again where it stopped. A
+    /// [`TenantDeprovisioned`](crate::events::TenantDeprovisioned) event is delivered once it
+    /// finishes. A tenant can't be opened again: give the customer a new tenant.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn on
+    /// [`deprovisioning`](crate::TenancyServiceProvider::deprovisioning) or
+    /// [`closing_tenants`](crate::TenancyServiceProvider::closing_tenants), in a tenant's work or
+    /// a central transaction, for a pending tenant, for a tenant still being provisioned, when the
+    /// tenant changed since this value was loaded, and when an attempt fails: the teardown is
+    /// then claimed, and [`deprovisioning`](Self::deprovisioning) finds it.
+    fn deprovision(&self) -> impl Future<Output = Result<crate::lifecycle::Deprovisioning>> + Send {
+        let tenant = Entry::of(self);
+
+        async move {
+            // A value loaded while the tenant was pending, kept after a sign-up was handed it,
+            // would otherwise retire that customer: the row it finds is theirs now.
+            let pending = (Tenancy::resolve().await.catalog.pending_of)(self as &dyn Any);
+            Box::pin(crate::lifecycle::deprovision(Entry { pending, ..tenant })).await
+        }
+    }
+
+    /// The tenant's teardown, or `None` for a tenant that has none, read from the central
+    /// database's writer.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the provider doesn't turn on
+    /// [`deprovisioning`](crate::TenancyServiceProvider::deprovisioning) or
+    /// [`closing_tenants`](crate::TenancyServiceProvider::closing_tenants), and when the record
+    /// can't be read.
+    fn deprovisioning(
+        &self,
+    ) -> impl Future<Output = Result<Option<crate::lifecycle::Deprovisioning>>> + Send {
+        let tenant = Entry::of(self);
+
+        async move { Box::pin(crate::lifecycle::deprovisioning(tenant)).await }
+    }
+
+    /// Claims a pending tenant for a new customer, or returns `None` when none is free. Only a
+    /// tenant whose database is fully built is handed out, and one another transaction holds a
+    /// lock on, such as another sign-up's, is passed over rather than waited for, so `None` can
+    /// mean the free ones are all being claimed right now.
     ///
     /// ```ignore
     /// let tenant = match Tenant::pull_pending().await? {
@@ -716,6 +785,19 @@ pub trait TenantOperations: Tenantable {
     ///
     /// Then give it the customer's name. Keep its key: the key names the database that was built
     /// for it.
+    ///
+    /// Called in central work inside a central transaction, the claim commits or rolls back with
+    /// it. Called from another tenant's work, with another connection selected, or in strict mode
+    /// outside [`central`](crate::central), it claims in a central context of its own and commits
+    /// on its own. Either
+    /// way, what's written to the tenant's database isn't part of your central transaction: if
+    /// the claim rolls back, the tenant goes back to the pool with whatever was written to it.
+    /// Write the customer's own
+    /// data only once your outermost central transaction has committed: after it returns, or
+    /// from a callback registered with `tx.after_commit(..)` on the handle of the transaction or
+    /// savepoint that called this, which goes if that savepoint rolls back. An ambient
+    /// `laravel::db::after_commit` inside a transaction on another connection runs when that one
+    /// commits, even if your central transaction then rolls back.
     ///
     /// # Errors
     ///
@@ -734,15 +816,108 @@ pub trait TenantOperations: Tenantable {
             }
 
             scope::central(async {
-                for mut tenant in Self::only_pending().await? {
-                    // A tenant whose database is still being built, or failed to be, isn't ready
-                    // for a customer, and another sign-up may claim one first. Either is passed
-                    // over.
-                    if tenant.is_pending()
-                        && matches!(tenancy.is_built(&Entry::of(&tenant)).await, Ok(true))
-                        && tenant.claim_pending().await?
+                // Checked first: a hand-out records its event there, and a missing table would
+                // otherwise look like a pool with nothing ready in it.
+                crate::lifecycle::require(&tenancy).await?;
+                for candidate in Self::only_pending().await? {
+                    let selected = Entry::of(&candidate);
+                    // A tenant this application is handing out already, in a transaction that
+                    // hasn't ended, is passed over: its row is locked until then, and the work
+                    // waiting for it may be the work holding it.
+                    if !candidate.is_pending()
+                        || crate::events::is_handing_out(&tenancy, &selected.id)
                     {
-                        return Ok(Some(tenant));
+                        continue;
+                    }
+                    // A tenant whose database is still being built, or failed to be, isn't ready
+                    // for a customer. Checked before anything is locked, as it reaches the
+                    // tenant's database server.
+                    // Checked afresh, even on a warm pool: a warm pool says where the tenant was a
+                    // moment ago, not that the database there is still its own.
+                    if !matches!(tenancy.is_built_checked(&selected).await, Ok(true)) {
+                        continue;
+                    }
+                    let Some(id) = crate::sync::parse_key::<Self::Key>(&selected.id) else {
+                        continue;
+                    };
+                    // Claimed with its row locked, and only while it's still the tenant that was
+                    // checked: the same primary key, as text too, the same key, database and
+                    // server. Another sign-up may have claimed it, or another tenant replaced it,
+                    // meanwhile.
+                    // Boxed, so a sign-up inside transactions of its own keeps a small future.
+                    let claimed = Box::pin(laravel::db::transaction(async |tx| {
+                        let same = |found: &Entry| {
+                            scope::same_id(&selected.id, &found.id, found.ulid)
+                                && found.key == selected.key
+                                && found.database == selected.database
+                                && found.server == selected.server
+                        };
+                        // A row another transaction holds a lock on is passed over rather than
+                        // waited for: the work holding it may be the work waiting for this
+                        // sign-up, as when an event of the caller's checked the tenant in a
+                        // central transaction that's still open.
+                        let Some(mut tenant) =
+                            framework::find_locked_skipping::<Self>(id.clone()).await?
+                        else {
+                            return Ok(None);
+                        };
+                        if !same(&Entry::of(&tenant))
+                            || !tenant.is_pending()
+                            || !tenant.claim_pending().await?
+                        {
+                            return Ok(None);
+                        }
+                        // A closing date the pending tenant had isn't the customer's: cleared in
+                        // the claim's transaction, so `tenants:prune` never tears down the tenant
+                        // it was handed to, even one that listed it a moment before.
+                        (tenancy.catalog.teardown.clear_closing)(Entry::of(&tenant)).await?;
+                        // Read back what the claim wrote: a claim that wrote with a query leaves
+                        // `tenant` as it was.
+                        let claimed = framework::find_locked::<Self>(id.clone())
+                            .await?
+                            .filter(|claimed| same(&Entry::of(claimed)))
+                            .ok_or_else(|| {
+                                laravel::Error::msg(format!(
+                                    "the pending tenant `{}` changed while it was claimed, so it \
+                                     wasn't handed out",
+                                    selected.key
+                                ))
+                            })?;
+                        if claimed.is_pending() {
+                            return Err(laravel::Error::msg(format!(
+                                "`claim_pending` returned `true`, but `is_pending` says `{}` is \
+                                 still pending, so it wasn't handed out",
+                                selected.key
+                            )));
+                        }
+                        let handing_out = crate::events::handed_out(&tenancy, &selected.id);
+                        crate::events::until_central_transaction_ends(handing_out).await?;
+                        // Recorded in the claim's transaction, from the row as the claim left it,
+                        // so the event goes out only if the claim commits. Its delivery is
+                        // started once this transaction's outermost one commits, and dropped
+                        // with it if it rolls back.
+                        let handed = Entry::of(&claimed);
+                        let operation = laravel::str::ulid().to_string();
+                        crate::lifecycle::record(&crate::lifecycle::Fact {
+                            kind: crate::lifecycle::Kind::Ready,
+                            operation: operation.clone(),
+                            tenant_id: handed.id.clone(),
+                            tenant_key: handed.key.clone(),
+                            location: tenancy.location(&handed)?,
+                            source: crate::lifecycle::Source::Pool,
+                        })
+                        .await?;
+                        tx.after_commit(move || async move {
+                            crate::lifecycle::wake(crate::lifecycle::Kind::Ready, operation).await;
+                            Ok(())
+                        })
+                        .await?;
+
+                        Ok(Some(claimed))
+                    }))
+                    .await?;
+                    if claimed.is_some() {
+                        return Ok(claimed);
                     }
                 }
 
@@ -888,9 +1063,23 @@ async fn rename<T: TenantOperations>(tenant: &mut T, key: String) -> Result<()> 
     let result =
         scope::central(async {
             db::transaction(async |_| {
-            let Some(before) = framework::locked_row(&handle).await? else {
+            // A database that compares keys without case can find a later tenant whose primary
+            // key differs from this value's only in case: that one isn't this value's tenant.
+            let Some(before) = framework::locked_row(&handle)
+                .await?
+                .filter(|row| scope::same_id(&Entry::of(row).id, &loaded.id, loaded.ulid))
+            else {
                 return Err(cant_rename(&loaded.key, "it was deleted"));
             };
+            // A value loaded while the tenant was pending names, once a sign-up was handed it, the
+            // customer's tenant: renaming it would give back the customer's model in its place.
+            let pending = |tenant: &T| (tenancy.catalog.pending_of)(tenant as &dyn std::any::Any);
+            if pending(&handle) != pending(&before) {
+                return Err(cant_rename(
+                    &loaded.key,
+                    "it was handed to a sign-up since this value was loaded: load it again",
+                ));
+            }
             // Checked against the row, locked: a value kept past another rename, or one loaded for a
             // tenant removed since, whose primary key another tenant was given, would otherwise
             // rename that tenant, and hand it what's recorded under the key the value has.
@@ -938,6 +1127,13 @@ async fn rename<T: TenantOperations>(tenant: &mut T, key: String) -> Result<()> 
                     &loaded.key,
                     "it's being provisioned: rename it once it's ready, or once its provisioning \
                      is cancelled",
+                ));
+            }
+            // A teardown records the key and target it tears down, and finds the tenant by them.
+            if crate::lifecycle::deprovisioning_of(&tenancy, &loaded).await? {
+                return Err(cant_rename(
+                    &loaded.key,
+                    "it's being torn down, or was, and its primary key is closed for good",
                 ));
             }
             refuse_reclaiming(&tenancy, &loaded, &previous, &key).await?;
@@ -1174,19 +1370,18 @@ pub(crate) struct Catalog {
     pub all: Arc<dyn Fn() -> Boxed<Vec<Entry>> + Send + Sync>,
     /// Puts the tenant with the key down for maintenance, or brings it back up, when the provider
     /// turns maintenance mode on.
-    pub maintain: Option<fn(String, bool) -> Boxed<()>>,
+    pub maintain: Option<fn(Entry, bool) -> Boxed<()>>,
     /// The pool of pending tenants, when the provider turns it on.
     pub pending: Option<Pending>,
     /// Closing tenants, when the provider turns them on.
     pub closing: Option<crate::closing::Closing>,
+    /// Whether the provider turns on `.deprovisioning()`.
+    pub deprovisioning: bool,
+    /// What teardown does to the application's model.
+    pub teardown: crate::lifecycle::Teardown,
     /// The column of the application's model that holds when a tenant closes, as a
     /// [`ClosesAt`](crate::closing::ClosesAt).
     pub closes_at: Option<Arc<dyn Any + Send + Sync>>,
-    /// Deletes the row of the tenant with the key.
-    pub delete: fn(String) -> Boxed<()>,
-    /// Reads the tenant whose primary key, as text, is the one given, ready to have an event
-    /// dispatched about it.
-    pub announcer: fn(String) -> Boxed<Option<Announce>>,
     /// The URL of the path given on the current tenant's domain, or `None` when the tenant the
     /// current work runs as can't be found.
     pub url: fn(String) -> Boxed<Option<String>>,
@@ -1198,17 +1393,22 @@ pub(crate) struct Catalog {
     /// Every tenant whose key is the one given: more than one when keys aren't unique. Read
     /// from the central database's writer.
     pub keyed: Named,
+    /// Whether a value of the application's model is pending, as it was loaded, when the
+    /// provider turns pending tenants on.
+    pub pending_of: PendingOf,
 }
 
 type Named = Arc<dyn Fn(String) -> Boxed<Vec<Entry>> + Send + Sync>;
+type PendingOf = Arc<dyn Fn(&dyn Any) -> bool + Send + Sync>;
 
 /// What the provider turns on for the application's tenant model, beyond [`Tenantable`].
 pub(crate) struct Abilities<T> {
     pub down: Option<fn(&T) -> bool>,
     pub pending: Option<fn(&T) -> bool>,
-    pub maintain: Option<fn(String, bool) -> Boxed<()>>,
+    pub maintain: Option<fn(Entry, bool) -> Boxed<()>>,
     pub pool: Option<Pending>,
     pub closes_at: Option<crate::closing::ClosesAt<T>>,
+    pub deprovisioning: bool,
     pub find_with: Option<Load<T>>,
 }
 
@@ -1220,6 +1420,7 @@ impl<T> Default for Abilities<T> {
             maintain: None,
             pool: None,
             closes_at: None,
+            deprovisioning: false,
             find_with: None,
         }
     }
@@ -1233,6 +1434,7 @@ impl<T> Clone for Abilities<T> {
             maintain: self.maintain,
             pool: self.pool,
             closes_at: self.closes_at,
+            deprovisioning: self.deprovisioning,
             find_with: self.find_with.clone(),
         }
     }
@@ -1241,7 +1443,7 @@ impl<T> Clone for Abilities<T> {
 impl<T: MaintenanceMode> Abilities<T> {
     pub(crate) fn maintenance_mode(&mut self) {
         self.down = Some(T::is_down_for_maintenance);
-        self.maintain = Some(|key, down| Box::pin(maintain::<T>(key, down)));
+        self.maintain = Some(|tenant, down| Box::pin(maintain::<T>(tenant, down)));
     }
 }
 
@@ -1258,8 +1460,19 @@ pub(crate) struct Pending {
     /// The tenants that are pending.
     pub all: fn() -> Boxed<Vec<Entry>>,
     pub create: fn() -> Boxed<Entry>,
-    /// Claims the pending tenant with the key, and says whether this call claimed it.
-    pub claim: fn(String) -> Boxed<bool>,
+    /// Claims the pending tenant and deletes its row, in one transaction with the row locked,
+    /// and says what it did. The tenant is found again by its primary key and
+    /// must still have the key, database and server it was selected with, and still be pending.
+    pub remove: fn(Entry) -> Boxed<Removal>,
+}
+
+/// What [`Pending::remove`] did.
+pub(crate) enum Removal {
+    /// The tenant was claimed or changed since it was selected, and is left as it is.
+    Kept,
+    /// The row is gone, and with it the tenant. A listener of the deletion that failed once it
+    /// committed left its error.
+    Removed(Option<laravel::Error>),
 }
 
 impl Pending {
@@ -1291,59 +1504,164 @@ impl Pending {
                     })
                 })
             },
-            claim: |key| {
+            remove: |selected| {
                 Box::pin(async move {
-                    let Some(mut tenant) = find_fresh::<T>(key).await? else {
-                        return Ok(false);
+                    let Some(id) = crate::sync::parse_key::<T::Key>(&selected.id) else {
+                        return Ok(Removal::Kept);
                     };
+                    let tenancy = Tenancy::resolve().await;
 
-                    scope::central(async {
-                        Ok(tenant.is_pending() && tenant.claim_pending().await?)
+                    // Found, claimed and deleted in one transaction, by its primary key, with its
+                    // row locked: a sign-up can't be handed it in between, and a rename can't give
+                    // its key to another tenant before the row goes. Built inside the central
+                    // context, as a transaction takes its connection when it's built: outside it,
+                    // in strict mode, there's no connection to take.
+                    // Which way this transaction went: an `AfterCommitError` alone doesn't say, as
+                    // a listener's own transaction on another connection can return one that
+                    // rolls this one back.
+                    let observed = std::sync::Mutex::new(None);
+                    let removed = scope::central(async {
+                        laravel::db::transaction(async |tx| {
+                            *observed.lock().unwrap_or_else(PoisonError::into_inner) =
+                                Some(tx.observe());
+                            let Some(mut tenant) = framework::find_locked::<T>(id.clone()).await?
+                            else {
+                                return Ok(false);
+                            };
+                            // The same tenant, compared field by field as it's stored rather than by
+                            // where its database is, so a tenant whose stored database name isn't a
+                            // valid one can still be removed.
+                            let found = Entry::of(&tenant);
+                            if !scope::same_id(&selected.id, &found.id, found.ulid)
+                                || found.key != selected.key
+                                || found.database != selected.database
+                                || found.server != selected.server
+                                || !tenant.is_pending()
+                                || !tenant.claim_pending().await?
+                            {
+                                return Ok(false);
+                            }
+                            // Events kept about its database don't run as it from now on.
+                            drop(crate::events::handed_out(&tenancy, &found.id));
+                            framework::delete(tenant).await?;
+
+                            Ok(true)
+                        })
+                        .await
                     })
-                    .await
+                    .await;
+
+                    match removed {
+                        Ok(true) => Ok(Removal::Removed(None)),
+                        Ok(false) => Ok(Removal::Kept),
+                        // Committed: only a listener of the deletion failed after, and the row
+                        // is gone.
+                        Err(error)
+                            if error.is::<laravel::db::AfterCommitError>()
+                                && observed
+                                    .into_inner()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .is_some_and(|observer| {
+                                        observer.outcome()
+                                            == Some(laravel::db::TransactionOutcome::Committed)
+                                    }) =>
+                        {
+                            Ok(Removal::Removed(Some(error)))
+                        }
+                        Err(error) => Err(error),
+                    }
                 })
             },
         }
     }
 }
 
-/// Puts the tenant with the key down for maintenance, or brings it back up.
-async fn maintain<T: MaintenanceMode>(key: String, down: bool) -> Result<()> {
-    let mut tenant = find_fresh::<T>(key.clone())
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
+/// Puts the tenant down for maintenance, or brings it back up.
+///
+/// `selected` is the tenant as the command found it. The change is made to that tenant alone,
+/// found again by its primary key and locked until the change commits: a key given to another
+/// tenant since, or a tenant renamed or moved since, is refused, and of two changes at once, only
+/// the one that changed something is announced.
+async fn maintain<T: MaintenanceMode>(selected: Entry, down: bool) -> Result<()> {
+    let tenancy = Tenancy::resolve().await;
+    let key = selected.key.clone();
+    let gone = || laravel::abort_with(404, format!("there's no tenant `{key}`"));
+    let Some(id) = crate::sync::parse_key::<T::Key>(&selected.id) else {
+        return Err(gone());
+    };
+    let location = tenancy.location(&selected)?;
 
-    scope::central(async {
-        if down {
-            tenant.put_down_for_maintenance().await
-        } else {
-            tenant.bring_up_from_maintenance().await
-        }
+    // Built inside the central context, like a rename's: a transaction takes its connection when
+    // it's built.
+    let subject = scope::central(async {
+        laravel::db::transaction(async |_| {
+            let Some(mut tenant) = framework::find_locked::<T>(id.clone()).await? else {
+                return Err(gone());
+            };
+            // The same tenant, by its primary key as text too: a database that compares text
+            // without case finds a later tenant whose key differs only in case.
+            let same = |found: &Entry| -> Result<bool> {
+                Ok(scope::same_id(&selected.id, &found.id, found.ulid)
+                    && found.key == selected.key
+                    && tenancy.location(found)? == location)
+            };
+            let found = Entry::of(&tenant);
+            if !same(&found)? {
+                return Err(laravel::Error::msg(format!(
+                    "the tenant `{key}` changed after it was selected: it's `{}` now, under the \
+                     primary key `{}`, or its database moved, so it's left as it is",
+                    found.key, found.id
+                )));
+            }
+
+            let was = tenant.is_down_for_maintenance();
+            if down {
+                tenant.put_down_for_maintenance().await?;
+            } else {
+                tenant.bring_up_from_maintenance().await?;
+            }
+
+            // The command says the tenant is down, so it must be: a method that wrote something
+            // `is_down_for_maintenance` doesn't read leaves it taking requests.
+            // Read again by primary key: a method that writes with a query leaves `tenant` as it
+            // was.
+            let tenant = framework::find_locked::<T>(id.clone())
+                .await?
+                .ok_or_else(gone)?;
+            // A method that wrote the key or the database would leave another tenant behind.
+            if !same(&Entry::of(&tenant))? {
+                return Err(laravel::Error::msg(format!(
+                    "the tenant `{key}` isn't the tenant it was after its maintenance method ran, \
+                     so the change is undone"
+                )));
+            }
+            if tenant.is_down_for_maintenance() != down {
+                let (method, state) = if down {
+                    ("put_down_for_maintenance", "up")
+                } else {
+                    ("bring_up_from_maintenance", "down")
+                };
+
+                return Err(laravel::Error::msg(format!(
+                    "`{method}` ran, but `is_down_for_maintenance` says `{key}` is still {state}"
+                )));
+            }
+
+            // Only a transition is announced, not a repeat.
+            if was == down {
+                return Ok(None);
+            }
+            crate::events::subject(&tenancy, &Entry::of(&tenant)).await
+        })
+        .await
     })
     .await?;
 
-    // The command says the tenant is down, so it must be: a method that wrote something
-    // `is_down_for_maintenance` doesn't read leaves it taking requests.
-    // Read again by primary key, and announced as read: a method that writes with a query
-    // leaves `tenant` as it was.
-    let tenant = scope::central(framework::fresh_row(&tenant))
-        .await?
-        .ok_or_else(|| laravel::abort_with(404, format!("there's no tenant `{key}`")))?;
-    let now = Some(tenant.is_down_for_maintenance());
-    if now != Some(down) {
-        let (method, state) = if down {
-            ("put_down_for_maintenance", "up")
-        } else {
-            ("bring_up_from_maintenance", "down")
-        };
-
-        return Err(laravel::Error::msg(format!(
-            "`{method}` ran, but `is_down_for_maintenance` says `{key}` is still {state}"
-        )));
-    }
-
     let happened = if down { Happened::Down } else { Happened::Up };
-    crate::events::dispatch(tenant, happened).await
+    match subject {
+        Some(subject) => crate::events::dispatch(subject, happened).await,
+        None => Ok(()),
+    }
 }
 
 impl Catalog {
@@ -1357,6 +1675,11 @@ impl Catalog {
         };
 
         Self {
+            pending_of: Arc::new(move |tenant: &dyn Any| {
+                tenant
+                    .downcast_ref::<T>()
+                    .is_some_and(|tenant| pending.is_some_and(|pending| pending(tenant)))
+            }),
             model: T::META.name,
             table: T::META.table,
             find: Arc::new(move |key| {
@@ -1411,30 +1734,11 @@ impl Catalog {
             closing: abilities
                 .closes_at
                 .map(|_| crate::closing::Closing::of::<T>()),
+            deprovisioning: abilities.deprovisioning,
+            teardown: crate::lifecycle::Teardown::of::<T>(),
             closes_at: abilities
                 .closes_at
                 .map(|column| Arc::new(column) as Arc<dyn Any + Send + Sync>),
-            delete: |key| {
-                Box::pin(async move {
-                    let tenant = find_fresh::<T>(key.clone()).await?.ok_or_else(|| {
-                        laravel::abort_with(404, format!("there's no tenant `{key}`"))
-                    })?;
-
-                    scope::central(framework::delete(tenant)).await
-                })
-            },
-            announcer: |id| {
-                Box::pin(async move {
-                    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
-                        return Ok(None);
-                    };
-                    // From the writer: the events are announced right after the tenant's database
-                    // changes, often for a tenant a replica hasn't caught up with yet.
-                    let tenant = scope::central(framework::find_fresh::<T>(key)).await?;
-
-                    Ok(tenant.map(crate::events::announce))
-                })
-            },
             url: |path| {
                 Box::pin(async move { Ok(T::current().await?.map(|tenant| tenant.url(&path))) })
             },

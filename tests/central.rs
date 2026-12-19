@@ -341,3 +341,62 @@ async fn a_finish_callback_from_a_central_request_runs_centrally() -> laravel::R
     })
     .await
 }
+
+/// Fails a pending tenant's build once its database is migrated.
+async fn fail_pending_build(
+    event: laravel::event::Event<tenancy::events::DatabaseCreated>,
+) -> laravel::Result<()> {
+    if event.tenant_key().starts_with("pending-") {
+        return Err(laravel::Error::msg("the listener failed"));
+    }
+
+    Ok(())
+}
+
+async fn pending_rows() -> laravel::Result<u64> {
+    tenancy::central(async {
+        common::Tenant::query()
+            .filter(common::Tenant::name.eq("Pending"))
+            .use_write_connection()
+            .count()
+            .await
+    })
+    .await
+}
+
+#[laravel::test]
+async fn pending_tenants_are_cleared_and_failed_builds_removed_in_strict_mode()
+-> laravel::Result<()> {
+    use tenancy::HasPending as _;
+
+    let app = common::create_from(
+        common::configure()
+            .with_env("TENANCY_STRICT", "true")
+            .with_events(|events, _| {
+                events.listen(fail_pending_build);
+            }),
+    );
+
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+
+        // A build that fails is removed, so it's never handed out.
+        app.command("tenants:pending-create --count 1")
+            .await
+            .assert_exit_code(1)
+            .assert_error_output_contains("so it was removed");
+        assert_eq!(pending_rows().await?, 0);
+        assert!(common::Tenant::pull_pending().await?.is_none());
+
+        // And a pending tenant is cleared away.
+        tenancy::central(common::Tenant::create_pending()).await?;
+        app.command("tenants:pending-clear")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("deleted.");
+        assert_eq!(pending_rows().await?, 0);
+
+        Ok(())
+    })
+    .await
+}

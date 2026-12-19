@@ -994,6 +994,42 @@ async fn no_tenant_can_be_given_the_central_database(app: Application) -> larave
     Ok(())
 }
 
+/// An app whose writes go to `DB_WRITE_URL`, which names another database than `DATABASE_URL`.
+fn writing_elsewhere() -> Application {
+    let directory = tempfile::tempdir().expect("a temporary directory").keep();
+    let write = format!("sqlite://{}/primary.sqlite?mode=rwc", directory.display());
+
+    common::create_from(common::configure().with_env("DB_WRITE_URL", write))
+}
+
+/// Runs on SQLite, where a write URL can name a database that's made when it's first used.
+#[laravel::test(app = writing_elsewhere)]
+async fn no_tenant_can_be_given_the_database_the_central_write_url_names(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_ok() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    create!(Project { name: "Central" }).await?;
+
+    let imposter = create!(Tenant {
+        slug: "imposter".to_owned(),
+        name: "Imposter".to_owned(),
+        database: Some("primary".to_owned())
+    })
+    .await?;
+    let error = imposter.create_database().await.expect_err("central");
+    assert!(
+        error.to_string().contains("central application's data"),
+        "{error}"
+    );
+    assert!(imposter.try_run(names_of()).await.is_err());
+    assert_eq!(common::names().await?, ["Central"]);
+
+    Ok(())
+}
+
 /// Whether the tests run on PostgreSQL or MySQL with a database for each tenant: not a schema
 /// each, and not SQLite's files.
 fn a_database_each_on_a_server() -> bool {
@@ -4112,6 +4148,8 @@ async fn with_a_schema_a_tenant_cant_be_dropped_from_its_own_work(
     Ok(())
 }
 
+/// A counterexample on Laravel's own `memory` store, not one of the package's tenant stores
+/// (`tests/cache.rs`): only `tenancy::cache::key` keeps tenants apart there.
 #[laravel::test]
 async fn a_shared_cache_store_keeps_tenants_apart_only_under_the_tenants_cache_key()
 -> laravel::Result<()> {
@@ -4147,6 +4185,8 @@ async fn a_shared_cache_store_keeps_tenants_apart_only_under_the_tenants_cache_k
     .await
 }
 
+/// A counterexample on Laravel's own `memory` store, not one of the package's tenant stores,
+/// which refuse a tenant's flush (`tests/cache.rs`).
 #[laravel::test]
 async fn a_tenant_flushing_a_shared_cache_store_clears_every_tenants_entries() -> laravel::Result<()>
 {

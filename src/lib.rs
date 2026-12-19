@@ -15,6 +15,7 @@ mod framework;
 pub mod http;
 mod identity;
 pub mod impersonation;
+pub mod lifecycle;
 mod provider;
 pub mod provisioning;
 pub mod queue;

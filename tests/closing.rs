@@ -195,3 +195,50 @@ async fn closing_needs_the_provider_to_turn_it_on() -> laravel::Result<()> {
     })
     .await
 }
+
+/// Fails once the closed tenant `doomed` is deleted, as an application's own listener might.
+async fn refuse_doomed_deletion(
+    event: laravel::event::Event<laravel::model::Deleted<Tenant>>,
+) -> laravel::Result<()> {
+    if event.model.slug == "doomed" {
+        return Err(laravel::Error::msg("the deletion listener failed"));
+    }
+
+    Ok(())
+}
+
+fn failing_deletions() -> Application {
+    common::create_from(common::configure().with_events(|events, _| {
+        events.listen(refuse_doomed_deletion);
+    }))
+}
+
+#[laravel::test(app = failing_deletions)]
+async fn prune_drops_the_database_even_when_a_deletion_listener_fails(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    app.freeze_second();
+    let mut doomed = tenant("doomed").await?;
+    doomed
+        .run(async {
+            create!(Project {
+                name: "Doomed's secret"
+            })
+            .await
+        })
+        .await?;
+    doomed.close_in(1.day()).await?;
+    app.travel(2.days());
+
+    // The row is deleted and committed before the listener fails, so the database goes too:
+    // nothing would find it again to drop it later.
+    app.command("tenants:prune")
+        .await
+        .assert_error_output_contains("a listener of its deletion failed");
+    assert!(find("doomed").await?.is_none());
+    let next = tenant("doomed").await?;
+    assert!(projects(&next).await?.is_empty());
+
+    Ok(())
+}

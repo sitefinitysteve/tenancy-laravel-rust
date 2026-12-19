@@ -10,9 +10,9 @@ use laravel::db::{self, col, values};
 use laravel::model::{create, update};
 use laravel::queue::{Queueable, job};
 use laravel::time::ToSpan;
-use tenancy::Synced;
 use tenancy::provisioning::{Provisioned, Setup, Status};
 use tenancy::testing::prelude::*;
+use tenancy::{HasPending as _, Synced};
 
 laravel::db::migrations!(fn later_tenant_migrations = "tests/database/provisioning_later");
 
@@ -1242,9 +1242,12 @@ async fn a_run_saved_without_its_first_step_queued_is_woken_by_the_scheduled_rec
     Ok(())
 }
 
-/// What a [`Meddle`] job was refused, in order: looking at, retrying, and cancelling another
-/// tenant's provisioning.
-static REFUSED: Mutex<Option<[bool; 3]>> = Mutex::new(None);
+/// What a [`Meddle`] job was refused, in order: looking at another tenant's provisioning, from
+/// its own work and from `tenancy::central`, then retrying and cancelling it.
+static REFUSED: Mutex<Option<[bool; 4]>> = Mutex::new(None);
+
+/// The target's provisioning, read centrally by the test, for [`Meddle`] to try the rest on.
+static HANDED: Mutex<Option<tenancy::provisioning::Provisioning>> = Mutex::new(None);
 
 /// A job a tenant dispatches without `TenantAware`, which carries the tenant all the same, and
 /// tries to reach the provisioning of the tenant `target`.
@@ -1263,12 +1266,15 @@ impl Meddle {
         )
         .await?
         .expect("the target");
-        // Asked for centrally on purpose, to have a provisioning to try the rest on.
-        let provisioning = tenancy::central(target.provisioning())
-            .await?
+        let provisioning = HANDED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
             .expect("a provisioning");
         let refused = [
             target.provisioning().await.is_err(),
+            // Central work inside the tenant's job is the tenant's work all the same.
+            tenancy::central(target.provisioning()).await.is_err(),
             provisioning.retry().await.is_err(),
             provisioning.cancel().await.is_err(),
         ];
@@ -1286,6 +1292,7 @@ async fn a_tenants_job_without_tenant_aware_cant_reach_another_tenants_provision
     let acme = sign_up("p20-acme").await?;
     work(&app).await;
     let globex = sign_up("p20-globex").await?;
+    *HANDED.lock().unwrap_or_else(PoisonError::into_inner) = globex.provisioning().await?;
 
     acme.run(async {
         Meddle {
@@ -1300,7 +1307,7 @@ async fn a_tenants_job_without_tenant_aware_cant_reach_another_tenants_provision
 
     assert_eq!(
         *REFUSED.lock().unwrap_or_else(PoisonError::into_inner),
-        Some([true; 3])
+        Some([true; 4])
     );
     // Its provisioning wasn't cancelled, and goes on.
     assert_eq!(status(&globex).await?, Some(Status::Ready));
@@ -1504,6 +1511,16 @@ impl Shared {
         self.builder_providing(common::provisioning_provider().provision_with::<Onboard>())
     }
 
+    /// The application with pending tenants instead of provisioning, and a `TenantReady`
+    /// listener that welcomes each tenant handed out.
+    fn pool_app(&self) -> Application {
+        self.builder_providing(common::provider())
+            .with_events(|events, _| {
+                events.listen(welcome);
+            })
+            .create()
+    }
+
     /// As [`Shared::builder`], with the package's provider set up another way.
     fn builder_providing(
         &self,
@@ -1559,10 +1576,39 @@ async fn a_provisioning_worker_process() -> laravel::Result<()> {
     let Ok(shared) = std::env::var(SHARED) else {
         return Ok(());
     };
-    let app = Shared::decode(&shared).app();
     let mode = std::env::var(MODE).unwrap_or_default();
+    let shared = Shared::decode(&shared);
+    let app = if mode.starts_with("pool-") {
+        shared.pool_app()
+    } else {
+        shared.app()
+    };
 
     app.scope(async || {
+        if mode == "pool-handout" {
+            return db::transaction(async |_| {
+                // Runs first after the commit, before the hand-out's delivery is queued, as
+                // for `signup:` below.
+                db::transaction(async |_| {
+                    db::after_commit(|| async {
+                        crash_at("after-commit");
+                        Ok(())
+                    })
+                    .await
+                })
+                .await?;
+                Tenant::pull_pending().await?.expect("a pending tenant");
+
+                Ok(())
+            })
+            .await;
+        }
+        if mode == "pool-sweep" {
+            app.command("tenants:dispatch-events")
+                .await
+                .assert_successful();
+            return Ok(());
+        }
         match mode.strip_prefix("signup:") {
             Some(slug) => {
                 let slug = slug.to_owned();
@@ -1595,6 +1641,145 @@ async fn a_provisioning_worker_process() -> laravel::Result<()> {
                 Ok(())
             }
         }
+    })
+    .await
+}
+
+/// Welcomes a tenant handed out, as the tenant, writing the event's ID into it, then stops the
+/// process dead when the test asks, before the delivery is recorded.
+async fn welcome(
+    event: laravel::event::Event<tenancy::events::TenantReady>,
+) -> laravel::Result<()> {
+    let name = format!("welcomed {}", event.id());
+    event
+        .run(async {
+            create!(Project {
+                name: name.as_str()
+            })
+            .await
+            .map(drop)
+        })
+        .await?;
+    crash_at("welcomed");
+
+    Ok(())
+}
+
+/// The ready events recorded, as `(operation, delivered)`.
+async fn ready_events() -> laravel::Result<Vec<(String, bool)>> {
+    let rows = tenancy::central(async {
+        db::table("tenant_lifecycle_events")
+            .into_query()
+            .select()
+            .await
+    })
+    .await?;
+    rows.iter()
+        .map(|row| {
+            Ok((
+                row.try_get("operation_id")?,
+                row.try_get::<Option<i64>>("delivered_at")?.is_some(),
+            ))
+        })
+        .collect()
+}
+
+/// The one tenant `tenants:pending-create` made, read again.
+async fn the_pool_tenant() -> laravel::Result<Tenant> {
+    Ok(Tenant::query()
+        .filter(Tenant::slug.like("pending-%"))
+        .first()
+        .await?
+        .expect("the pool's tenant"))
+}
+
+#[laravel::test]
+async fn a_crash_after_a_hand_out_commits_cannot_lose_its_ready_event() -> laravel::Result<()> {
+    let shared = Shared::new();
+    let app = shared.pool_app();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        app.command("tenants:pending-create --count 1")
+            .await
+            .assert_successful();
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Killed once the claim commits, before the delivery is queued.
+    assert!(!shared.process("pool-handout", Some("after-commit")).await);
+    let given = app
+        .scope(async || {
+            let given = the_pool_tenant().await?;
+            assert!(!given.is_pending());
+            assert_eq!(ready_events().await?.len(), 1);
+            assert!(!ready_events().await?[0].1);
+            assert_eq!(db::table("jobs").count().await?, 0);
+
+            Ok::<_, laravel::Error>(given)
+        })
+        .await?;
+
+    // The next sweep, in another process, delivers it.
+    assert!(shared.process("pool-sweep", None).await);
+
+    app.scope(async || {
+        let events = ready_events().await?;
+        assert!(events[0].1);
+        assert_eq!(
+            given.run(names()).await?,
+            [format!("welcomed {}", events[0].0)]
+        );
+        assert!(names().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_crash_after_a_listener_ran_delivers_the_same_event_again() -> laravel::Result<()> {
+    let shared = Shared::new();
+    let app = shared.pool_app();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        app.command("tenants:pending-create --count 1")
+            .await
+            .assert_successful();
+        Tenant::pull_pending().await?.expect("the pool's tenant");
+
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // Killed after the listener's work, before its delivery is recorded.
+    assert!(!shared.process("pool-sweep", Some("welcomed")).await);
+    let given = app
+        .scope(async || {
+            assert!(!ready_events().await?[0].1);
+            the_pool_tenant().await
+        })
+        .await?;
+    // Held by the dead sweep until its lease runs out.
+    assert!(shared.process("pool-sweep", None).await);
+    app.scope(async || {
+        assert_eq!(given.run(names()).await?.len(), 1);
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    wait_out_a_dead_workers_lease().await;
+    assert!(shared.process("pool-sweep", None).await);
+
+    app.scope(async || {
+        let events = ready_events().await?;
+        assert!(events[0].1);
+        // At least once, and under the same ID each time, so a listener can tell.
+        let welcomed = format!("welcomed {}", events[0].0);
+        assert_eq!(given.run(names()).await?, [welcomed.clone(), welcomed]);
+
+        Ok(())
     })
     .await
 }
@@ -4506,7 +4691,9 @@ async fn a_tenant_provisioned_as_it_is_pruned_is_either_deleted_first_or_kept()
         // the snapshot its first read took, the delete must still see the provisioning.
         let other = std::sync::Mutex::new(Some(shared.encode()));
         db::manager().before_executing(move |query| {
-            let still_due = query.sql.contains("closes_at") && query.sql.contains("count");
+            // The claim, about to record the teardown with the tenant's row locked.
+            let still_due =
+                query.sql.contains("tenant_deprovisions") && query.sql.starts_with("insert");
             let mut state = PROVISION_AS_PRUNED
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
@@ -6782,6 +6969,498 @@ async fn cancelling_a_provisioning_in_a_workflow_transaction_inside_a_central_on
             panic!("one run, not {}", runs.len());
         };
         assert_eq!(run.status, laravel::workflow::Status::Pending);
+
+        Ok(())
+    })
+    .await
+}
+
+/// The `DatabaseCreated` events of the app below, kept after their listener returned.
+static KEPT: Mutex<Vec<laravel::event::Event<tenancy::events::DatabaseCreated>>> =
+    Mutex::new(Vec::new());
+
+async fn keep(event: laravel::event::Event<tenancy::events::DatabaseCreated>) {
+    KEPT.lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(event);
+}
+
+/// As [`app`], keeping each `DatabaseCreated` event, with a second connection to the central
+/// database.
+fn keeping() -> Application {
+    common::create_from(
+        common::configure_providing(common::provisioning_provider().provision_with::<Onboard>())
+            .with_envs([
+                ("QUEUE_CONNECTION", "database"),
+                ("WORKFLOW_STORE", "database"),
+            ])
+            .with_events(|events, _| {
+                events.listen(keep);
+            })
+            .with_config(|config, _| {
+                let central = config
+                    .database
+                    .connections
+                    .get("central")
+                    .expect("the central connection")
+                    .clone();
+                config.database.add_connection("other", central);
+            }),
+    )
+}
+
+#[laravel::test(app = keeping)]
+async fn an_event_never_enters_a_tenant_its_callers_transaction_closed(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = sign_up("p200-acme").await?;
+    let ada = ada().await?;
+    ada.attach(&acme).await?;
+    work(&app).await;
+    assert_eq!(status(&acme).await?, Some(Status::Ready));
+    let event = KEPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|event| event.tenant_key() == "p200-acme")
+        .cloned()
+        .expect("the event");
+    let started = std::sync::atomic::AtomicBool::new(false);
+
+    // The caller's transaction moves the tenant away, detaches Ada there, which closes it until
+    // it's checked, and moves it back home, where Ada's copy is still in place. The event, run
+    // with another connection selected, reads outside the transaction unless told otherwise.
+    let entered = tenancy::central(db::transaction(async |_| {
+        let move_to = async |database: Option<&str>| {
+            db::table("tenants")
+                .filter(col("slug").eq("p200-acme"))
+                .update(values! { database: database })
+                .await
+        };
+        move_to(Some("p200_elsewhere")).await?;
+        let away = tenant_named("p200-acme").await?.expect("acme");
+        ada.detach(&away).await?;
+        move_to(None).await?;
+        let entered = db::using_connection(
+            "other",
+            event.run(async {
+                started.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }),
+        )
+        .await;
+
+        Err::<(), _>(laravel::Error::msg(format!(
+            "rolled back after {entered:?}"
+        )))
+    }))
+    .await
+    .expect_err("rolled back");
+    assert!(
+        !started.load(std::sync::atomic::Ordering::SeqCst),
+        "entered a tenant with a copy that should be gone: {entered:#}"
+    );
+
+    Ok(())
+}
+
+/// As [`keeping`], with one connection to the central database.
+fn keeping_on_one_central_connection() -> Application {
+    common::create_from(
+        common::configure_providing(common::provisioning_provider().provision_with::<Onboard>())
+            .with_envs([
+                ("QUEUE_CONNECTION", "database"),
+                ("WORKFLOW_STORE", "database"),
+                ("DB_MAX_CONNECTIONS", "1"),
+            ])
+            .with_events(|events, _| {
+                events.listen(keep);
+            }),
+    )
+}
+
+#[laravel::test(app = keeping_on_one_central_connection)]
+async fn a_ready_tenants_event_runs_in_a_central_transaction_opened_in_tenant_work_on_one_connection(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = sign_up("p201-acme").await?;
+    let globex = sign_up("p201-globex").await?;
+    work(&app).await;
+    assert_eq!(status(&acme).await?, Some(Status::Ready));
+    assert_eq!(status(&globex).await?, Some(Status::Ready));
+    let event = KEPT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|event| event.tenant_key() == "p201-acme")
+        .cloned()
+        .expect("the event");
+
+    // Globex's work opens a central transaction, which holds the only central connection, and
+    // runs acme's event in it. Its provisioning is checked in that transaction.
+    let ran = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Box::pin(globex.run(async {
+            db::connection("central")?
+                .transaction(async |_| Box::pin(event.run(async { Ok(tenancy::key()) })).await)
+                .await
+        })),
+    )
+    .await
+    .expect("the event must not wait for the transaction's own connection");
+    assert_eq!(ran?.as_deref(), Some("p201-acme"));
+
+    Ok(())
+}
+
+#[laravel::test(app = keeping_on_one_central_connection)]
+async fn a_ready_tenant_is_built_in_a_central_transaction_opened_in_tenant_work_on_one_connection(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = sign_up("p202-acme").await?;
+    let globex = sign_up("p202-globex").await?;
+    work(&app).await;
+    assert_eq!(status(&acme).await?, Some(Status::Ready));
+    assert_eq!(status(&globex).await?, Some(Status::Ready));
+
+    // Globex's work opens a central transaction, which holds the only central connection, and
+    // builds acme's database again in it. Acme's provisioning is checked in that transaction,
+    // before and after the database is made.
+    let built = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Box::pin(globex.run(async {
+            db::connection("central")?
+                .transaction(async |_| Box::pin(acme.create_database()).await)
+                .await
+        })),
+    )
+    .await
+    .expect("building must not wait for the transaction's own connection");
+    built?;
+
+    Ok(())
+}
+
+#[laravel::test(app = keeping_on_one_central_connection)]
+async fn a_ready_tenant_is_dropped_in_a_central_transaction_opened_in_tenant_work_on_one_connection(
+    app: Application,
+) -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_SERVER").is_err() {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    let acme = sign_up("p203-acme").await?;
+    let globex = sign_up("p203-globex").await?;
+    work(&app).await;
+    assert_eq!(status(&acme).await?, Some(Status::Ready));
+    assert_eq!(status(&globex).await?, Some(Status::Ready));
+
+    // Globex's work opens a central transaction, which holds the only central connection, and
+    // drops acme's database in it. Acme's provisioning is checked in that transaction.
+    let dropped = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        Box::pin(globex.run(async {
+            db::connection("central")?
+                .transaction(async |_| Box::pin(acme.drop_database()).await)
+                .await
+        })),
+    )
+    .await
+    .expect("dropping must not wait for the transaction's own connection");
+    dropped?;
+
+    Ok(())
+}
+
+fn short_of_room() -> Application {
+    common::create_from(
+        common::configure_providing(common::provisioning_provider().provision_with::<Onboard>())
+            .with_envs([
+                ("QUEUE_CONNECTION", "database"),
+                ("WORKFLOW_STORE", "database"),
+                ("TENANCY_MAX_OPEN_TENANTS", "1"),
+                ("TENANCY_OPEN_TENANT_WAIT", "30"),
+            ]),
+    )
+}
+
+#[laravel::test(app = short_of_room)]
+async fn an_on_ready_whose_tenant_is_deleted_while_it_waits_for_room_never_runs(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    set(&FAILING_READY, "p-room-acme", true);
+    let acme = sign_up("p-room-acme").await?;
+    let globex = sign_up("p-room-globex").await?;
+    work(&app).await;
+    assert_eq!(status(&acme).await?, Some(Status::Ready));
+    assert_eq!(status(&globex).await?, Some(Status::Ready));
+    set(&FAILING_READY, "p-room-acme", false);
+    app.command("provisioning:dispatch --after=0 --notify-after=0")
+        .await
+        .assert_successful();
+    let before = ran("p-room-acme", "on_ready");
+
+    // Globex holds the only pool while acme's `on_ready` waits for room, and acme is deleted
+    // through its model, its database left behind, before the pool comes free.
+    let (held, holding) = tokio::sync::oneshot::channel();
+    let busy = laravel::task::spawn(async move {
+        globex
+            .run(async move {
+                let _ = held.send(());
+                tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                tenancy::central(async { acme.delete().await }).await?;
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                Ok::<_, laravel::Error>(())
+            })
+            .await
+    });
+    holding.await.expect("globex is at work");
+    work(&app).await;
+    busy.await.expect("no panic")?;
+
+    assert_eq!(ran("p-room-acme", "on_ready"), before);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn work_waiting_for_room_as_another_process_tears_its_tenant_down_never_runs()
+-> laravel::Result<()> {
+    let shared = Shared::new();
+    // This process has room for one tenant's pool, and waits for room for another.
+    let app = shared
+        .builder_providing(common::provider())
+        .with_envs([
+            ("TENANCY_MAX_OPEN_TENANTS", "1"),
+            ("TENANCY_OPEN_TENANT_WAIT", "30"),
+        ])
+        .create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = common::tenant("p210-acme").await?;
+        let globex = common::tenant("p210-globex").await?;
+
+        // `globex` holds the only pool. Meanwhile, with work as acme waiting for room, another
+        // process claims acme's teardown, whose drain it can't finish there yet: acme's database
+        // is still there, and acme is closed.
+        let other = shared.encode();
+        let acme_id = acme.id;
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let busy = {
+            let globex = globex.clone();
+            laravel::task::spawn(async move {
+                globex
+                    .run(async move {
+                        let _ = held.send(());
+                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        let claimed = std::thread::spawn(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("a runtime")
+                                .block_on(claim_held_open(&other, acme_id))
+                        });
+                        tokio::task::spawn_blocking(move || claimed.join())
+                            .await
+                            .expect("joined")
+                            .expect("no panic")?;
+                        Ok::<_, laravel::Error>(())
+                    })
+                    .await
+            })
+        };
+        holding.await.expect("globex is at work");
+        // Acme's database isn't open in this process yet, so this waits for room.
+        let ran = acme
+            .try_run(async { create!(Project { name: "late" }).await.map(drop) })
+            .await;
+        busy.await.expect("no panic")?;
+
+        // It woke to room, and found acme closed.
+        assert!(ran.is_err(), "{ran:?}");
+        assert!(names().await?.is_empty());
+        let teardown = acme.deprovisioning().await?.expect("claimed");
+        assert_eq!(teardown.status(), tenancy::lifecycle::Status::Failed);
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn work_checking_a_cold_pool_as_another_process_tears_its_tenant_down_never_runs()
+-> laravel::Result<()> {
+    let shared = Shared::new();
+    let app = shared.builder_providing(common::provider()).create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = common::tenant("p211-acme").await?;
+        // A process that hasn't opened acme's pool yet: the work below checks acme's database
+        // before it uses it.
+        let fresh = shared.builder_providing(common::provider()).create();
+        let other = shared.encode();
+        let acme_id = acme.id;
+        fresh
+            .scope(async || {
+                // As the check reads the database's mark, another process claims acme's
+                // teardown, whose drain gives up there: acme's database is still there.
+                let fired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let once = std::sync::Arc::clone(&fired);
+                db::manager().before_executing(move |query| {
+                    if query.sql.contains("tenancy_identity")
+                        && !once.swap(true, std::sync::atomic::Ordering::SeqCst)
+                    {
+                        let other = other.clone();
+                        std::thread::spawn(move || {
+                            tokio::runtime::Builder::new_current_thread()
+                                .enable_all()
+                                .build()
+                                .expect("a runtime")
+                                .block_on(claim_held_open(&other, acme_id))
+                        })
+                        .join()
+                        .expect("no panic")?;
+                    }
+                    Ok(())
+                });
+                let acme = Tenant::query()
+                    .filter(Tenant::id.eq(acme_id))
+                    .first()
+                    .await?
+                    .expect("acme");
+                let ran = acme
+                    .try_run(async { create!(Project { name: "late" }).await.map(drop) })
+                    .await;
+
+                assert!(
+                    fired.load(std::sync::atomic::Ordering::SeqCst),
+                    "the check ran"
+                );
+                assert!(ran.is_err(), "{ran:?}");
+                let teardown = acme.deprovisioning().await?.expect("claimed");
+                assert_eq!(teardown.status(), tenancy::lifecycle::Status::Failed);
+
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        assert!(
+            acme.try_run(names()).await.is_err(),
+            "closed in the first process too"
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+/// Runs on PostgreSQL, where a repeatable-read transaction reads from a snapshot.
+#[laravel::test]
+async fn a_snapshot_transaction_never_lets_work_in_after_another_process_tears_the_tenant_down()
+-> laravel::Result<()> {
+    if !std::env::var("TENANCY_TEST_SERVER").is_ok_and(|server| server.starts_with("postgres")) {
+        return Ok(());
+    }
+    let shared = Shared::new();
+    // Writes, and reads that must see what's committed, go to `DB_WRITE_URL`, and the source
+    // names a database there isn't. Tenants' schemas are in the source's database, so with a
+    // schema each the source is the real one.
+    let mut builder = shared.builder_providing(common::provider());
+    if shared.isolation == "database" {
+        builder = builder
+            .with_env("DATABASE_URL", format!("{}_missing", shared.url))
+            .with_env("DB_WRITE_URL", shared.url.as_str());
+    }
+    let app = builder.create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = common::tenant("p212-acme").await?;
+        // Its pool is open and checked, so the work below is let in without another check.
+        acme.run(names()).await?;
+        let other = shared.encode();
+        let acme_id = acme.id;
+        let ran = db::transaction(async |_| {
+            db::manager()
+                .default_connection()?
+                .query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                .statement()
+                .await?;
+            // The snapshot is taken by the first read.
+            Tenant::query().count().await?;
+            let claimed = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("a runtime")
+                    .block_on(claim_held_open(&other, acme_id))
+            });
+            tokio::task::spawn_blocking(move || claimed.join())
+                .await
+                .expect("joined")
+                .expect("no panic")?;
+
+            let ran = acme.try_run(names()).await;
+            let created = acme.create_database().await;
+
+            Ok((ran, created))
+        })
+        .await?;
+
+        let (ran, created) = ran;
+        let error = created.expect_err("closed for good");
+        assert!(error.to_string().contains("closed for good"), "{error}");
+        assert!(ran.is_err(), "{ran:?}");
+
+        Ok(())
+    })
+    .await
+}
+
+/// In another process, claims the teardown of the tenant whose primary key is `id` while work
+/// there holds the tenant's database, so the claim commits and its drain gives up.
+async fn claim_held_open(shared: &str, id: i64) -> laravel::Result<()> {
+    let app = Shared::decode(shared)
+        .builder_providing(common::provider())
+        .with_env("TENANCY_DROP_WAIT", "1")
+        .create();
+    app.scope(async || {
+        let acme = Tenant::query()
+            .filter(Tenant::id.eq(id))
+            .first()
+            .await?
+            .expect("acme");
+        let (started, begun) = tokio::sync::oneshot::channel::<()>();
+        let (finish, finished) = tokio::sync::oneshot::channel::<()>();
+        let holder = acme.clone();
+        let hold = laravel::task::spawn(async move {
+            holder
+                .run(async {
+                    db::transaction(async |_| {
+                        let _ = started.send(());
+                        let _ = finished.await;
+                        Ok(())
+                    })
+                    .await
+                })
+                .await
+        });
+        let _ = begun.await;
+        let refused = acme.deprovision().await;
+        let _ = finish.send(());
+        hold.await.expect("no panic")?;
+        assert!(refused.is_err(), "the drain gave up");
 
         Ok(())
     })

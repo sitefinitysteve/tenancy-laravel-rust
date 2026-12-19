@@ -6,6 +6,50 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.20 from 0.19
+
+The prompt changes your listeners of the package's events, adds the lifecycle tables migration where your provider needs it, and lists what has to happen at deploy. It doesn't switch your cache store: that's a choice to make yourself, after checking your unique and debounced jobs.
+
+```text
+Upgrade this application from tenancy-laravel-rust 0.19 to 0.20. Follow these steps in order. Never run migrations or SQL against production or staging databases, never edit secrets in .env files, and never print secrets or credentials. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade#to-0-20-from-0-19 for full details.
+
+0. Find the current version.
+   Read the tenancy-laravel-rust version in Cargo.toml and Cargo.lock. If it's older than 0.19, stop and apply the earlier prompts on https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent first. If it's 0.19, change it to "0.20" and run `cargo update -p tenancy-laravel-rust`.
+
+1. Fix listeners of the package's events.
+   Search for `DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped`, `MaintenanceModeEnabled` and `MaintenanceModeDisabled`. They're no longer generic: change `Event<DatabaseCreated<Tenant>>` to `Event<DatabaseCreated>`, and the same for the other four. Change `event.tenant.run(..)` to `event.run(..)` and `event.migrations` to `event.migrations()`. Where a listener reads other fields of `event.tenant`, use `event.tenant_key()` or `event.tenant_id()`, or reload the model by `tenant_id()` inside `tenancy::central` with `.use_write_connection()`, and handle it being gone. Keep listeners that seed or repair the tenant without `queued`. If you add `queued` to any, run its tenant work inside `event.run(..)` and its central work in `tenancy::central`; don't add `TenantAware` to it. List each listener of `DatabaseDropped` that ran tenant work: `run` now refuses it.
+
+2. Check maintenance and pending tenants.
+   If the tenant model implements `MaintenanceMode` or `HasPending`, check that `put_down_for_maintenance`, `bring_up_from_maintenance` and `claim_pending` write through the model or the tenant model's connection, never another connection to the central database: they now run inside a central transaction with the tenant's row locked, and a write through another connection would wait forever. Search for `migrate()` or `create_database()` called inside a `db::transaction` on the tenant's own database, and move them out. List any `after_commit` used near `pull_pending` for the human, with the upgrade guide's rule.
+
+3. Add the lifecycle tables.
+   If the provider calls `.provision_with`, `.pending_tenants()`, `.closing_tenants(..)` or `.deprovisioning()`, add a central migration in database/migrations that holds only `tenancy::lifecycle::tables!();`. Don't run it against anything but a disposable local database. If the application has a console command named `tenants:dispatch-events`, list it: it now clashes with the package's.
+
+4. Check closing tenants.
+   If the provider calls `.closing_tenants(..)`, find code in the tenant model's `deleting` hook and `Deleted` listeners that reads the tenant's database: the database is now dropped before the row is deleted. List it, and suggest moving cleanup to a `TenantDeprovisioned` listener that finds what to clean up by `tenant_id()`. Also remove any `drop_database(` call from that hook and those listeners: the teardown has dropped the database already, and the call now fails the teardown. Tell the human to list tenants with a closing date before deploying and check each one was set for that customer, as the upgrade guide shows.
+
+5. Check queues for SQS or Laravel Cloud.
+   If the queue connection is SQS or Laravel Cloud, find its overflow store (`SQS_OVERFLOW_STORE` in .env.example, or the default cache store). If it's a tenant store, or, with `database` or `schema` isolation, Laravel's `database` store on the work's own connection (no `DB_CACHE_CONNECTION`), the application no longer boots: tell the human to point it at a store every worker shares.
+
+6. Check data that 0.20 refuses.
+   If the tenant model's primary key is text, tell the human to run the two queries in the upgrade guide's "Text keys that end in spaces, or run past 191 characters" section before deploying. If the central database is MySQL and TENANCY_DATABASE_USERS is on, tell them the application's MySQL user needs `GRANT SELECT ON mysql.*`.
+
+7. Don't switch the cache store.
+   Don't change CACHE_STORE. Search for `#[job(unique`, `unique_for`, `debounce_for` and `cache::memo`, and list them for the human with the upgrade guide's cache section, so they can decide.
+
+8. Run `cargo build`, `cargo clippy --all-targets`, and `cargo test`, and fix what fails.
+
+9. Report back to the human:
+   - Each listener you changed, and each `DatabaseDropped` listener that ran tenant work.
+   - Each maintenance or pending method that writes through another connection, and each `after_commit` near `pull_pending`.
+   - The lifecycle tables migration you added, if any.
+   - Cleanup in `deleting` hooks or `Deleted` listeners that reads the tenant's database.
+   - Every `drop_database(` call removed from a `deleting` hook or `Deleted` listener.
+   - The unique, debounced and memoized cache uses you found.
+   - The deploy order: stop every 0.19 web server, queue worker and scheduler; run central migrations with `--database <central connection>` with the 0.20 build and provider options; run `laravel tenants:check` and fix its problems; then start every process with the same configuration. 0.19 and 0.20 processes must never run at once.
+   - The test results.
+```
+
 ## To 0.19 from 0.18
 
 The prompt turns on strict mode and fixes the workflow starts that 0.19 refuses. Strict mode changes how central work runs, so the agent lists every change it makes for you to review.

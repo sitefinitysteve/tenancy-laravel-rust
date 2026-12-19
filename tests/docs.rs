@@ -39,3 +39,46 @@ fn every_test_the_docs_point_at_exists() {
 
     assert!(checked > 50, "only {checked} tests were found on the page");
 }
+
+/// Where the README's links to the guide start. The parity guide links to the same pages from
+/// the site's root.
+const SITE: &str = "https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/";
+
+#[test]
+fn the_readme_and_parity_guide_have_the_same_rows() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let guide =
+        std::fs::read_to_string(root.join("docs/guide/feature-parity.md")).expect("the guide");
+    let readme = std::fs::read_to_string(root.join("README.md")).expect("the README");
+
+    let rows = |text: &str| -> Vec<String> {
+        text.lines()
+            .skip_while(|line| !line.starts_with("| Feature |"))
+            .take_while(|line| line.starts_with('|'))
+            .map(|line| line.replace(&format!("]({SITE}"), "](/guide/"))
+            .collect()
+    };
+    let guide = rows(&guide);
+    let readme = rows(&readme);
+
+    assert!(
+        guide.len() > 50,
+        "only {} rows were found in the guide",
+        guide.len()
+    );
+    for (number, (expected, found)) in guide.iter().zip(&readme).enumerate() {
+        assert_eq!(
+            found,
+            expected,
+            "row {} of the README's table differs from the parity guide's",
+            number + 1
+        );
+    }
+    assert_eq!(
+        readme.len(),
+        guide.len(),
+        "the README's table has {} rows and the parity guide's has {}",
+        readme.len(),
+        guide.len()
+    );
+}

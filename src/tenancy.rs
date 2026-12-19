@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use hmac::{Hmac, KeyInit, Mac};
 use laravel::Result;
-use laravel::config::database::{ConnectionConfig, Source};
+use laravel::config::database::{ConnectionConfig, Host, Source};
 use laravel::container::Inject;
 use laravel::context::Context;
 use laravel::db::AssertSqlSafe;
@@ -113,6 +113,12 @@ pub struct Tenancy {
     /// How new tenants are set up, from `TenancyServiceProvider::provision_with`. With one, no
     /// tenant runs until its provisioning has made it ready.
     pub(crate) provisioning: Option<crate::provisioning::Recipe>,
+    /// The events about pending tenants' databases made in this application, for telling them
+    /// when their tenant is handed out.
+    pub(crate) pool_events: crate::events::PoolEvents,
+    /// When the central lifecycle tables the provider's options need were last found, so entry
+    /// looks for them again once `TENANCY_CHECK_INTERVAL` has passed.
+    pub(crate) lifecycle_checked: Mutex<Option<Instant>>,
 }
 
 impl std::fmt::Debug for Tenancy {
@@ -162,6 +168,8 @@ impl Tenancy {
             tenant_commands: Vec::new(),
             settings: false,
             provisioning: None,
+            pool_events: crate::events::PoolEvents::default(),
+            lifecycle_checked: Mutex::default(),
         }
     }
 
@@ -232,6 +240,10 @@ impl Tenancy {
                 tenant
             }
         };
+        // A torn-down tenant is gone for good, which a `404` says, and maintenance doesn't.
+        if tenant.down {
+            Box::pin(crate::lifecycle::admit(self, &tenant)).await?;
+        }
 
         tenant.open()
     }
@@ -288,6 +300,10 @@ impl Tenancy {
                 tenant
             }
         };
+
+        if let Some(tenant) = tenant.as_ref().filter(|tenant| tenant.down) {
+            Box::pin(crate::lifecycle::admit(self, tenant)).await?;
+        }
 
         tenant.map(Entry::open).transpose()
     }
@@ -394,7 +410,13 @@ impl Tenancy {
                         .get()
                         .is_some_and(|schemas| schemas.iter().any(|schema| schema == name))
             }
-            _ => central_database(self.central_url()?) == name || SYSTEM_DATABASES.contains(&name),
+            _ => {
+                central_database(self.central_url()?) == name
+                    || self
+                        .central_endpoints()
+                        .any(|url| central_database(url) == name)
+                    || SYSTEM_DATABASES.contains(&name)
+            }
         };
         if reserved {
             return Err(laravel::Error::msg(format!(
@@ -562,6 +584,68 @@ impl Tenancy {
         Ok(path.join(", "))
     }
 
+    /// The URLs the central connection's writer and readers are given, such as `DB_WRITE_URL`'s.
+    /// Each may name another database than the central connection's source, and that database
+    /// holds the central application's data too.
+    fn central_endpoints(&self) -> impl Iterator<Item = &str> {
+        let config = &self.central.1;
+        [&config.write, &config.read]
+            .into_iter()
+            .flatten()
+            .flat_map(|endpoint| &endpoint.hosts)
+            .filter_map(|host| match host {
+                Host::Url(url) => Some(url.as_str()),
+                Host::Address(_) => None,
+            })
+    }
+
+    /// Whether `id`, a tenant's primary key as text, can't be told apart in the package's own
+    /// central tables from the same key without its trailing spaces. On MySQL and MariaDB those
+    /// tables compare with `utf8mb4_bin`, which ignores trailing spaces, while a tenants table with
+    /// a `NO PAD` collation, as MySQL 8's default is, tells `abc` and `abc ` apart.
+    pub(crate) fn pads_away(&self, id: &str) -> bool {
+        id.ends_with(' ') && self.central_ignores_trailing_spaces()
+    }
+
+    /// Refuses `to` for a tenant whose primary key, as text, is longer than the 191 characters the
+    /// package's central tables hold for it. PostgreSQL and MySQL cut trailing spaces past the
+    /// limit instead of refusing them, and the record would then name another key.
+    pub(crate) fn refuse_long_id(tenant: &Entry, to: &str) -> Result<()> {
+        if tenant.id.chars().count() > MAX_TENANT_ID {
+            return Err(laravel::Error::msg(format!(
+                "the tenant `{}` can't {to}: its primary key is longer than the \
+                 {MAX_TENANT_ID} characters the package's tables hold",
+                tenant.key
+            )));
+        }
+
+        Ok(())
+    }
+
+    /// Whether the central database is MySQL or MariaDB, whose `utf8mb4_bin` ignores trailing
+    /// spaces.
+    fn central_ignores_trailing_spaces(&self) -> bool {
+        self.central_url().is_ok_and(|url| {
+            matches!(
+                crate::database::driver_of(url),
+                Ok(laravel::db::Driver::MySql | laravel::db::Driver::MariaDb)
+            )
+        })
+    }
+
+    /// The condition that a package table's `tenant_id` is `id` byte for byte: on MySQL and
+    /// MariaDB, where `utf8mb4_bin` ignores trailing spaces, compared as bytes too, so a statement
+    /// for `abc` never reaches a row of `abc `, even one written while it runs.
+    pub(crate) fn is_tenant_id(&self, id: &str) -> laravel::db::Condition {
+        let id = id.to_owned();
+        let equal = laravel::db::col("tenant_id").eq(id.as_str());
+        if self.central_ignores_trailing_spaces() {
+            equal & laravel::db::raw!("CAST(tenant_id AS BINARY) = CAST({id} AS BINARY)")
+        } else {
+            equal
+        }
+    }
+
     /// The central connection's URL, which each tenant's connection starts from.
     pub(crate) fn central_url(&self) -> Result<&str> {
         match &self.central.1.source {
@@ -571,6 +655,33 @@ impl Tenancy {
                 self.central.0
             ))),
         }
+    }
+
+    /// Whether the central connection may write through a SQLite connection opened read-only:
+    /// `mode=ro` in its URL or in a write endpoint's, spelled however Laravel decodes it.
+    pub(crate) fn central_is_read_only_sqlite(&self) -> bool {
+        let read_only = |url: &str| {
+            url.starts_with("sqlite:")
+                && url.split_once('?').is_some_and(|(_, query)| {
+                    query.split('&').any(|pair| {
+                        pair.split_once('=').is_some_and(|(key, value)| {
+                            percent_decoded(key) == "mode" && percent_decoded(value) == "ro"
+                        })
+                    })
+                })
+        };
+        let writers = self
+            .central
+            .1
+            .write
+            .iter()
+            .flat_map(|endpoint| &endpoint.hosts)
+            .filter_map(|host| match host {
+                Host::Url(url) => Some(url.as_str()),
+                Host::Address(_) => None,
+            });
+
+        self.central_url().is_ok_and(read_only) || writers.into_iter().any(read_only)
     }
 
     /// Learns what only the central database can say, the first time a tenant is about to be
@@ -661,6 +772,34 @@ impl Tenancy {
             Some(server) if self.isolation()? == Isolation::Database => Ok(server),
             _ => self.central_url(),
         }
+    }
+
+    /// Where the tenant's data is, as a digest of the isolation mode, its database's name, and the
+    /// server it's on, the central one when it has none of its own. The digest leaves the server's
+    /// password out, so a rotated password doesn't stop a provisioning, and the table never holds it.
+    pub(crate) fn location(&self, tenant: &Entry) -> Result<String> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+
+        self.location_on(&database, self.server_url(tenant)?)
+    }
+
+    /// [`location`](Self::location) for the database or schema `database` on the server at
+    /// `server`.
+    pub(crate) fn location_on(&self, database: &str, server: &str) -> Result<String> {
+        use sha2::Digest as _;
+
+        let mut digest = Sha256::new();
+        digest.update(format!("{:?}", self.isolation()?).as_bytes());
+        digest.update([0]);
+        digest.update(database.as_bytes());
+        digest.update([0]);
+        digest.update(without_password(server).as_bytes());
+
+        Ok(digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect())
     }
 
     /// With `TENANCY_DATABASE_USERS`, the MySQL user or PostgreSQL role that the tenant's database
@@ -868,13 +1007,21 @@ impl Tenancy {
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
     pub(crate) async fn bound(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant, false)).await
+        Box::pin(self.bind_entry(tenant, false, None)).await
+    }
+
+    /// The tenant's binding, with its pool checked after this call started, even when it's warm:
+    /// a warm pool says where the tenant was a moment ago, not that the database there is still
+    /// its own. A check that only this work wanted casts no doubt on anyone else's, so many of
+    /// these at once don't keep failing each other.
+    pub(crate) async fn bound_checked(&self, tenant: &Entry) -> Result<Bound> {
+        Box::pin(self.bind_entry(tenant, false, Some(Instant::now()))).await
     }
 
     /// The tenant's binding for the drop that's deleting its rows, which binds while the tenant
     /// is marked as being dropped, when no other work may.
     pub(crate) async fn bound_to_drop(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant, true)).await
+        Box::pin(self.bind_entry(tenant, true, None)).await
     }
 
     /// The tenant's binding, with its connection registered. The connection opens on its first
@@ -883,15 +1030,30 @@ impl Tenancy {
     /// # Errors
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
-    async fn bind_entry(&self, tenant: &Entry, dropping: bool) -> Result<Bound> {
+    ///
+    /// With `checked_after`, a pool counts as checked only by a check that started at or after it.
+    async fn bind_entry(
+        &self,
+        tenant: &Entry,
+        dropping: bool,
+        checked_after: Option<Instant>,
+    ) -> Result<Bound> {
         crate::tenant::refuse_mid_rename(tenant)?;
         let key = &tenant.key;
         self.prepare().await?;
         let database = self.database(key, tenant.database.as_deref())?;
+        // The tables lifecycle events are kept in, checked before any work runs as a tenant, so
+        // a missing migration is found on the first request rather than lost with an event.
+        crate::lifecycle::require(self).await?;
         // With provisioning, no work runs as a tenant until it's ready, however it's reached.
         // The drop that deletes a tenant's rows is the one exception: it ends the tenant.
+        // Read in the caller's central transaction when there is one, as the event's own checks
+        // are: it sees what that transaction changed, and needs no second central connection.
         if !dropping {
-            crate::provisioning::admit(self, tenant).await?;
+            Box::pin(crate::scope::central_read(crate::provisioning::admit(
+                self, tenant,
+            )))
+            .await??;
         }
         if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
@@ -929,15 +1091,28 @@ impl Tenancy {
         let waits =
             self.config.max_open_tenants > 0 && !wait.is_zero() && !crate::scope::holds_tenant();
         let deadline = tokio::time::Instant::now() + wait;
-        let mut room = None;
+        // A tenant with a teardown is closed for good, whatever its provisioning says. Checked
+        // last before the binding, so a warm pool is leased with nothing awaited in between.
+        if !dropping {
+            Box::pin(crate::lifecycle::admit(self, tenant)).await?;
+        }
+        let mut attempt = Attempt::default();
         loop {
             if let Some(bound) = self
-                .bind_at(tenant, &place, waits, dropping, &mut room)
+                .bind_at(tenant, &place, waits, dropping, checked_after, &mut attempt)
                 .await?
             {
+                // A binding that waited on the way, for room, its turn or a check of the
+                // database, is checked again once it holds its lease: a teardown claimed
+                // meanwhile, in any process, drained the tenant's pools without this work, so
+                // it's refused, and the lease goes back with the binding.
+                if attempt.slow && !dropping {
+                    Box::pin(crate::lifecycle::admit(self, tenant)).await?;
+                }
                 return Ok(bound);
             }
             self.wait_for_room(tenant, &place, deadline).await?;
+            attempt.slow = true;
         }
     }
 
@@ -953,7 +1128,8 @@ impl Tenancy {
         place: &(String, Option<String>),
         waits: bool,
         dropping: bool,
-        room: &mut Option<Room>,
+        checked_after: Option<Instant>,
+        attempt: &mut Attempt,
     ) -> Result<Option<Bound>> {
         let key = &tenant.key;
         let place = place.clone();
@@ -961,6 +1137,8 @@ impl Tenancy {
         let mut attempts = 0;
         // Held from the start of this work's check until its pool is registered.
         let mut turn = None;
+        // When the check that approves the pool started: what it saw is from then on.
+        let mut started;
         let mut connected = loop {
             // The pool registered for this place, read together with the pool itself under one
             // lock. `since` marks the moment, so a distrust that lands while the check runs is
@@ -986,7 +1164,9 @@ impl Tenancy {
                 match open {
                     Some(open)
                         if open.checked.as_ref().is_some_and(|(id, at)| {
-                            *id == tenant.id && at.elapsed() < interval
+                            *id == tenant.id
+                                && at.elapsed() < interval
+                                && checked_after.is_none_or(|after| *at >= after)
                         }) =>
                     {
                         // Not due: leased under the same lock it was looked at under, so it can't
@@ -1006,12 +1186,12 @@ impl Tenancy {
                         // opens a connection of its own to look at the database. Only with the
                         // key's turn, so work for one tenant holds room for one pool at most.
                         if waits
-                            && room.is_none()
+                            && attempt.room.is_none()
                             && turn.is_some()
                             && grows(&connected, key, tenant, &place)
                         {
                             match self.reserve(&mut connected) {
-                                Some(held) => *room = Some(held),
+                                Some(held) => attempt.room = Some(held),
                                 None => return Ok(None),
                             }
                         }
@@ -1022,11 +1202,14 @@ impl Tenancy {
             };
             // One check of a key at a time. Work that waited for another's check looks again, and
             // finds the pool that check approved.
+            // Past a pool that's leased as it is: what follows waits.
+            attempt.slow = true;
             if turn.is_none() {
                 turn = Some(self.turn(key).lock_owned().await);
                 continue;
             }
             attempts += 1;
+            started = Instant::now();
             if let Err(error) = self.verify(tenant, &place.0, pool).await {
                 self.distrust(key);
                 return Err(error);
@@ -1085,7 +1268,7 @@ impl Tenancy {
                 .map(|(other, _)| other.clone());
             match connected.remove(key.as_str()) {
                 Some(old) => self.forget(&old),
-                None if renamed.is_none() => match room.take() {
+                None if renamed.is_none() => match attempt.room.take() {
                     // The room held for this pool becomes the pool.
                     Some(held) => held.use_up(),
                     // Without held room, as when the pool this work found has been closed
@@ -1121,7 +1304,7 @@ impl Tenancy {
         let open = connected
             .get_mut(key.as_str())
             .expect("the connection was just registered");
-        open.checked = Some((tenant.id.clone(), Instant::now()));
+        open.checked = Some((tenant.id.clone(), started));
         open.used = self.uses.fetch_add(1, Ordering::Relaxed) + 1;
         // Leased while the lock is held, so the connection can't be closed in between.
         let lease = Lease::of(&open.leased);
@@ -1207,7 +1390,7 @@ impl Tenancy {
 
     /// Has the tenant's pool checked again before it's next used, as when a check has just
     /// failed for a tenant with its key.
-    fn distrust(&self, key: &str) {
+    pub(crate) fn distrust(&self, key: &str) {
         let mut connected = self
             .connected
             .lock()
@@ -1244,9 +1427,26 @@ impl Tenancy {
     /// Returns an error when another tenant has the key or the database, or the tenants can't be
     /// read.
     pub(crate) async fn refuse_shared(&self, tenant: &Entry, database: &str) -> Result<()> {
+        // Read in the caller's central transaction when there is one, whatever tenant or
+        // connection the caller is on: it sees the tenants that transaction made or changed, and
+        // needs no second central connection, which a pool of one would never have to spare.
+        //
+        // Nothing is locked. Inside a transaction at repeatable read, MySQL's default, the reads
+        // answer from the transaction's snapshot, which can leave out a tenant committed since.
+        // The database's own record of whose it is still refuses every tenant but its owner, and
+        // locks would make sign-ups that check tenants and then claim one wait for each other.
+        Box::pin(crate::scope::central_read(
+            self.refuse_shared_here(tenant, database),
+        ))
+        .await?
+    }
+
+    /// [`refuse_shared`](Self::refuse_shared), in the context it's called in.
+    async fn refuse_shared_here(&self, tenant: &Entry, database: &str) -> Result<()> {
+        let (keyed, named) = (&self.catalog.keyed, self.catalog.named.as_ref());
         // Everything a tenant has is named after its key: its connection, and its database
         // unless a column names it. Two tenants with one key would be one tenant.
-        let twins = (self.catalog.keyed)(tenant.key.clone()).await?;
+        let twins = keyed(tenant.key.clone()).await?;
         if twins.iter().any(|other| other.id != tenant.id) {
             // Whichever of them has a pool open doesn't use it again unchecked.
             self.distrust(&tenant.key);
@@ -1256,7 +1456,7 @@ impl Tenancy {
                 tenant.key
             )));
         }
-        let Some(named) = self.catalog.named.as_ref() else {
+        let Some(named) = named else {
             return Ok(());
         };
         if self.isolation()? == Isolation::Rows {
@@ -1273,7 +1473,7 @@ impl Tenancy {
             let keyed = if key == tenant.key {
                 twins
             } else {
-                (self.catalog.keyed)(key.to_owned()).await?
+                keyed(key.to_owned()).await?
             };
             others.extend(keyed.into_iter().filter(|other| other.database.is_none()));
         }
@@ -1307,6 +1507,10 @@ impl Tenancy {
         pool: Option<db::Connection>,
     ) -> Result<()> {
         let isolation = self.isolation()?;
+        // A pool the caller has a transaction open on may have no connection to spare: with
+        // `TENANCY_MAX_CONNECTIONS=1` the transaction holds the only one, and a check waiting for
+        // it would wait for the caller. The check makes a connection of its own instead.
+        let pool = pool.filter(|pool| !pool.in_transaction());
         // First, since it only reads the central database.
         self.refuse_shared(tenant, database).await?;
         if isolation == Isolation::Schema && self.config.schema_roles {
@@ -1531,32 +1735,84 @@ impl Tenancy {
     ///
     /// Returns an error when work is still using the pool once the wait is over.
     pub(crate) async fn release(&self, key: &str) -> Result<()> {
+        let leases = matches!(self.isolation()?, Isolation::Rows | Isolation::Schema);
+
+        self.release_waiting(key, None, leases).await
+    }
+
+    /// As [`release`](Self::release), and waits for every piece of work bound to the tenant to
+    /// end, whatever the isolation: a teardown drops nothing while this process still runs as
+    /// the tenant.
+    ///
+    /// Pools the tenant opened under an earlier key, before a rename, are waited on too: they're
+    /// found by its primary key.
+    pub(crate) async fn release_all(&self, tenant: &Entry) -> Result<()> {
+        self.release_waiting(&tenant.key, Some(&tenant.id), true)
+            .await
+    }
+
+    async fn release_waiting(&self, key: &str, id: Option<&str>, leases: bool) -> Result<()> {
         let pools = {
             let mut connected = self
                 .connected
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
             let mut closing = self.closing.lock().unwrap_or_else(PoisonError::into_inner);
+            // Pools an earlier drop gave up waiting on, kept under the key the tenant had then,
+            // are still waited on: their work may still be running.
+            let mut kept = Vec::new();
+            if let Some(id) = id {
+                for (other, waiting) in closing.iter_mut() {
+                    if other != key {
+                        kept.extend(waiting.iter().filter(|pool| pool.id == id).cloned());
+                        waiting.retain(|pool| pool.id != id);
+                    }
+                }
+                closing.retain(|_, waiting| !waiting.is_empty());
+            }
             let pools = closing.entry(key.to_owned()).or_default();
+            pools.extend(kept);
             if let Some(open) = connected.remove(key) {
                 if let Ok(pool) = db::connection(&open.connection) {
                     pools.push(Closing {
                         pool,
                         leased: Arc::clone(&open.leased),
+                        id: open.id.clone(),
                     });
                 }
                 self.forget(&open);
+            }
+            if let Some(id) = id {
+                let earlier: Vec<String> = connected
+                    .iter()
+                    .filter(|(_, open)| open.id == id)
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in earlier {
+                    if let Some(open) = connected.remove(&name) {
+                        if let Ok(pool) = db::connection(&open.connection) {
+                            pools.push(Closing {
+                                pool,
+                                leased: Arc::clone(&open.leased),
+                                id: open.id.clone(),
+                            });
+                        }
+                        self.forget(&open);
+                    }
+                }
             }
 
             pools.clone()
         };
         self.disconnect(key);
+        if let Some(id) = id {
+            self.forget_lookups_of(id);
+        }
 
         // Laravel Rust's pool can still hand out a connection that a query was taking as it
         // closed. With shared tables or a schema, that late write would reach what a new tenant
         // given the key takes for its own, so the drop also waits for every piece of work bound
         // to the tenant to end: work that's bound to nothing can't take a connection.
-        let leases = matches!(self.isolation()?, Isolation::Rows | Isolation::Schema);
         let wait = Duration::from(self.config.drop_wait);
         let closed = async {
             for closing in &pools {
@@ -1631,10 +1887,31 @@ impl Tenancy {
             self.forget(&open);
         }
         drop(connected);
+        self.forget_lookups(key);
+    }
+
+    /// Forgets the tenants found for `key`, so the next request or job looks the tenant up again,
+    /// and a lookup under way now isn't remembered. Its pools stay, for a drop to wait on.
+    pub(crate) fn forget_lookups(&self, key: &str) {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
         found.retain(|_, (tenant, _)| tenant.key != key);
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
+
+    /// As [`forget_lookups`](Self::forget_lookups), for the tenant whose primary key is `id`,
+    /// under whatever key it was found: one renamed since is still remembered under its old one.
+    pub(crate) fn forget_lookups_of(&self, id: &str) {
+        let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+        found.retain(|_, (tenant, _)| tenant.id != id);
+        self.forgotten.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+/// How far one binding got: the room held for the pool it opens, and whether it waited on the way.
+#[derive(Default)]
+struct Attempt {
+    room: Option<Room>,
+    slow: bool,
 }
 
 /// A pool of a tenant being dropped, and the count of the work still bound to it.
@@ -1642,6 +1919,8 @@ impl Tenancy {
 struct Closing {
     pool: db::Connection,
     leased: Arc<AtomicUsize>,
+    /// The primary key of the tenant the pool was opened for.
+    id: String,
 }
 
 /// Returns once no work is bound to any of `pools`.
@@ -1909,6 +2188,9 @@ pub(crate) fn central_database(url: &str) -> String {
 /// The most tenants a process remembers at once, for `TENANCY_LOOKUP_CACHE`.
 const REMEMBERED: usize = 10_000;
 
+/// The longest primary key, in characters, the package's central tables hold for a tenant.
+pub(crate) const MAX_TENANT_ID: usize = 191;
+
 /// The databases every server has for itself, which no tenant can be given.
 const SYSTEM_DATABASES: [&str; 7] = [
     "postgres",
@@ -1919,6 +2201,42 @@ const SYSTEM_DATABASES: [&str; 7] = [
     "performance_schema",
     "sys",
 ];
+
+/// The file a SQLite URL opens, worked out as Laravel works it out: after `sqlite:` and an
+/// optional `//`, up to the query, with percent escapes decoded, under the application's base
+/// path when it's relative. What's checked and what's removed is then the file Laravel opens.
+pub(crate) fn sqlite_path(url: &str) -> std::path::PathBuf {
+    let rest = url.strip_prefix("sqlite:").unwrap_or(url);
+    let path = rest.split_once('?').map_or(rest, |(path, _)| path);
+    let path = path.strip_prefix("//").unwrap_or(path);
+
+    laravel::config().app.base_path.join(percent_decoded(path))
+}
+
+/// `text` with each `%` and two hex digits decoded to its byte, read as UTF-8 with anything
+/// invalid replaced, as Laravel decodes a SQLite URL's path.
+fn percent_decoded(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut at = 0;
+    while at < bytes.len() {
+        let hex = |byte: u8| char::from(byte).to_digit(16);
+        if bytes[at] == b'%'
+            && let (Some(high), Some(low)) = (
+                bytes.get(at + 1).copied().and_then(hex),
+                bytes.get(at + 2).copied().and_then(hex),
+            )
+        {
+            decoded.push(u8::try_from(high * 16 + low).unwrap_or(b'%'));
+            at += 3;
+            continue;
+        }
+        decoded.push(bytes[at]);
+        at += 1;
+    }
+
+    String::from_utf8_lossy(&decoded).into_owned()
+}
 
 /// The central connection's URL, pointed at the database `database` instead.
 ///
@@ -2090,6 +2408,23 @@ pub(crate) fn quote(name: &str, quote: char) -> String {
     let doubled = name.replace(quote, &format!("{quote}{quote}"));
 
     format!("{quote}{doubled}{quote}")
+}
+
+/// `url` with the password in its user information, if it has one, left out.
+fn without_password(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_owned();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(authority_end);
+    let Some((user_info, host)) = authority.rsplit_once('@') else {
+        return url.to_owned();
+    };
+    let user = user_info
+        .split_once(':')
+        .map_or(user_info, |(user, _)| user);
+
+    format!("{scheme}://{user}@{host}{path}")
 }
 
 #[cfg(test)]

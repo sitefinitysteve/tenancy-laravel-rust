@@ -102,9 +102,10 @@ impl Settings {
     /// when the value can't be read as a `V`.
     pub async fn get<V: DeserializeOwned>(&self, name: &str) -> Result<Option<V>> {
         let tenant = self.tenant(name).await?;
+        let exact = Tenancy::resolve().await.is_tenant_id(&tenant);
         let rows = scope::central(async {
             db::table(TABLE)
-                .filter(col("tenant_id").eq(tenant.as_str()))
+                .filter(exact)
                 .filter(col("name").eq(name))
                 .into_query()
                 .select()
@@ -139,6 +140,16 @@ impl Settings {
         })?;
 
         scope::central(async {
+            // A setting saved before this release by a tenant whose key ends in a space holds the
+            // name for `pad` too where MySQL ignores trailing spaces, and the upsert would write
+            // into it.
+            if !held_by_other(&tenant, Some(name)).await?.is_empty() {
+                return Err(laravel::Error::msg(format!(
+                    "the tenant's setting `{name}` can't be written: a setting of the tenant whose \
+                     key is this one's with a trailing space holds its name, and MySQL can't \
+                     tell them apart: delete that tenant's settings"
+                )));
+            }
             // One statement, so a failure never leaves a transaction the caller has open on the
             // central database unusable, as a failed insert does on PostgreSQL.
             db::table(TABLE)
@@ -156,11 +167,9 @@ impl Settings {
             // from the writer: a replica that's behind would take a tenant saved a moment ago for
             // a deleted one, and delete its settings.
             let fresh_by_id = Tenancy::resolve().await.catalog.fresh_by_id.clone();
-            if fresh_by_id(tenant.clone()).await?.is_none() {
-                db::table(TABLE)
-                    .filter(col("tenant_id").eq(tenant.as_str()))
-                    .delete()
-                    .await?;
+            let found = fresh_by_id(tenant.clone()).await?;
+            if !found.is_some_and(|found| scope::same_id(&found.id, &tenant, found.ulid)) {
+                delete_exactly(&tenant, None).await?;
 
                 return Err(laravel::Error::msg(format!(
                     "the tenant's setting `{name}` can't be written: the tenant was deleted"
@@ -179,14 +188,7 @@ impl Settings {
     /// Returns an error when the provider doesn't turn settings on, and in the central context.
     pub async fn forget(&self, name: &str) -> Result<bool> {
         let tenant = self.tenant(name).await?;
-        let deleted = scope::central(async {
-            db::table(TABLE)
-                .filter(col("tenant_id").eq(tenant.as_str()))
-                .filter(col("name").eq(name))
-                .delete()
-                .await
-        })
-        .await?;
+        let deleted = scope::central(delete_exactly(&tenant, Some(name))).await?;
 
         Ok(deleted > 0)
     }
@@ -203,25 +205,67 @@ impl Settings {
             )));
         }
 
-        self.tenant.clone().ok_or_else(|| {
+        let tenant = self.tenant.clone().ok_or_else(|| {
             laravel::Error::msg(
                 "this work runs centrally, which has no tenant settings: use `tenant.settings()`",
             )
-        })
+        })?;
+        if tenant.chars().count() > crate::tenancy::MAX_TENANT_ID {
+            return Err(laravel::Error::msg(format!(
+                "a tenant whose primary key is longer than {} characters has no settings: the \
+                 settings table holds no more",
+                crate::tenancy::MAX_TENANT_ID
+            )));
+        }
+        if Tenancy::resolve().await.pads_away(&tenant) {
+            return Err(laravel::Error::msg(
+                "a tenant whose primary key ends in a space has no settings on MySQL: the \
+                 settings table can't tell it from the tenant whose key has no space",
+            ));
+        }
+
+        Ok(tenant)
     }
 }
 
 /// Deletes every setting of the tenant whose primary key, as text, is `id`, as the tenant's row
 /// is deleted.
 pub(crate) async fn forget_tenant(id: String) -> Result<()> {
-    scope::central(async {
-        db::table(TABLE)
-            .filter(col("tenant_id").eq(id.as_str()))
-            .delete()
-            .await
-            .map(drop)
-    })
-    .await
+    // In the transaction the tenant is created in, whatever tenant or connection the caller is
+    // on, so it goes with that transaction and needs no second central connection.
+    Box::pin(scope::central_read(async {
+        delete_exactly(&id, None).await.map(drop)
+    }))
+    .await?
+}
+
+/// The names of the settings a lookup for `tenant` finds that are stored under another primary
+/// key, which differs from it only in trailing spaces.
+async fn held_by_other(tenant: &str, name: Option<&str>) -> Result<Vec<String>> {
+    let mut query = db::table(TABLE).filter(col("tenant_id").eq(tenant));
+    if let Some(name) = name {
+        query = query.filter(col("name").eq(name));
+    }
+    let rows = query.into_query().use_write_connection().select().await?;
+    let mut names = Vec::new();
+    for row in &rows {
+        if row.try_get::<String>("tenant_id")? != tenant {
+            names.push(row.try_get::<String>("name")?);
+        }
+    }
+
+    Ok(names)
+}
+
+/// Deletes the settings stored under exactly `tenant`, or only its setting `name`, never one of
+/// a key that differs from it only in trailing spaces.
+async fn delete_exactly(tenant: &str, name: Option<&str>) -> Result<u64> {
+    let mut query = db::table(TABLE).filter(Tenancy::resolve().await.is_tenant_id(tenant));
+    if let Some(name) = name {
+        query = query.filter(col("name").eq(name));
+    }
+
+    query.delete().await
 }
 
 /// The settings of the tenant the current work runs as:

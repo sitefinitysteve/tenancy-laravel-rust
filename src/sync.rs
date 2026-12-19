@@ -151,7 +151,16 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
                             scope::same_id(&delivery.tenant_id, &locked.id, locked.ulid)
                         });
                     match locked {
-                        Some(locked) if locked.key == delivery.tenant_key => {}
+                        Some(locked) if locked.key == delivery.tenant_key => {
+                            // A torn-down tenant gets no new copies: its teardown may have
+                            // dropped its database, or be about to.
+                            crate::lifecycle::refuse_retired_locked(
+                                &tenancy,
+                                &locked,
+                                "have records attached",
+                            )
+                            .await?;
+                        }
                         Some(_) => {
                             return Err(laravel::Error::msg(format!(
                                 "the record `{}` can't be attached to the tenant `{}`: its \
@@ -1135,6 +1144,11 @@ async fn reconcile_at(
     let Some(tenant) = found else {
         return Ok(());
     };
+    // A torn-down tenant's copies are obsolete: its teardown removes its attachments, and until
+    // then it's skipped, so it holds up no other tenant's copy.
+    if crate::lifecycle::is_closed(tenancy, &tenant).await? {
+        return Ok(());
+    }
     // With provisioning, a tenant that isn't ready yet is brought up to date as soon as its
     // database is built, and otherwise when its provisioning builds it.
     let Some(tenant) = crate::provisioning::for_sync(tenancy, tenant).await? else {
@@ -1636,7 +1650,9 @@ pub(crate) async fn outstanding(tenant: &Entry, resources: &[Resource]) -> Resul
 
 /// Forgets the attachments of the tenant whose primary key is `id`, once it's deleted.
 pub(crate) async fn forget_tenant(id: String) -> Result<()> {
-    scope::central(async {
+    // In the transaction the tenant is created in, whatever tenant or connection the caller is
+    // on, so it goes with that transaction and needs no second central connection.
+    Box::pin(scope::central_read(async {
         // One at a time, by the whole primary key, and only the tenant's own: MySQL's default
         // collation, in a table made before 0.19, would have `AbC`'s delete take `abc`'s
         // attachments too. Its primary key then holds one row per record for both.
@@ -1660,8 +1676,8 @@ pub(crate) async fn forget_tenant(id: String) -> Result<()> {
         }
 
         Ok(())
-    })
-    .await
+    }))
+    .await?
 }
 
 /// Parses a key the table of attachments keeps as text.

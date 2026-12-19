@@ -54,6 +54,13 @@ laravel::workflow::tables!();
 tenancy::provisioning::table!();
 ```
 
+```rust
+// database/migrations/2026_12_19_000000_create_tenant_lifecycle_tables.rs
+tenancy::lifecycle::tables!();
+```
+
+The last one holds [`TenantReady`](/guide/tenants#tenantready) events until they're delivered. Without it no tenant can be entered: see [the lifecycle tables](/guide/tenants#the-lifecycle-tables).
+
 Then run `laravel migrate`. Nothing checks at boot that the tables are there: a tenant can't be provisioned until they are.
 
 The application refuses to boot unless:
@@ -133,6 +140,10 @@ Raise `Provision::VERSION` when you change the steps in a way a provisioning alr
 It can run more than once, as when a worker crashes partway through, and two runs can overlap. Use `provisioned.id()` as an idempotency key for what mustn't happen twice, and make the check where the work lands, such as a unique index or a mail provider's idempotency key, so two runs at once can't both get past it. `provisioned.tenant_key()` is the tenant's key when `on_ready` runs, which a rename since it was set up may have changed.
 
 If you deploy a recipe with another `VERSION` before a tenant's `on_ready` has run, it doesn't run for that tenant: the tenant was set up by steps your application no longer has. It's reported to your error handler instead, and not tried again. The same goes for a tenant that isn't at the database it was set up in when `on_ready` comes to run, and for one checked at another database with `provisioning:adopt` before it ran: its setup never ran there, so it never runs. `on_ready` only ever runs for the provisioning it belongs to, so it never runs for another tenant that was given the same primary key.
+
+### `on_ready` or `TenantReady`
+
+`on_ready` is the recipe's own last step. [`TenantReady`](/guide/tenants#tenantready) is an event any part of your application can listen for, and it also comes when a sign-up is handed a [pending tenant](/guide/tenants#pending-tenants). Both are delivered at least once, and each is retried on its own, so one failing never holds the other up. The `tenancy.provision.notify` job starts the event's delivery before it runs `on_ready`.
 
 ## Watching and retrying
 
@@ -247,7 +258,7 @@ A tenant given the primary key of another tenant that was removed without its mo
 
 ## While a tenant isn't ready
 
-Its database belongs to its provisioning. `create_database()` and `migrate()` return an error for it, and `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:sync` and `tenants:run` skip it. `drop_database()` and `tenants:prune` refuse while its provisioning is pending or building, even after a step has failed for good, since it could still be retried: cancel the provisioning first. `tenants:prune` locks the tenant's row before it reads anything, and reads the provisioning with a lock too, and `tenant.provision()` takes the same row lock, so a tenant provisioned while it's being pruned keeps its row, on MySQL too. `tenants:check` reports it as `not-ready`, and a tenant that needs `provisioning:adopt` as `needs-adoption`.
+Its database belongs to its provisioning. `create_database()` and `migrate()` return an error for it, and `tenants:migrate`, `tenants:migrate-fresh`, `tenants:seed`, `tenants:sync` and `tenants:run` skip it. `drop_database()`, `deprovision()` and `tenants:prune` refuse while its provisioning is pending or building, even after a step has failed for good, since it could still be retried: cancel the provisioning first. A teardown's claim locks the tenant's row before it reads anything, and reads the provisioning with a lock too, and `tenant.provision()` takes the same row lock and checks for a teardown under it, so a tenant is either provisioned or torn down, never both, on MySQL too. A [torn-down](/guide/tenants#tearing-a-tenant-down-now) tenant can't be provisioned or adopted again, and its provisioning is removed with its teardown. `tenants:check` reports it as `not-ready`, and a tenant that needs `provisioning:adopt` as `needs-adoption`.
 
 Once its database is built, a synced record attached to it is copied in, and one detached from it removed, as it happens. Each attach locks the tenant's row and checks that it's still the tenant it was attached to, so an attach that races the tenant's deletion is refused rather than left for a tenant given its primary key. When the package can't tell whether the database is built, such as while its server is unreachable, the attach or detach returns an error and isn't kept. An attach or detach inside a central transaction is kept when the transaction commits, and its copy changes after that: until then, and until the copy is in place, the tenant stays closed.
 

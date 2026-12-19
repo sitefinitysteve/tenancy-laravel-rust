@@ -68,6 +68,8 @@ Pass your central connection's name to `migrate:fresh`: with strict mode on, it 
 
 Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Because tenant rows remain in `tenants`, requests to those tenants will fail until their databases are recreated; put tenants [into maintenance mode](#tenants-down-and-tenants-up) first if they are still serving traffic. In `rows` isolation mode, this command deletes each tenant's rows instead of dropping a database.
 
+A tenant that's been [torn down](/guide/tenants#tearing-a-tenant-down-now) is left out, since its teardown drops its database. One whose [teardown hasn't finished](/guide/tenants#when-a-teardown-stops-partway) may still have a database, so the command names it and exits with `1`: finish the teardown with `tenants:prune --operation <id>` before you run `migrate:fresh`, which would leave that database behind with nothing that remembers it. `--skip-tenant` leaves such a tenant out of the report too.
+
 ## `tenants:seed`
 
 Runs a [seeder](https://laravel.com/rust/docs/seeding) against each tenant's database (either your default seeder or the one you specify):
@@ -109,6 +111,8 @@ laravel tenants:pending-create --count 10
 laravel tenants:pending-clear
 ```
 
+`tenants:pending-clear` claims each tenant and deletes its row in one transaction, with the row locked, as a sign-up would claim it, so a tenant a customer was given meanwhile is kept. It removes only the tenant it listed, by primary key, key and database: a tenant renamed since is kept, and so is one given a listed key, even while the command runs. The database is dropped once the row is gone. A pending tenant whose stored database name isn't one the package can use is removed with nothing dropped. `tenants:pending-create` removes a tenant whose database couldn't be built the same way.
+
 ## `tenants:adopt`
 
 Records that each tenant's existing database is its own. Run it once after upgrading to 0.17, which started [recording whose each database is](/guide/tenants#whose-database-it-is): until then, tenants whose databases were made by an earlier version are refused.
@@ -118,7 +122,7 @@ laravel tenants:adopt
 laravel tenants:adopt --tenant acme
 ```
 
-It refuses a database that's recorded as another tenant's, and one that's your central database or a copy of it. Otherwise it trusts that each database is its tenant's, so only run it on databases you know are their tenants' own: a database that a deleted tenant left behind under the same name would be adopted too. Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Does nothing in `rows` isolation.
+It refuses a database that's recorded as another tenant's, one that's your central database or a copy of it, and a [torn-down](/guide/tenants#tearing-a-tenant-down-now) tenant's. Otherwise it trusts that each database is its tenant's, so only run it on databases you know are their tenants' own: a database that a deleted tenant left behind under the same name would be adopted too. Accepts `--tenant` and `--skip-tenant`, and asks for confirmation in production. Does nothing in `rows` isolation.
 
 ## `tenants:run`
 
@@ -162,11 +166,15 @@ It looks for:
 - databases or schemas named like a tenant's that no tenant claims, such as one a deleted tenant left behind
 - settings or synced-record memberships under a primary key no tenant has, such as a deleted tenant's, or a ULID still in uppercase from before Laravel Rust 0.4 (a warning)
 - on MySQL or MariaDB, a synced-record membership table made before 0.19 that compares tenants' primary keys without regard to case, `attachments-ignore-case`. Change its collation as the [upgrade guide](/guide/upgrade) shows
-- a [cache store every tenant shares](/guide/cache#tenants-check-warns-about-shared-stores), as the default store or one it fails over to, or a database store pinned to one connection (warnings: `cache-shared`, `cache-failover-shared`, `cache-pinned`, `cache-locks-pinned`)
+- a [cache store every tenant shares](/guide/cache#tenants-check-warns-about-shared-stores), as the default store or one it fails over to, or a database store pinned to one connection (warnings: `cache-shared`, `cache-failover-shared`, `cache-pinned`, `cache-locks-pinned`). A [tenant store](/guide/cache#tenant-stores) isn't warned about, whatever you name it, and a store whose driver it doesn't know is reported as one it couldn't check
+- a tenant store as your default cache store, even through a failover store, where unique and debounced jobs [behave differently](/guide/cache#queued-jobs) (a warning, `cache-tenant-queue-locks`)
 - [strict mode](/guide/central#strict-mode) turned off, so work that loses its tenant runs on your central database (a warning, `strict-off`)
 - with [provisioning](/guide/provisioning), a tenant set up under another key or at another database, which needs `provisioning:adopt` (a warning, `needs-adoption`),
 - attachments of synced records made under another key than their tenant's, which reach no one (a warning, `attachments-under-another-key`),
 - on SQLite, a tenants table, whatever the case of its name, whose primary key is its rowid, a single `INTEGER` column however it's written, without `AUTOINCREMENT`, which gives a new tenant a deleted tenant's primary key (a warning, `primary-keys-reused`),
+- the [lifecycle tables](/guide/tenants#the-lifecycle-tables) missing, missing a column, or unreadable, when provisioning, pending tenants, closing tenants or deprovisioning are on, `lifecycle-tables`
+- a [teardown](/guide/tenants#when-a-teardown-stops-partway) that failed, `deprovision-failed`, or that nothing has moved on for a while, `deprovision-stalled`, with the `tenants:prune --operation` command that takes it up. Its records unreadable are `deprovision-unreadable`
+- a finished teardown whose database is there again, `deprovision-leftover`, even once the tenant's row is deleted, or whose database couldn't be checked, as when its server can't be reached, or no tenant uses that server any more (a warning, `deprovision-unverified`). A database is matched to a deleted tenant's teardown by its name and the server it's on. A torn-down tenant isn't checked otherwise: its database is meant to be gone
 - with [provisioning](/guide/provisioning), a tenant that isn't ready yet (a warning, `not-ready`). Its database isn't checked until it is. A tenant whose readiness can't be read, as when the provisioning table is missing, is a problem, `provisioning-unreadable`
 
 A problem that could let one tenant reach another's data, or keeps a tenant from working, exits with `1`. A warning, such as pending migrations, a leftover database, or a role that may connect to central, doesn't change the exit code. Run it in CI or after a deploy. `--json` prints `{ "ok", "tenants", "findings" }`, with a `level`, `code`, `tenant` and `message` for each finding. Passwords in URLs are hidden.
@@ -186,16 +194,31 @@ With [shared tables](/guide/isolation-modes) tenants have no database of their o
 
 ## `tenants:close`, `tenants:reopen`, and `tenants:prune`
 
-[Closing tenants](/guide/tenants#closing-tenants) are deleted, with their databases, once their time comes. Requires `.closing_tenants(Tenant::closes_at)` on `TenancyServiceProvider`:
+[Closing tenants](/guide/tenants#closing-tenants) are torn down, with their databases, once their time comes. `tenants:close` and `tenants:reopen` require `.closing_tenants(Tenant::closes_at)` on `TenancyServiceProvider`, and `tenants:prune` requires it or `.deprovisioning()`:
 
 ```shell
 laravel tenants:close --tenant acme --in 30d
 laravel tenants:reopen --tenant acme
 laravel tenants:prune --dry-run
 laravel tenants:prune
+laravel tenants:prune --operation 01JF8Z1Q3W4X5Y6Z7A8B9C0D1E
 ```
 
-`tenants:close` and `tenants:reopen` need at least one `--tenant`, so leaving it out never closes every tenant. `tenants:close` takes spans such as `30d` or `12h`, and asks for confirmation in production. The provider schedules `tenants:prune` hourly, so you only run it yourself to see what's due with `--dry-run`. With [provisioning](/guide/provisioning), a tenant whose provisioning is pending or building, failed ones included, isn't deleted: cancel its provisioning first. It's asked again with the tenant's row locked, so a tenant provisioned while the command runs is kept too.
+`tenants:close` and `tenants:reopen` need at least one `--tenant`, so leaving it out never closes every tenant. `tenants:close` takes spans such as `30d` or `12h`, and asks for confirmation in production.
+
+The provider schedules `tenants:prune` hourly. Each run first takes up every [teardown that stopped partway](/guide/tenants#when-a-teardown-stops-partway), whether it came from a closing date or from `deprovision`, then tears down each tenant whose time has come. It prints `acme: deleted.` for a closed tenant, and `acme: torn down, and its row kept.` for one `deprovision` retired. `--dry-run` lists what it would do and changes nothing: each teardown it would take up, with its ID, status and stage, and whether the tenant's row is then deleted or kept, then each tenant due to close that has no teardown yet. A tenant whose closing date was moved or cleared after the run listed it is left alone. `--operation` takes up only the teardown with that ID, and never starts a new one: a finished teardown, or one another process is working on, is reported and left alone. A run goes on after a failure, and exits with `1` if any teardown failed.
+
+With [provisioning](/guide/provisioning), a tenant whose provisioning is pending or building, failed ones included, isn't torn down: cancel its provisioning first. It's asked again with the tenant's row locked, so a tenant provisioned while the command runs is kept too. `tenants:prune` tears down only the tenants it listed: a tenant given a listed key since, even one whose text primary key differs only in case, is kept, and so is one reopened or given a later closing date. When a listener of the tenant's deletion or of `DatabaseDropped` fails, the teardown is still finished, and the error says so, so you know only the listener needs attention.
+
+## `tenants:dispatch-events`
+
+Delivers [`TenantReady`](/guide/tenants#tenantready) and [`TenantDeprovisioned`](/guide/tenants#tenantdeprovisioned) events that are due: ones whose delivery job never ran, as when a process stopped, and ones whose listener failed and whose wait is over. It also deletes the records of events delivered more than seven days ago:
+
+```shell
+laravel tenants:dispatch-events
+```
+
+The provider schedules it every minute when it turns on provisioning, pending tenants, closing tenants or deprovisioning, and it fails without one of them. Each run looks at up to 100 due events. An event another run is delivering is left alone until that run's one-minute hold runs out. It exits with `1` if a listener failed; the event is tried again later, and the error goes to your error handler.
 
 ## `tenants:dump`
 
@@ -215,7 +238,7 @@ laravel provisioning:adopt --tenant acme --tenant globex
 laravel provisioning:retry 01jf3q8z0k6v5t4x2n7m9b1c3d 01jf3q9a4m2w8r6y1p5t7k3h9g
 ```
 
-`provisioning:dispatch` starts provisionings whose start was lost, as when the process stopped after the tenant was saved, and dispatches `on_ready` again for ready tenants it didn't finish for. It counts from when it last dispatched each one, so attaching or detaching a tenant's synced records doesn't put either off. Each dispatch moves that time on, so the next one waits again. With `--after=0` or `--notify-after=0` nothing waits, and running it twice can dispatch `on_ready` twice, which [it must allow for](/guide/provisioning#on-ready) anyway. A provisioning whose run was cancelled with `workflow:cancel` is recorded as cancelled, not started again. The provider schedules it every minute, along with Laravel's `workflow:recover` every five minutes, which wakes a run whose next step was never queued, so you rarely run either yourself. Each `provisioning:dispatch` looks at up to 500 provisionings of each kind, least recently looked at first. `--after` (default `60`) and `--notify-after` (default `600`) set how many seconds after a start or an `on_ready` was last dispatched it treats it as lost.
+`provisioning:dispatch` starts provisionings whose start was lost, as when the process stopped after the tenant was saved, and dispatches `on_ready` again for ready tenants it didn't finish for. It counts from when it last dispatched each one, so attaching or detaching a tenant's synced records doesn't put either off. Each dispatch moves that time on, so the next one waits again. With `--after=0` or `--notify-after=0` nothing waits, and running it twice can dispatch `on_ready` twice, which [it must allow for](/guide/provisioning#on-ready) anyway. A provisioning whose run was cancelled with `workflow:cancel` is recorded as cancelled, not started again. The provider schedules it every minute, along with Laravel's `workflow:recover` every five minutes, which wakes a run whose next step was never queued, so you rarely run either yourself. Each `provisioning:dispatch` looks at up to 500 provisionings of each kind, least recently looked at first. It also delivers due `TenantReady` events from recipes, as [`tenants:dispatch-events`](#tenants-dispatch-events) does, even when the provisionings couldn't be read, and exits with `1` if a listener failed. `--after` (default `60`) and `--notify-after` (default `600`) set how many seconds after a start or an `on_ready` was last dispatched it treats it as lost.
 
 `provisioning:adopt` records tenants you made before turning provisioning on as ready. Name each tenant with `--tenant`. It reads each tenant from your central database's writer, refuses a tenant whose database isn't its own or has migrations that haven't run, or that moved while it was checked, and asks for confirmation in production. It also checks a ready tenant that needs it again: one moved to another database, which it checks there, and one whose synced records changed while it was elsewhere, whose copies it puts right before it opens it. It records a tenant made before provisioning as ready but closed before it brings its synced copies up to date, and opens it only if no synced record was attached or detached meanwhile, trying again up to three times. If the tenant moves, is renamed or is deleted while its copies are put right, the command stops with an error and leaves it closed: run it again. A provisioning recorded under another key gets an error that says how to recover: give the tenant its old key back and rename it with `tenant.rename(..)`, or delete the provisioning a removed tenant left behind. It's a different command from `tenants:adopt`, which records whose each database is.
 

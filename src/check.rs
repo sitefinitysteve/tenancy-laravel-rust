@@ -106,6 +106,67 @@ impl Tenancy {
             }
         };
         findings.extend(cache_findings(&laravel::config().cache, isolation));
+        // Without them no tenant can be entered, so the rest of the report would only repeat it.
+        if let Err(error) =
+            crate::lifecycle::require_now(self, crate::lifecycle::Needs::of(self)).await
+        {
+            findings.push(Finding::fail(
+                "lifecycle-tables",
+                None,
+                scrub(&error.to_string()),
+            ));
+        }
+        // Tenants with a teardown are closed for good: their databases are meant to go.
+        let mut closed = Vec::new();
+        if crate::lifecycle::turned_on(self) {
+            match crate::lifecycle::unfinished().await {
+                Ok(unfinished) => {
+                    for (id, key, status, stage, failure, stalled) in unfinished {
+                        if !stalled {
+                            continue;
+                        }
+                        let (code, what) = match status {
+                            crate::lifecycle::Status::Failed => (
+                                "deprovision-failed",
+                                format!(
+                                    "its teardown `{id}` failed at `{stage}` ({})",
+                                    failure.as_deref().unwrap_or("error")
+                                ),
+                            ),
+                            _ => (
+                                "deprovision-stalled",
+                                format!(
+                                    "its teardown `{id}` is {} at `{stage}`, and nothing has \
+                                     moved it on for a while",
+                                    status.label()
+                                ),
+                            ),
+                        };
+                        findings.push(Finding::fail(
+                            code,
+                            Some(&key),
+                            format!(
+                                "{what}: run `tenants:prune --operation {id}`, or check the \
+                                 scheduler runs `tenants:prune`"
+                            ),
+                        ));
+                    }
+                }
+                Err(error) => findings.push(Finding::fail(
+                    "deprovision-unreadable",
+                    None,
+                    scrub(&error.to_string()),
+                )),
+            }
+            match crate::lifecycle::closed_ids().await {
+                Ok(ids) => closed = ids,
+                Err(error) => findings.push(Finding::fail(
+                    "deprovision-unreadable",
+                    None,
+                    scrub(&error.to_string()),
+                )),
+            }
+        }
         if isolation == Isolation::Rows {
             let checked = match db::connection(&self.central.0) {
                 Ok(central) => crate::rows::check_role(&central).await,
@@ -175,6 +236,40 @@ impl Tenancy {
             if isolation == Isolation::Rows {
                 continue;
             }
+            // A torn-down tenant is closed for good, and isn't checked like an open one. A
+            // finished teardown's database is checked to be gone, where the tenant still names
+            // the database it dropped.
+            if let Some(teardown) = closed
+                .iter()
+                .find(|closed| crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid))
+            {
+                let named = self.database(key, tenant.database.as_deref()).ok();
+                if teardown.completed && named.as_deref() == Some(teardown.target.as_str()) {
+                    match self.target_exists(tenant).await {
+                        Ok(false) => {}
+                        Ok(true) => findings.push(Finding::fail(
+                            "deprovision-leftover",
+                            Some(key),
+                            format!(
+                                "the tenant was torn down, and a database named `{}`, as its \
+                                 was, is there again: it's found by its name alone, so find out \
+                                 what made it, such as a restored backup, before you drop it",
+                                teardown.target
+                            ),
+                        )),
+                        Err(error) => findings.push(Finding::warn(
+                            "deprovision-unverified",
+                            Some(key),
+                            format!(
+                                "whether the torn-down tenant's database is gone couldn't be \
+                                 checked: {}",
+                                scrub(&error.to_string())
+                            ),
+                        )),
+                    }
+                }
+                continue;
+            }
             let database = match self.database(key, tenant.database.as_deref()) {
                 Ok(database) => database,
                 Err(error) => {
@@ -222,7 +317,19 @@ impl Tenancy {
             }
         }
         if isolation != Isolation::Rows {
-            self.find_orphans(isolation, &claimed, &mut findings).await;
+            // What finished teardowns dropped for tenants whose rows are gone since: found again,
+            // it's reported as a leftover, not as a database no tenant has.
+            let deleted: Vec<&crate::lifecycle::Closed> = closed
+                .iter()
+                .filter(|closed| {
+                    closed.completed
+                        && !tenants.iter().any(|tenant| {
+                            crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid)
+                        })
+                })
+                .collect();
+            self.find_orphans(isolation, &claimed, &deleted, &mut findings)
+                .await;
         }
         find_unowned_records(&tenants, &mut findings).await;
         find_attachments_under_other_keys(&tenants, &mut findings).await;
@@ -364,6 +471,7 @@ impl Tenancy {
         &self,
         isolation: Isolation,
         claimed: &BTreeMap<String, BTreeMap<String, Vec<&str>>>,
+        deleted: &[&crate::lifecycle::Closed],
         findings: &mut Vec<Finding>,
     ) {
         let prefix = self.config.database_prefix.as_str();
@@ -377,7 +485,18 @@ impl Tenancy {
             servers.insert(central.to_owned());
         }
 
+        // Where each deleted tenant's database was, matched by the server it's found on too, not
+        // only by its name: a database of the same name on another server is someone else's.
+        let mut checked = vec![false; deleted.len()];
         for server in servers {
+            // The schemas are in the central database, on the central server.
+            let at = if server.is_empty() {
+                self.central_url()
+                    .map(ToOwned::to_owned)
+                    .unwrap_or_default()
+            } else {
+                server.clone()
+            };
             let names = match self.databases_on(isolation, &server).await {
                 Ok(names) => names,
                 Err(error) => {
@@ -389,6 +508,11 @@ impl Tenancy {
                     continue;
                 }
             };
+            for (closed, checked) in deleted.iter().zip(checked.iter_mut()) {
+                if self.location_on(&closed.target, &at).ok().as_deref() == Some(&closed.location) {
+                    *checked = true;
+                }
+            }
             let theirs = claimed.get(&server);
             for name in names {
                 if name.starts_with(prefix)
@@ -399,6 +523,22 @@ impl Tenancy {
                     } else {
                         "database"
                     };
+                    let location = self.location_on(&name, &at).ok();
+                    if let Some(closed) = deleted.iter().find(|closed| {
+                        closed.target == name && location.as_deref() == Some(&closed.location)
+                    }) {
+                        findings.push(Finding::fail(
+                            "deprovision-leftover",
+                            Some(&closed.tenant_key),
+                            format!(
+                                "the tenant was torn down and deleted, and a {kind} named \
+                                 `{name}`, as its was, is there again: it's found by its name \
+                                 alone, so find out what made it, such as a restored backup, \
+                                 before you drop it"
+                            ),
+                        ));
+                        continue;
+                    }
                     findings.push(Finding::warn(
                         "database-orphaned",
                         None,
@@ -408,6 +548,24 @@ impl Tenancy {
                         ),
                     ));
                 }
+            }
+        }
+        for (closed, checked) in deleted.iter().zip(checked) {
+            if !checked {
+                findings.push(Finding::warn(
+                    "deprovision-unverified",
+                    Some(&closed.tenant_key),
+                    format!(
+                        "the tenant was torn down and deleted, and its {} `{}` was on a server no \
+                         tenant uses now, so whether it's back couldn't be checked",
+                        if isolation == Isolation::Schema {
+                            "schema"
+                        } else {
+                            "database"
+                        },
+                        closed.target
+                    ),
+                ));
             }
         }
     }
@@ -424,12 +582,7 @@ impl Tenancy {
         match driver_of(url)? {
             Driver::Sqlite => {
                 let file = tenant_url(url, "x")?;
-                let path = file.split('?').next().unwrap_or_default();
-                let path = path.strip_prefix("sqlite://").unwrap_or(path);
-                let Some(directory) = laravel::config()
-                    .app
-                    .base_path
-                    .join(path)
+                let Some(directory) = crate::tenancy::sqlite_path(&file)
                     .parent()
                     .map(ToOwned::to_owned)
                 else {
@@ -827,6 +980,45 @@ fn scrub_query(query: &str) -> String {
         .join("&")
 }
 
+/// Whether `store` is one of the package's tenant stores.
+pub(crate) fn is_tenant_store(store: &laravel::config::cache::StoreConfig) -> bool {
+    matches!(store, laravel::config::cache::StoreConfig::Custom(_))
+        && crate::cache::is_tenant_driver(store.driver())
+}
+
+/// The stores the cache store `name` keeps its entries in: itself, or, for a failover store,
+/// every store it fails over to, however deeply nested.
+pub(crate) fn cache_leaves<'a>(
+    cache: &'a laravel::config::cache::Cache,
+    name: &str,
+) -> Vec<(String, &'a laravel::config::cache::StoreConfig)> {
+    fn walk<'a>(
+        cache: &'a laravel::config::cache::Cache,
+        name: &str,
+        seen: &mut Vec<String>,
+        leaves: &mut Vec<(String, &'a laravel::config::cache::StoreConfig)>,
+    ) {
+        if seen.iter().any(|visited| visited == name) {
+            return;
+        }
+        seen.push(name.to_owned());
+        match cache.stores.get(name) {
+            Some(laravel::config::cache::StoreConfig::Failover(failover)) => {
+                for member in &failover.stores {
+                    walk(cache, member, seen, leaves);
+                }
+            }
+            Some(store) => leaves.push((name.to_owned(), store)),
+            None => {}
+        }
+    }
+
+    let mut leaves = Vec::new();
+    walk(cache, name, &mut Vec::new(), &mut leaves);
+
+    leaves
+}
+
 /// What `tenants:check` says about the default cache store: whether every tenant shares its
 /// keys, as a Redis, memory or custom store does, and a database store does in rows isolation or
 /// when it's pinned to one connection or schema. A failover store is looked at through each store
@@ -843,6 +1035,24 @@ pub(crate) fn cache_findings(
         apart_before: false,
     };
     walk.store(&cache.default, None, true);
+
+    // Laravel's queue takes a unique job's lock in the default store when a tenant dispatches it,
+    // and releases it outside the tenant once the job is done, where a tenant store can't find it.
+    let leaves = cache_leaves(cache, &cache.default);
+    if !leaves.is_empty() && leaves.iter().all(|(_, store)| is_tenant_store(store)) {
+        walk.findings.push(Finding::warn(
+            "cache-tenant-queue-locks",
+            None,
+            format!(
+                "a `unique` job a tenant queues outside a batch stays locked for good once it \
+                 has run, since the default cache store `{}` is a tenant store: `unique_for` \
+                 stays locked until it expires, and `debounce_for` holds nothing back. If you \
+                 rely on them, keep a store every tenant shares as the default: \
+                 https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#queued-jobs",
+                cache.default
+            ),
+        ));
+    }
 
     walk.findings
 }
@@ -887,6 +1097,11 @@ impl CacheWalk<'_> {
                 self.database(name, &which, database, locks);
                 false
             }
+            // The package's own stores name every entry and lock after their owner.
+            StoreConfig::Custom(custom) if crate::cache::is_tenant_driver(&custom.driver) => {
+                self.apart_before = true;
+                false
+            }
             _ => true,
         };
         if !shared {
@@ -910,12 +1125,29 @@ impl CacheWalk<'_> {
                      `tenancy::cache::key`, or fail over to another database store. {built_ins}"
                 ),
             )
-        } else {
+        } else if let StoreConfig::Custom(custom) = store {
             (
                 "cache-shared",
                 format!(
-                    "{which} ({}) keeps one set of keys for every tenant: prefix your keys with \
-                     `tenancy::cache::key`. {built_ins}",
+                    "{which} uses the `{}` driver, which tenancy could not verify keeps tenants \
+                     apart: if it wraps its store in `tenancy::cache::TenantStore`, check that \
+                     the store has a namespace of its own; otherwise use `tenant-database` or \
+                     `tenant-redis`, or prefix your keys with `tenancy::cache::key`. {built_ins}",
+                    custom.driver
+                ),
+            )
+        } else {
+            let instead = match store {
+                StoreConfig::Redis(_) => "use `tenant-redis`, with tenancy's `redis` feature, or ",
+                StoreConfig::Database(_) => "use `tenant-database`, or ",
+                StoreConfig::Memory => "use `tenant-memory`, or ",
+                _ => "",
+            };
+            (
+                "cache-shared",
+                format!(
+                    "{which} ({}) keeps one set of keys for every tenant: {instead}prefix your \
+                     keys with `tenancy::cache::key`. {built_ins}",
                     store.driver()
                 ),
             )
@@ -989,7 +1221,8 @@ impl CacheWalk<'_> {
                 None,
                 format!(
                     "{which} keeps every tenant's entries {}: {}, so each tenant's cache stays \
-                     in its own database or schema.{locks_follow}",
+                     in its own database or schema, or use `tenant-database`, which keeps \
+                     tenants apart in one set of tables.{locks_follow}",
                     pinned.join(" and "),
                     fixes.join(", and ")
                 ),

@@ -26,6 +26,12 @@ pub(crate) fn fresh(context: &Context) -> Context {
     context.of_application()
 }
 
+/// As [`fresh`], but still in the context's database transactions, so the package's own reads
+/// see what the caller's transaction wrote.
+pub(crate) fn fresh_in_transaction(context: &Context) -> Context {
+    context.fresh()
+}
+
 /// Calls `f` with the application's routes, as `route:list` shows them, with each route's
 /// middleware. `None` outside the application's context. Laravel keeps the table in every
 /// context, for building URLs, and panics if it's missing, which stops the request rather than
@@ -157,6 +163,22 @@ pub(crate) async fn find_locked<M: laravel::model::Model>(key: M::Key) -> Result
     Ok(laravel::model::__query::<M>()
         .filter(M::META.key.eq(key))
         .lock_for_update()
+        .get()
+        .await?
+        .into_iter()
+        .next())
+}
+
+/// As [`find_locked`], but `None` at once when another transaction holds a lock on the row,
+/// instead of waiting for it. Laravel's own database queue needs the same MySQL 8.0 or MariaDB
+/// 10.6.
+pub(crate) async fn find_locked_skipping<M: laravel::model::Model>(
+    key: M::Key,
+) -> Result<Option<M>> {
+    Ok(laravel::model::__query::<M>()
+        .filter(M::META.key.eq(key))
+        .lock_for_update()
+        .skip_locked()
         .get()
         .await?
         .into_iter()

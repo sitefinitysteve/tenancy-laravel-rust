@@ -11,7 +11,7 @@ use laravel::task;
 use crate::console::Tenants;
 use crate::sync;
 use crate::tenancy::Tenancy;
-use crate::tenant::{Entry, not_turned_on};
+use crate::tenant::{Entry, Removal, not_turned_on};
 
 /// List your tenants and their databases.
 #[command("tenants:list")]
@@ -440,6 +440,24 @@ pub async fn drop_databases(
         let outcome = tenancy.drop_database(&tenant).await;
         outcomes.push((tenant.key, outcome.map(|()| "dropped.".to_owned())));
     }
+    // A run for every tenant leaves out those with a teardown, which drops their databases
+    // itself. One that hasn't finished may have left a database, which `migrate:fresh` would
+    // then leave behind with nothing that remembers it, so it's reported, and the run fails.
+    if crate::lifecycle::turned_on(&tenancy) {
+        for (id, key, status, stage, _, _) in crate::lifecycle::unfinished().await? {
+            if tenants.every_but(&key) {
+                outcomes.push((
+                    key,
+                    Err(laravel::Error::msg(format!(
+                        "its teardown `{id}` is unfinished ({}, at its {stage} stage), so its \
+                         database may still be there: finish it with `tenants:prune \
+                         --operation {id}` first",
+                        status.label()
+                    ))),
+                ));
+            }
+        }
+    }
 
     Ok(report(outcomes, console))
 }
@@ -517,9 +535,10 @@ async fn maintain(
         .ok_or_else(|| not_turned_on("maintenance_mode", command))?;
     let mut outcomes = Vec::new();
     for tenant in tenants.entries(tenancy).await? {
-        let outcome = maintain(tenant.key.clone(), down).await;
+        let key = tenant.key.clone();
+        let outcome = maintain(tenant, down).await;
         let done = if down { "down." } else { "up." };
-        outcomes.push((tenant.key, outcome.map(|()| done.to_owned())));
+        outcomes.push((key, outcome.map(|()| done.to_owned())));
     }
 
     Ok(report(outcomes, console))
@@ -567,18 +586,30 @@ pub async fn pending_create(
         // removed. `pull_pending` never hands out one that isn't built in the meantime.
         let outcome = match outcome {
             Err(error) => {
-                // Claimed first, as `tenants:pending-clear` claims it: a listener may have failed
-                // after the database was built, and a sign-up may have been given the tenant
-                // since. That customer's tenant is never deleted under them.
-                match (pool.claim)(tenant.key.clone()).await {
-                    Ok(true) => {
-                        // Quietly: no listener was told the database was ready. The row goes
-                        // first, as the claimed tenant is no longer pending.
-                        let _ = (tenancy.catalog.delete)(tenant.key.clone()).await;
-                        let _ = tenancy.drop_database_then(&tenant, None).await;
-                        Err(error.context("the tenant couldn't be built, so it was removed"))
+                // Claimed and deleted at once, as `tenants:pending-clear` removes it: a listener
+                // may have failed after the database was built, and a sign-up may have been given
+                // the tenant since. That customer's tenant is never deleted under them, and nor is
+                // a tenant given its key since.
+                match (pool.remove)(tenant.clone()).await {
+                    Ok(Removal::Removed(deleted)) => {
+                        // Quietly: no listener was told the database was ready. The row went
+                        // first, as the claimed tenant is no longer pending. Dropped even when a
+                        // listener of the deletion failed, since the row is gone either way.
+                        let error = match tenancy.drop_database_then(&tenant, None).await {
+                            Ok(_) => error.context("the tenant couldn't be built, so it was removed"),
+                            Err(dropped) => error.context(format!(
+                                "the tenant couldn't be built, so it was deleted, but its database \
+                                 is still there: {dropped:#}"
+                            )),
+                        };
+                        Err(match deleted {
+                            Some(deleted) => error.context(format!(
+                                "a listener of the tenant's deletion failed: {deleted:#}"
+                            )),
+                            None => error,
+                        })
                     }
-                    Ok(false) => Err(error.context(
+                    Ok(Removal::Kept) => Err(error.context(
                         "the tenant couldn't be built, but it was given out since, so it was kept",
                     )),
                     Err(claim) => Err(error.context(format!(
@@ -620,25 +651,55 @@ pub async fn pending_clear(
     let mut outcomes = Vec::new();
     for tenant in pending {
         let outcome = async {
-            // The tenant is claimed first, as a sign-up would claim it, so one a customer has
-            // been given since the list was read is never deleted under them.
-            if !(pool.claim)(tenant.key.clone()).await? {
-                return Ok("claimed since, so kept.".to_owned());
-            }
+            // Its database's name is checked first: a pending tenant whose stored name isn't
+            // one the package can use has its row removed, and nothing is dropped.
+            let valid = tenancy.location(&tenant).is_ok();
             // Read before its row goes, so `DatabaseDropped` still carries it.
-            let announce = tenancy.drop_announcer(&tenant).await?;
-            // The row goes first. Claimed, the tenant is no longer pending, and would take
-            // requests for as long as its row outlived its database.
-            (tenancy.catalog.delete)(tenant.key.clone()).await?;
-            tenancy
-                .drop_database_then(&tenant, announce)
-                .await
-                .map_err(|error| {
-                    error.context(format!(
-                        "`{}` was deleted, but its database is still there",
-                        tenant.key
-                    ))
-                })?;
+            let subject = if valid {
+                tenancy.database_subject(&tenant).await?
+            } else {
+                None
+            };
+            // Claimed and deleted at once, as a sign-up would claim it, so one a customer has been
+            // given since the list was read is never deleted under them, and a tenant given its
+            // key since is left alone. The row goes before the database: claimed, the tenant is
+            // no longer pending, and would take requests for as long as its row outlived its
+            // database.
+            let Removal::Removed(deleted) = (pool.remove)(tenant.clone()).await? else {
+                return Ok("claimed or changed since, so kept.".to_owned());
+            };
+            // The row is gone, so the database goes too, even when a listener of the deletion
+            // failed: nothing would find the database again to drop it later.
+            if valid {
+                tenancy
+                    .drop_database_then(&tenant, subject)
+                    .await
+                    .map_err(|error| {
+                        error.context(format!(
+                            "`{}` was deleted, but its database is still there",
+                            tenant.key
+                        ))
+                    })?
+                    .map_err(|error| {
+                        error.context(format!(
+                            "`{}` was deleted with its database, but a listener of \
+                             `DatabaseDropped` failed",
+                            tenant.key
+                        ))
+                    })?;
+            }
+            if let Some(deleted) = deleted {
+                return Err(deleted.context(format!(
+                    "`{}` was deleted, but a listener of its deletion failed",
+                    tenant.key
+                )));
+            }
+            if !valid {
+                return Ok(
+                    "deleted. Its database name isn't one the package can use, so nothing was dropped."
+                        .to_owned(),
+                );
+            }
 
             Ok("deleted.".to_owned())
         }
@@ -649,72 +710,171 @@ pub async fn pending_clear(
     Ok(report(outcomes, console))
 }
 
-/// Delete the tenants whose closing time has come, with their databases.
+/// Tear down the tenants whose closing time has come, with their databases, and take up every
+/// teardown that stopped partway.
 ///
-/// Turn closing tenants on with `.closing_tenants(Tenant::closes_at)` on
+/// Turn it on with `.closing_tenants(Tenant::closes_at)` or `.deprovisioning()` on
 /// `TenancyServiceProvider`, which also schedules this command hourly.
 #[command("tenants:prune")]
 pub async fn prune(
-    /// List the tenants that would be deleted, and delete nothing.
+    /// List what would be torn down or taken up again, and change nothing.
     #[arg(long)]
     dry_run: bool,
+    /// Take up only the teardown with this ID.
+    #[arg(long, value_name = "ID")]
+    operation: Option<String>,
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let closing = tenancy
-        .catalog
-        .closing
-        .ok_or_else(|| not_turned_on("closing_tenants(Tenant::closes_at)", "tenants:prune"))?;
-    let now = laravel::now().timestamp();
-    let due = (closing.due)(now).await?;
-    if due.is_empty() {
-        console.info("No tenant is due to close.");
-
-        return Ok(0);
+    if !crate::lifecycle::turned_on(&tenancy) {
+        return Err(not_turned_on(
+            "closing_tenants(Tenant::closes_at)` or `.deprovisioning()",
+            "tenants:prune",
+        ));
     }
-    if dry_run {
-        for (tenant, at) in &due {
-            console.line(format!(
-                "{} closed at {at}, and would be deleted.",
-                tenant.key
-            ));
-        }
-
-        return Ok(0);
+    // Checked even with nothing due, so a missing migration is found before it's needed.
+    crate::lifecycle::require_now(&tenancy, crate::lifecycle::Needs::of(&tenancy)).await?;
+    if let Some(id) = operation {
+        return prune_one(&tenancy, &id, dry_run, console).await;
     }
 
     let mut outcomes = Vec::new();
-    for (tenant, _) in due {
-        let outcome = async {
-            // A tenant still being provisioned keeps its row, its provisioning and its database:
-            // a run under way would go on building what's being dropped. Every state it may be
-            // let through in is one a provisioning never leaves.
-            crate::provisioning::refuse_drop(&tenancy, &tenant).await?;
-            // Read before its row goes, so `DatabaseDropped` still carries it.
-            let announce = tenancy.drop_announcer(&tenant).await?;
-            // The row is deleted only if the tenant is still due, so one reopened since the list
-            // was read is kept. And it goes first: a tenant whose database outlived its row is
-            // nobody's, while one whose row outlived its database would still take requests.
-            if !(closing.delete_if_due)(tenant.id.clone(), now).await? {
-                return Ok("no longer due: reopened, moved or deleted since.".to_owned());
+    let mut seen = std::collections::HashSet::new();
+    // Teardowns that stopped partway first, found by their own records: a failed one is taken
+    // up again even when no tenant is due.
+    let mut after: Option<String> = None;
+    loop {
+        let page = crate::lifecycle::resumable(after.as_deref()).await?;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after = Some(last.id.clone());
+        for resumable in page {
+            let crate::lifecycle::Resumable { id, key, .. } = &resumable;
+            if !seen.insert(id.clone()) {
+                continue;
             }
-            tenancy
-                .drop_database_then(&tenant, announce)
-                .await
-                .map_err(|error| {
-                    error.context(format!(
-                        "`{}` was deleted, but its database is still there",
-                        tenant.key
-                    ))
-                })?;
-
-            Ok("deleted.".to_owned())
+            if dry_run {
+                console.line(format!(
+                    "{key}: its teardown `{id}` would be taken up again: {}, at its {} stage, and \
+                     its row then {}.",
+                    resumable.status.label(),
+                    resumable.stage,
+                    if resumable.deletes_row {
+                        "deleted"
+                    } else {
+                        "kept"
+                    }
+                ));
+                continue;
+            }
+            let outcome = taken_up(&tenancy, id).await;
+            outcomes.push((key.clone(), outcome));
         }
-        .await;
-        outcomes.push((tenant.key, outcome));
+    }
+    if let Some(closing) = tenancy.catalog.closing {
+        let now = laravel::now().timestamp();
+        for (tenant, at) in (closing.due)(now).await? {
+            if dry_run {
+                // One with a teardown already was listed above, or is complete.
+                let found = crate::lifecycle::find_for(&tenant.id).await?;
+                if !found.is_some_and(|found| found.is_of(&tenant)) {
+                    console.line(format!(
+                        "{} closed at {at}, and would be torn down.",
+                        tenant.key
+                    ));
+                }
+                continue;
+            }
+            let outcome = async {
+                match crate::lifecycle::claim(
+                    &tenancy,
+                    &tenant,
+                    crate::lifecycle::Intent::Delete,
+                    Some((at, now)),
+                )
+                .await?
+                {
+                    crate::lifecycle::Claimed::Operation(operation) => {
+                        if !seen.insert(operation.id().to_owned()) {
+                            return Ok(None);
+                        }
+                        taken_up(&tenancy, operation.id()).await.map(Some)
+                    }
+                    crate::lifecycle::Claimed::NotDue | crate::lifecycle::Claimed::Gone => Ok(
+                        Some("no longer due: reopened, moved or deleted since.".to_owned()),
+                    ),
+                }
+            }
+            .await;
+            match outcome {
+                Ok(None) => {}
+                Ok(Some(done)) => outcomes.push((tenant.key, Ok(done))),
+                Err(error) => outcomes.push((tenant.key, Err(error))),
+            }
+        }
+    }
+    if outcomes.is_empty() && !dry_run {
+        console.info("No tenant is due to close. No teardown is waiting.");
     }
 
     Ok(report(outcomes, console))
+}
+
+/// Takes up the teardown `id`, and says what came of it.
+async fn taken_up(tenancy: &Tenancy, id: &str) -> laravel::Result<String> {
+    match crate::lifecycle::run(tenancy, id).await {
+        Ok(crate::lifecycle::Ran::Completed(after)) => {
+            if let Some(error) = after.dropped {
+                return Err(error.context(format!(
+                    "torn down (`{id}`), but a listener of `DatabaseDropped` failed"
+                )));
+            }
+            if let Some(error) = after.deleted {
+                return Err(error.context(format!(
+                    "torn down (`{id}`), but a listener of its deletion failed"
+                )));
+            }
+            if after.deleted_row {
+                Ok("deleted.".to_owned())
+            } else {
+                Ok("torn down, and its row kept.".to_owned())
+            }
+        }
+        Ok(crate::lifecycle::Ran::Busy) => Ok(format!(
+            "its teardown `{id}` is held by another worker now."
+        )),
+        Ok(crate::lifecycle::Ran::AlreadyComplete) => {
+            Ok(format!("its teardown `{id}` is complete already."))
+        }
+        Err(error) => Err(error.context(format!(
+            "its teardown `{id}` stopped, and will be taken up again"
+        ))),
+    }
+}
+
+async fn prune_one(
+    tenancy: &Tenancy,
+    id: &str,
+    dry_run: bool,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let Some((status, key)) = crate::lifecycle::status_of(id).await? else {
+        return Err(laravel::Error::msg(format!(
+            "there's no tenant teardown `{id}`"
+        )));
+    };
+    if dry_run {
+        console.line(format!(
+            "{key}: its teardown `{id}` is {}, and would be taken up if it's waiting.",
+            status.label()
+        ));
+
+        return Ok(0);
+    }
+    let outcome = taken_up(tenancy, id).await;
+
+    Ok(report(vec![(key, outcome)], console))
 }
 
 /// Close tenants after a while: `tenants:prune` deletes them, with their databases, once it has
@@ -961,16 +1121,80 @@ pub async fn provisioning_dispatch(
     /// ago, which leaves time for its own job's retries.
     #[arg(long, value_name = "SECONDS", default_value_t = 600)]
     notify_after: u32,
+    tenancy: Inject<Tenancy>,
     console: &mut Console,
-) -> laravel::Result<()> {
-    let dispatched =
-        crate::provisioning::dispatch(i64::from(after), i64::from(notify_after)).await?;
-    console.info(format!(
-        "Started {} provisioning(s), and dispatched `on_ready` for {} ready tenant(s).",
-        dispatched.started, dispatched.notified
-    ));
+) -> laravel::Result<u8> {
+    let dispatched = crate::provisioning::dispatch(i64::from(after), i64::from(notify_after)).await;
+    if let Ok(dispatched) = &dispatched {
+        console.info(format!(
+            "Started {} provisioning(s), and dispatched `on_ready` for {} ready tenant(s).",
+            dispatched.started, dispatched.notified
+        ));
+    }
+    // Tried even when the provisionings couldn't be looked at: a ready event mustn't wait on
+    // them.
+    let delivered = async {
+        crate::lifecycle::require_now(&tenancy, crate::lifecycle::Needs::of(&tenancy)).await?;
+        Box::pin(crate::scope::central(crate::lifecycle::drain(
+            None,
+            Some(crate::lifecycle::Source::Recipe),
+        )))
+        .await
+    }
+    .await;
+    if let Ok(delivered) = &delivered {
+        console.info(delivered_events(delivered));
+    }
+    match (dispatched, delivered) {
+        (Err(error), Err(events)) => {
+            laravel::report(events);
+            Err(error)
+        }
+        (Err(error), Ok(_)) | (Ok(_), Err(error)) => Err(error),
+        (Ok(_), Ok(delivered)) => Ok(u8::from(delivered.failed > 0)),
+    }
+}
 
-    Ok(())
+/// What a sweep of lifecycle events did, for the console.
+fn delivered_events(delivered: &crate::lifecycle::Drained) -> String {
+    let mut line = format!("Delivered {} tenant event(s).", delivered.delivered);
+    if delivered.failed > 0 {
+        line.push_str(&format!(
+            " {} failed, and will be tried again: see the reported errors.",
+            delivered.failed
+        ));
+    }
+
+    line
+}
+
+/// Deliver the tenant lifecycle events that are due, such as `TenantReady`, and delete the
+/// records of those delivered over a week ago. The provider schedules it every minute when it
+/// turns on provisioning, pending tenants or closing tenants.
+#[command("tenants:dispatch-events")]
+pub async fn dispatch_events(
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<u8> {
+    let needs = crate::lifecycle::Needs::of(&tenancy);
+    if !needs.events {
+        return Err(laravel::Error::msg(
+            "add `.provision_with::<..>()`, `.pending_tenants()`, `.closing_tenants(..)` or \
+             `.deprovisioning()` to `TenancyServiceProvider` to use `tenants:dispatch-events`: without them no tenant \
+             lifecycle events are recorded",
+        ));
+    }
+    crate::lifecycle::require_now(&tenancy, needs).await?;
+    let delivered = Box::pin(crate::scope::central(crate::lifecycle::drain(None, None))).await?;
+    let pruned = crate::scope::central(crate::lifecycle::prune()).await?;
+    console.info(delivered_events(&delivered));
+    if pruned > 0 {
+        console.info(format!(
+            "Deleted the records of {pruned} delivered event(s)."
+        ));
+    }
+
+    Ok(u8::from(delivered.failed > 0))
 }
 
 /// Record tenants made before provisioning was turned on as ready, once each one's database is

@@ -2,6 +2,226 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.20 from 0.19
+
+0.20 turns the package's events into records you can queue, adds `TenantReady` and `TenantDeprovisioned` delivered from your central database, lets a teardown take up where it stopped, and adds cache stores that keep tenants apart without a prefix of your own. The breaking changes come first, then how to deploy, then what's new and only changes things once you use it.
+
+Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an-agent#to-0-20-from-0-19) for a prompt you can paste into it.
+
+### Tenant events no longer carry your model
+
+`DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped`, `MaintenanceModeEnabled` and `MaintenanceModeDisabled` are no longer generic over your tenant model, and don't carry it. Every listener of them stops compiling until you change it:
+
+| 0.19 | 0.20 |
+| --- | --- |
+| `Event<DatabaseCreated<Tenant>>` | `Event<DatabaseCreated>` |
+| `Event<DatabaseMigrated<Tenant>>` | `Event<DatabaseMigrated>` |
+| `Event<DatabaseDropped<Tenant>>` | `Event<DatabaseDropped>` |
+| `Event<MaintenanceModeEnabled<Tenant>>` | `Event<MaintenanceModeEnabled>` |
+| `Event<MaintenanceModeDisabled<Tenant>>` | `Event<MaintenanceModeDisabled>` |
+| `event.tenant.run(..)` | `event.run(..)` |
+| `event.tenant.<field>` | `event.tenant_key()`, `event.tenant_id()`, or the model reloaded by `tenant_id()` |
+| `event.migrations` | `event.migrations()` |
+
+```rust
+// Before
+pub async fn seed_new_tenant(event: Event<DatabaseCreated<Tenant>>) -> laravel::Result<()> {
+    event.tenant.run(async { Category::seed_defaults().await }).await
+}
+
+// After
+pub async fn seed_new_tenant(event: Event<DatabaseCreated>) -> laravel::Result<()> {
+    event.run(async { Category::seed_defaults().await }).await
+}
+```
+
+Where a listener reads your model's fields, reload it by `tenant_id()` from the writer, as [Events](/guide/tenants#events) shows, and handle it being gone.
+
+`run` now checks the tenant is still the one the event is about, and returns `tenancy::events::StaleTenantEvent` when it isn't. A listener of `DatabaseDropped` that ran as the tenant now gets that error: the database is gone. A listener without `queued` still runs where the event is dispatched, before the call that did the work returns, so seeding a new tenant's database from `DatabaseCreated` works as before. It can still seed a pending tenant before it's handed out, and repair a tenant while it's down for the maintenance the event announced. With [provisioning](/guide/provisioning), keep required setup in a step of the recipe instead.
+
+The events can now be queued with `#[listener(queued)]`. A queued listener starts as a job with no tenant: run its tenant work in the event's `run`, which enters the tenant only while it takes requests, and its central work in `tenancy::central`. Adding `TenantAware` to it doesn't give it the event's tenant. While the tenant is down for maintenance, `run` returns the `503` a request would get, so give the listener `tries` or `retry_for`. An event about a pending tenant or its database, or about putting a tenant down, never runs as the tenant from the queue. See [Running as the tenant](/guide/tenants#running-as-the-tenant).
+
+`DatabaseDropped` is no longer dispatched when there was no database to drop, and putting down a tenant that's down already, or bringing up one that's up, no longer dispatches a maintenance event.
+
+**What to search for:** `DatabaseCreated<`, `DatabaseMigrated<`, `DatabaseDropped<`, `MaintenanceModeEnabled<`, `MaintenanceModeDisabled<`, and `event.tenant` in your listeners.
+
+### Maintenance methods run in a transaction, and database events wait for a commit
+
+`tenants:down` and `tenants:up` now call your `put_down_for_maintenance` and `bring_up_from_maintenance` inside a central transaction, with the tenant's row locked, and change only the tenants they selected. A method that writes through the model, or a query on the tenant model's connection, needs no change. One that writes through another connection to the central database waits for that lock, and the command never finishes: write through the model's connection instead. See [Maintenance mode](/guide/tenants#maintenance-mode).
+
+`tenant.migrate()` and `create_database()` now return an error when they're called inside a transaction on the tenant's own database. Call them before the transaction begins, or after it ends. On SQLite, `create_database()` also returns an error inside a central transaction unless the database is already the tenant's own, since SQLite gives a rolled-back row's primary key to the next tenant. Create it once the transaction commits.
+
+The database events wait for a central transaction around the call to commit, listeners marked `at_dispatch` included, and a rollback drops them, even when the call ran inside a transaction on another connection. A listener's error then comes back from the central transaction, as an `AfterCommitError`, rather than from `create_database()`. With no central transaction but one on another tenant's database, they wait for that one. See [the table of when each event is dispatched](/guide/tenants#events).
+
+`pull_pending()`, `tenants:pending-clear`, and `tenants:pending-create` when a build fails, now call your `claim_pending` inside a central transaction with the tenant's row locked. The commands delete the row in the same transaction. `pull_pending()` passes over a tenant whose key, database or server changed after it was listed, and one whose row another transaction holds a lock on, and returns an error when `claim_pending` returns `true` but `is_pending` still says the tenant is pending. Passing over locked rows needs MySQL 8.0 or later, or MariaDB 10.6 or later, which Laravel's database queue needs already. The same rule applies: write through the model's connection, never another one. If you write the customer's first data from an `after_commit` callback after `pull_pending()`, register it with `tx.after_commit(..)` on the handle of the transaction or savepoint that called `pull_pending()`, not on an outer transaction's handle, and not with `laravel::db::after_commit` inside a transaction on another connection. See [Pending tenants](/guide/tenants#pending-tenants).
+
+**What to search for:** `impl MaintenanceMode`, `impl HasPending`, `after_commit` near `pull_pending`, and calls to `migrate()` or `create_database()` inside `db::transaction`.
+
+### Closing tenants are torn down in steps
+
+`tenants:prune` now records a teardown before it drops anything, and takes up a teardown that stopped partway on its next run. What changes for you:
+
+- The tenant's database is dropped before its row is deleted, not after. Your model's `deleting` hook and `Deleted` listeners run once the database is gone, so don't read the tenant's database there. Do cleanup that needs the tenant's key in a [`TenantDeprovisioned`](/guide/tenants#tenantdeprovisioned) listener instead.
+- Remove any call to `drop_database()` from your model's `deleting` hook and from `Deleted` listeners. The teardown has dropped the database by then, and an ordinary drop of a tenant with a teardown is refused, so a `deleting` hook that drops would fail the teardown's last step on every run, and a listener that drops would make every `tenants:prune` report a failure.
+- Once `tenants:prune` claims a tenant, `reopen` returns `false` and `close_in` returns an error. A tenant reopened before the claim is kept, as before.
+- A tenant whose teardown fails stays closed, and a request to it gets a `404`, until a later run finishes the teardown. `tenants:check` reports it as `deprovision-failed`.
+- `tenants:prune` still prints `acme: deleted.` for each tenant. With nothing to do, it prints `No tenant is due to close. No teardown is waiting.`
+
+Deploy with every process on 0.20 before `tenants:prune` next runs, as [Deploying 0.20](#deploying-0-20) shows: a process still on 0.19 doesn't read the teardown records, so it would let work into a tenant that's being torn down. Keep `.closing_tenants` or `.deprovisioning()` on in every process for as long as you keep torn-down tenants' rows or teardown records: without either, the package doesn't read the records, and a kept row would be let in again.
+
+Runs for every tenant, such as `tenants:migrate`, `tenants:seed` and `tenants:run`, and `tenancy::console::Tenants` in your own commands, now leave out tenants that have been torn down.
+
+Pending tenants no longer take a closing date, and `pull_pending` clears one a pending tenant has. In 0.19, `close_in` worked on a pending tenant and the date stayed when the tenant was handed out, so a customer could have been given a closing date they never chose. Before `tenants:prune` next runs on 0.20, list the tenants that have a closing date and check each one was set for that customer:
+
+```sql
+SELECT id, closes_at FROM tenants WHERE closes_at IS NOT NULL ORDER BY closes_at;
+```
+
+Use the column your model's closing date is stored in. For a date the customer didn't choose, call `reopen` on the tenant.
+
+A pending tenant that was given a closing date in 0.19 is no longer pruned: `tenants:prune` reports it as a pending tenant and exits with an error until you `reopen` it or remove it with `tenants:pending-clear`.
+
+### Text keys that end in spaces, or run past 191 characters
+
+On MySQL and MariaDB, a tenant whose text primary key ends in a space (`abc `) no longer has [settings](/guide/tenants#settings), and can't be provisioned or adopted: the package's central tables can't tell its key from `abc`. Settings it saved before stay its own and go when its row is deleted. Writing a setting to `abc` fails while `abc ` holds the same name. If `abc ` holds a provisioning, `abc` counts as not ready until `abc ` is deleted.
+
+On every database, a primary key longer than 191 characters, the most the package's central tables hold, is now refused for settings, provisioning, teardowns and lifecycle events. PostgreSQL and MySQL cut trailing spaces off a value that's too long instead of refusing it, so before 0.20 such a key could be recorded as a shorter one.
+
+Integer keys, ULIDs, and text keys of up to 191 characters with no trailing spaces are unaffected. Otherwise, before 0.20 two tenants could share a setting: on MySQL, `abc ` saving a setting `abc` already had kept `abc`'s row with `abc `'s value, and on PostgreSQL or MySQL, a 192-character key ending in a space saved its settings under the 191-character key in front of it. The package can't tell those apart afterwards, so check them by hand before you deploy 0.20. The first query lists the tenants concerned. The second lists the settings stored under a key of exactly 191 characters or ending in a space, which includes those a deleted tenant left behind:
+
+```sql
+SELECT id FROM tenants
+WHERE id LIKE '% ' OR CHAR_LENGTH(id) > 191;
+
+SELECT tenant_id, name FROM tenant_settings
+WHERE tenant_id LIKE '% ' OR CHAR_LENGTH(tenant_id) = 191;
+```
+
+### MySQL tenant users: grant `SELECT` on the `mysql` schema
+
+With `TENANCY_DATABASE_USERS` on MySQL, a teardown now reads what the tenant's user was granted before it drops the user, and leaves a user granted anything beyond its own database. Give your application's MySQL user `SELECT` on the whole `mysql` schema, not only `mysql.user`:
+
+```sql
+GRANT SELECT ON mysql.* TO 'app'@'%';
+```
+
+Without it, a teardown stops before it drops anything, and says so.
+
+### SQS and Laravel Cloud overflow stores
+
+An SQS or Laravel Cloud queue connection that keeps overflowing payloads in a tenant store, including your default store when it names none, now stops the application from booting, since its workers would lose those jobs. So does one that keeps them in Laravel's `database` store on the work's own connection with `database` or `schema` isolation. Set `SQS_OVERFLOW_STORE` to a store every worker shares, such as `redis` or a database store on your central connection. On Laravel Cloud, change the managed queue's overflow store in Laravel Cloud. See [SQS and Laravel Cloud overflow](/guide/cache#sqs-and-laravel-cloud-overflow).
+
+### Add the lifecycle tables
+
+If your provider calls `.provision_with`, `.pending_tenants()` or `.closing_tenants(..)`, or you turn on `.deprovisioning()`, add a central migration with `tenancy::lifecycle::tables!();`, and run it as [Deploying 0.20](#deploying-0-20) shows:
+
+```rust
+// database/migrations/2026_12_19_000000_create_tenant_lifecycle_tables.rs
+tenancy::lifecycle::tables!();
+```
+
+Until it has run, no work runs as a tenant, and `pull_pending`, `tenants:prune`, `tenants:dispatch-events` and `provisioning:dispatch` fail: the error names the migration. `tenants:check` reports it as `lifecycle-tables`. See [the lifecycle tables](/guide/tenants#the-lifecycle-tables).
+
+### Deploying 0.20
+
+0.19 and 0.20 processes must never run side by side: a 0.19 process doesn't read teardown records or the lifecycle tables, so it would let work into a tenant 0.20 is tearing down. Deploy in this order:
+
+1. Stop every 0.19 process: web servers, queue workers and the scheduler.
+2. With the 0.20 build and the provider options you'll run with, such as `.closing_tenants`, `.deprovisioning()`, `.pending_tenants()` or `.provision_with`, run your central migrations on the named central connection, as [strict mode](/guide/central#strict-mode) needs: `laravel migrate --database central`, with your central connection's name. The lifecycle tables aren't checked at boot, so `migrate` runs before they exist.
+3. Run `laravel tenants:check`. Fix every problem it reports, such as `lifecycle-tables`, before you go on, and read the warnings.
+4. Start every process, all with that same configuration.
+
+Once it's running:
+
+- A teardown is for good. Once `tenants:prune` or `deprovision` claims a tenant, nothing reopens it: give the customer a new tenant.
+- A teardown that stops partway, or whose worker dies, is taken up again by the next `tenants:prune` once its worker's hold runs out, after two minutes or `TENANCY_DROP_WAIT` plus 30 seconds. You don't need to do anything, but `tenants:check` reports one that failed or stalled.
+- Before you give a torn-down or deleted tenant's key to a new tenant, let its work finish in every process, as before. Run `tenants:check` after restoring a backup: `deprovision-leftover` reports a torn-down tenant's database that's back.
+- Tenants that were ready before the upgrade get no `TenantReady`. Nothing replays it for them.
+- `pull_pending` now calls your `claim_pending` in a central transaction, as [above](#maintenance-methods-run-in-a-transaction-and-database-events-wait-for-a-commit) says.
+- The provider adds the command `tenants:dispatch-events`. A command of your own with that name clashes with it: rename yours.
+
+### Keep the cache apart with a tenant store
+
+0.20 adds three cache stores that keep every value and lock apart by tenant without a prefix of your own: `tenant-memory` for one process, `tenant-database` on your central database's cache tables, and `tenant-redis`, which needs the package's `redis` feature. See [Tenant stores](/guide/cache#tenant-stores) to pick one.
+
+Before you make one your default, check your queued jobs. A `unique` job a tenant dispatches stays locked for good once it has run on a tenant store, `unique_for` stays locked until it expires, and `debounce_for` holds nothing back. If you rely on them, keep your shared default and use a tenant store by name. With strict mode on, a tenant store as your default also keeps central unique jobs locked and stops `queue:restart` working. See [Queued jobs](/guide/cache#queued-jobs).
+
+To switch, set the store and, for `tenant-database` or `tenant-redis`, a prefix no other application on the same database or Redis uses:
+
+```ini
+CACHE_STORE=tenant-database
+CACHE_PREFIX=acme_production_
+```
+
+A new store starts empty: values your old store held aren't read, password reset links already sent stop working, and locks taken there, unique jobs' included, are no longer seen. Switch once your queues are drained of unique jobs, and expect a cold cache. Likewise, a new `CACHE_PREFIX` starts every store on fresh names. Payloads that SQS or Laravel Cloud overflow already holds are read under the worker's current prefix, so they're lost, along with reset links and locks under the old prefix. If you already have a prefix of your own, keep it. Otherwise change it when the queue is drained, and keep `SQS_OVERFLOW_STORE` where it is until it is.
+
+For `tenant-database`, add `laravel::cache::tables!();` to your central migrations if they don't have it, and run them. A name longer than 255 characters once stored is refused with an error rather than shortened. For `tenant-redis`, turn on the feature:
+
+```toml
+tenancy = { package = "tenancy-laravel-rust", version = "0.20", features = ["redis"] }
+```
+
+You can then drop `tenancy::cache::key` from ordinary `get`, `put`, `remember` and lock calls on that store. Keep it in three places:
+
+- Every key you memoize with `cache::memo()`, on reads and writes. See [Memoized values](/guide/cache#memoized-values).
+- Keys on Laravel's own stores, such as `memory` or `redis`, used by name.
+- Rate-limit keys you pass to `laravel::rate_limit` on such a store.
+
+`cache::flush()` on a tenant store returns an error in a tenant's work. Flush from central work, such as a console command. `tenant-redis` can't be flushed at all. With strict mode on, wrap central cache work in `tenancy::central`.
+
+If you already use the name `tenant-memory`, `tenant-database` or `tenant-redis`, rename it. A cache store of yours under one of those names stops the application from booting. A driver of yours registered under one, with `app.cache().extend(..)`, replaces the package's without an error, and `tenants:check` can't tell, so rename that too.
+
+### `tenants:check` has a new cache warning
+
+`tenants:check` now warns with `cache-tenant-queue-locks` when your default store is a tenant store, and reports a cache store whose driver it doesn't know as one it couldn't check, instead of as shared.
+
+### Strict mode and the scheduler
+
+With strict mode on, a task marked `without_overlapping` or `on_one_runner` doesn't run when the scheduler's locks are on a tenant store or on a store on the default connection, such as Laravel's `database` store as it comes, since the scheduler takes them unscoped. This was already true before 0.20 for the `database` store. Give the scheduler a `database` store on the central connection by name, with tables of its own, or use Laravel's `redis` store. See [The scheduler](/guide/cache#the-scheduler).
+
+### New: `TenantReady`, and `tenants:dispatch-events`
+
+[`TenantReady`](/guide/tenants#tenantready) says a tenant is ready for its customer, from a finished recipe or a pending tenant handed out. It's delivered at least once, so key what mustn't happen twice by `event.id()`. Tenants that were ready before the upgrade get none. The provider schedules the new [`tenants:dispatch-events`](/guide/commands#tenants-dispatch-events) every minute, so make sure your scheduler runs. A command of your own named `tenants:dispatch-events` now clashes with it.
+
+### New: `deprovision`, and `TenantDeprovisioned`
+
+[`tenant.deprovision()`](/guide/tenants#tearing-a-tenant-down-now) tears a tenant down now and keeps its row, for billing or audit. Turn it on with `.deprovisioning()` on the provider, which needs the lifecycle tables. `.closing_tenants` turns it on too. [`TenantDeprovisioned`](/guide/tenants#tenantdeprovisioned) is delivered once each teardown finishes, from either. Nothing changes until you use them.
+
+### New: a sign-in event, and jobs that wait out maintenance
+
+`tenancy::impersonation::sign_in` now dispatches [`ImpersonationSignedIn`](/guide/impersonation#signing-in) once someone is signed in. A job with [`TenantAware.wait_for_maintenance()`](/guide/queues#waiting-out-maintenance) waits while its tenant is down instead of running. Neither changes anything until you use it.
+
+```rust
+use laravel::time::ToSpan;
+
+#[job(retry_for = 1.hours())]
+impl IndexProjects {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        TenantAware.wait_for_maintenance()
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        // ...
+    }
+}
+```
+
+Each wait uses an attempt, so give the job `tries` or `retry_for` to outlast your longest maintenance. Without `.maintenance_mode()` on the provider, it's the same as `TenantAware`. `ImpersonationSignedIn` announces a sign-in only: nothing announces the end of an impersonation, so record sign-ins centrally:
+
+```rust
+#[listener(queued)]
+pub async fn audit_impersonation(event: Event<ImpersonationSignedIn>) -> laravel::Result<()> {
+    tenancy::central(async {
+        AuditEntry::record(event.tenant_id(), event.user_id(), event.impersonator_id()).await
+    })
+    .await
+}
+```
+
+### What to search for
+
+`DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped`, `MaintenanceModeEnabled`, `MaintenanceModeDisabled`, `event.tenant`, `event.migrations`, `TenantAware`, `impl MaintenanceMode`, `impl HasPending`, `claim_pending`, `pull_pending`, `closing_tenants`, `pending_tenants`, `provision_with`, `CACHE_STORE`, `cache::store`, `.memo()`, `cache::memo`, `cache::flush`, `cache::key`, `unique`, `debounce_for`, and a command of your own named `tenants:dispatch-events`.
+
 ## To 0.19 from 0.18
 
 0.19 closes five ways work could cross from a tenant to central data or to another tenant, asks every application to run in strict mode, and adds optional [provisioning](/guide/provisioning) for new tenants.

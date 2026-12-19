@@ -1322,3 +1322,348 @@ async fn a_unique_key_held_by_a_run_from_before_0_19_returns_no_run() -> laravel
     })
     .await
 }
+
+/// Records which tenant it ran as, and on which attempt, waiting while its tenant is down.
+#[derive(Queueable)]
+pub struct WaitOut;
+
+#[job(tries = 3)]
+impl WaitOut {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        TenantAware.wait_for_maintenance()
+    }
+
+    async fn handle(self, attempt: &laravel::queue::Attempt) -> laravel::Result<()> {
+        let name = tenancy::key().unwrap_or_else(|| "central".to_owned());
+        create!(Project {
+            name: format!("waited as {name} on {}", attempt.number())
+        })
+        .await
+        .map(drop)
+    }
+}
+
+/// As [`WaitOut`], with one try.
+#[derive(Queueable)]
+pub struct WaitOnce;
+
+#[job(tries = 1)]
+impl WaitOnce {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        TenantAware.wait_for_maintenance()
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project {
+            name: "waited once"
+        })
+        .await
+        .map(drop)
+    }
+}
+
+fn on_the_database_queue() -> Application {
+    common::configure_with([("QUEUE_CONNECTION", "database")])
+}
+
+async fn work(app: &Application) {
+    app.command("queue:work --stop-when-empty").await;
+}
+
+/// The queued jobs, as their payload and when they may run.
+async fn waiting() -> laravel::Result<Vec<(String, laravel::time::Timestamp)>> {
+    tenancy::central(async {
+        laravel::db::table("jobs")
+            .select(["payload", "available_at"])
+            .get::<(String, laravel::time::Timestamp)>()
+            .await
+    })
+    .await
+}
+
+/// Makes every queued job due now, as the minute a job waits would.
+async fn a_minute_passes() -> laravel::Result<()> {
+    tenancy::central(async {
+        laravel::db::table("jobs")
+            .update(laravel::db::values! { available_at: laravel::now() })
+            .await
+    })
+    .await
+    .map(drop)
+}
+
+async fn failed_errors() -> laravel::Result<Vec<String>> {
+    tenancy::central(async {
+        laravel::db::table("failed_jobs")
+            .pluck::<String>("error")
+            .await
+    })
+    .await
+}
+
+#[laravel::test(app = on_the_database_queue)]
+async fn maintenance_releases_a_waiting_job_without_advancing_its_chain(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    app.command("tenants:down --tenant acme")
+        .await
+        .assert_successful();
+    acme.run(async {
+        laravel::queue::chain((WaitOut, RecordTenant))
+            .await
+            .map(drop)
+    })
+    .await?;
+
+    work(&app).await;
+
+    // Put back for a minute, and the job after it in the chain wasn't dispatched.
+    assert!(acme.run(names()).await?.is_empty());
+    let [(payload, available_at)] = waiting().await?.try_into().expect("one job waiting");
+    assert!(payload.contains("WaitOut"), "{payload}");
+    let wait = available_at.as_second() - laravel::now().timestamp().as_second();
+    assert!((50..=60).contains(&wait), "{wait}");
+
+    app.command("tenants:up --tenant acme")
+        .await
+        .assert_successful();
+    a_minute_passes().await?;
+    work(&app).await;
+
+    assert_eq!(
+        acme.run(names()).await?,
+        ["waited as acme on 2", "ran as acme"]
+    );
+    assert!(waiting().await?.is_empty());
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_refused_waiting_job_is_not_warned_about_as_central() -> laravel::Result<()> {
+    let warnings = Warnings::default();
+    let _listening = tracing::subscriber::set_default(warnings.clone());
+    let app = on_the_database_queue();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { WaitOnce.dispatch().await.map(drop) })
+            .await?;
+        // Deleted before its job runs, so the middleware refuses the job.
+        acme.drop_database().await?;
+        tenancy::central(async {
+            common::Tenant::query()
+                .filter(common::Tenant::id.eq(acme.id))
+                .delete()
+                .await
+        })
+        .await?;
+        work(&app).await;
+
+        assert_eq!(failed_errors().await?.len(), 1);
+        assert!(run_centrally(&warnings).is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = on_the_database_queue)]
+async fn a_released_job_cannot_resume_as_a_successor(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let first = tenant("acme").await?;
+    app.command("tenants:down --tenant acme")
+        .await
+        .assert_successful();
+    first
+        .run(async { WaitOut.dispatch().await.map(drop) })
+        .await?;
+    work(&app).await;
+    assert_eq!(waiting().await?.len(), 1);
+
+    // Deleted while its job waits, and its key given to another tenant.
+    first.drop_database().await?;
+    tenancy::central(async {
+        common::Tenant::query()
+            .filter(common::Tenant::id.eq(first.id))
+            .delete()
+            .await
+    })
+    .await?;
+    let second = tenant("acme").await?;
+    a_minute_passes().await?;
+    work(&app).await;
+
+    assert!(second.run(names()).await?.is_empty());
+    let errors = failed_errors().await?;
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("another tenant has its key now")),
+        "{errors:?}"
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = on_the_database_queue)]
+async fn a_repair_job_still_runs_during_maintenance(app: Application) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    app.command("tenants:down --tenant acme")
+        .await
+        .assert_successful();
+
+    // Plain `TenantAware` runs while the tenant is down, and a central job that waits for
+    // maintenance has no tenant to wait for.
+    acme.run(async { RecordTenant.dispatch().await.map(drop) })
+        .await?;
+    tenancy::central(async { WaitOut.dispatch().await.map(drop) }).await?;
+    work(&app).await;
+
+    assert_eq!(acme.run(names()).await?, ["ran as acme"]);
+    assert_eq!(tenancy::central(names()).await?, ["waited as central on 1"]);
+
+    Ok(())
+}
+
+#[laravel::test]
+async fn wait_for_maintenance_behaves_like_tenant_aware_without_maintenance_mode()
+-> laravel::Result<()> {
+    let app = common::create_from(
+        common::configure_providing(
+            tenancy::TenancyServiceProvider::<common::Tenant>::new()
+                .migrations(common::test_tenant_migrations()),
+        )
+        .with_envs([("QUEUE_CONNECTION", "database")]),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        // Down by the model's own reckoning, which counts for nothing without maintenance mode.
+        let acme = create!(common::Tenant {
+            slug: "acme",
+            name: "Down"
+        })
+        .await?;
+        acme.create_database().await?;
+
+        acme.run(async {
+            WaitOut.dispatch().await?;
+            RecordTenant.dispatch().await.map(drop)
+        })
+        .await?;
+        work(&app).await;
+
+        let mut ran = acme.run(names()).await?;
+        ran.sort();
+        assert_eq!(ran, ["ran as acme", "waited as acme on 1"]);
+        assert!(waiting().await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = on_the_database_queue)]
+async fn an_exhausted_wait_fails_without_running_the_handler(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    app.command("tenants:down --tenant acme")
+        .await
+        .assert_successful();
+    acme.run(async { WaitOnce.dispatch().await.map(drop) })
+        .await?;
+
+    work(&app).await;
+    a_minute_passes().await?;
+    work(&app).await;
+
+    assert!(acme.run(names()).await?.is_empty());
+    assert!(waiting().await?.is_empty());
+    assert_eq!(failed_errors().await?.len(), 1);
+
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn a_sync_job_cannot_silently_disappear_during_maintenance(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    app.command("tenants:down --tenant acme")
+        .await
+        .assert_successful();
+
+    let error = acme
+        .run(async { WaitOut.dispatch().await.map(drop) })
+        .await
+        .expect_err("the sync connection can't put it back");
+    assert!(
+        format!("{error:#}").contains("is down for maintenance"),
+        "{error:#}"
+    );
+    assert!(acme.run(names()).await?.is_empty());
+
+    Ok(())
+}
+
+fn short_of_room() -> Application {
+    common::configure_with([
+        ("QUEUE_CONNECTION", "database"),
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "30"),
+    ])
+}
+
+#[laravel::test(app = short_of_room)]
+async fn a_job_whose_tenant_goes_down_while_it_waits_for_room_waits_too(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    acme.run(async { WaitOut.dispatch().await.map(drop) })
+        .await?;
+
+    // Globex holds the only pool while the job waits for room, and acme goes down before the
+    // pool comes free.
+    let (held, holding) = tokio::sync::oneshot::channel();
+    let busy = {
+        let acme_id = acme.id;
+        laravel::task::spawn(async move {
+            globex
+                .run(async move {
+                    let _ = held.send(());
+                    tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+                    tenancy::central(async {
+                        common::Tenant::query()
+                            .filter(common::Tenant::id.eq(acme_id))
+                            .update()
+                            .name("Down")
+                            .await
+                    })
+                    .await?;
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                    Ok::<_, laravel::Error>(())
+                })
+                .await
+        })
+    };
+    holding.await.expect("globex is at work");
+    work(&app).await;
+    busy.await.expect("no panic")?;
+
+    // Put back to wait, not run.
+    let [(payload, _)] = waiting().await?.try_into().expect("one job waiting");
+    assert!(payload.contains("WaitOut"), "{payload}");
+    assert!(failed_errors().await?.is_empty());
+    assert!(acme.run(names()).await?.is_empty());
+
+    Ok(())
+}

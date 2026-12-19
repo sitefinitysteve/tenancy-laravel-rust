@@ -11,7 +11,7 @@ use laravel::db::{self, Connection, DatabaseManager, Driver};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 
-use crate::events::{Announce, Happened};
+use crate::events::{Happened, Subject};
 use crate::framework::Seeder;
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
 use crate::tenant::Entry;
@@ -114,9 +114,7 @@ impl Tenancy {
         };
         if driver == Driver::Sqlite {
             let url = tenant_url(self.central_url()?, "tenant")?;
-            let path = url.split('?').next().unwrap_or_default();
-            let path = path.strip_prefix("sqlite://").unwrap_or(path);
-            if let Some(directory) = laravel::config().app.base_path.join(path).parent() {
+            if let Some(directory) = crate::tenancy::sqlite_path(&url).parent() {
                 databases::sweep_directory(directory, &configured);
             }
 
@@ -147,9 +145,15 @@ impl Tenancy {
         crate::tenant::refuse_mid_rename(tenant)?;
         self.prepare().await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        // A tenant with a teardown never gets a database again: its teardown may have dropped it.
+        crate::lifecycle::refuse_retired(self, tenant, "have its database created").await?;
         // With provisioning, a tenant's database is built by its provisioning, and by nothing
-        // else until the tenant is ready.
-        crate::provisioning::admit(self, tenant).await?;
+        // else until the tenant is ready. Read in the caller's central transaction when there is
+        // one, as binding a tenant reads it.
+        Box::pin(crate::scope::central_read(crate::provisioning::admit(
+            self, tenant,
+        )))
+        .await??;
         if self.isolation()? == Isolation::Rows {
             // There's nothing to create. What must be true is that row-level security applies
             // to the role the application connects as.
@@ -320,13 +324,36 @@ impl Tenancy {
     /// run, then dispatches [`DatabaseCreated`](crate::events::DatabaseCreated) for a new one.
     /// Returns how many migrations ran.
     pub(crate) async fn build(&self, tenant: &Entry) -> Result<usize> {
-        let new = self.create_database(tenant).await?;
+        // Refused before anything is made: a role, a password or a database made before the
+        // refusal would stay.
+        refuse_own_transaction(tenant)?;
+        // Read before anything is built, and kept for both events: a listener of
+        // `DatabaseMigrated` may hand a pending tenant out, and a database built for the pool
+        // stays the pool's to announce.
+        let subject = self.database_subject(tenant).await?;
+        // On SQLite, a database is made or claimed only for a tenant that's committed: inside a
+        // central transaction, or from work that can't see the tenant's row, such as another
+        // tenant's inside the transaction that creates it, only a database that's already the
+        // tenant's own is migrated.
+        let new = if self.on_sqlite()?
+            && (subject.is_none() || db::connection(&scope::central_connection())?.in_transaction())
+        {
+            self.confirm_owned_on_sqlite(tenant).await?;
+            false
+        } else {
+            self.create_database(tenant).await?
+        };
         // Admitted again once the database is made. A provisioning cancelled, and its database
         // dropped, while this was on its way to making it would otherwise have it made again.
         // What this call made is dropped again only when its own run was cancelled, and announced
         // neither way: a provisioning that became ready meanwhile, or that can't be read, keeps
         // its database.
-        if let Err(refused) = crate::provisioning::admit(self, tenant).await {
+        let admitted = Box::pin(crate::scope::central_read(crate::provisioning::admit(
+            self, tenant,
+        )))
+        .await
+        .and_then(|admitted| admitted);
+        if let Err(refused) = admitted {
             if new
                 && crate::provisioning::is_cancelled_run(tenant).await
                 && let Err(error) = self.drop_only(tenant).await
@@ -337,27 +364,14 @@ impl Tenancy {
             return Err(refused);
         }
         crate::provisioning::own_database(self, tenant, new).await?;
-        let ran = self.migrate(tenant, |_| {}).await?;
-        if new {
-            self.announce(tenant, Happened::Created).await?;
+        // Boxed: a build nests deep enough, with listeners that run at once, to overflow a
+        // thread's stack in a debug build.
+        let ran = Box::pin(self.migrate_as(tenant, |_| {}, subject.clone())).await?;
+        if new && let Some(subject) = subject {
+            crate::events::dispatch(subject, Happened::Created).await?;
         }
 
         Ok(ran)
-    }
-
-    /// Dispatches the event for `happened` about the tenant, read from the central database by its
-    /// primary key. Nothing is dispatched for a tenant whose row is gone.
-    pub(crate) async fn announce(&self, tenant: &Entry, happened: Happened) -> Result<()> {
-        match self.announcer(tenant).await? {
-            Some(announce) => announce(happened).await,
-            None => Ok(()),
-        }
-    }
-
-    /// The tenant, read from the central database by its primary key, ready to have an event
-    /// dispatched about it: read before its row may be deleted.
-    pub(crate) async fn announcer(&self, tenant: &Entry) -> Result<Option<Announce>> {
-        (self.catalog.announcer)(tenant.id.clone()).await
     }
 
     /// With `TENANCY_DATABASE_USERS` on PostgreSQL, makes the tenant's own role, lets it sign in,
@@ -534,38 +548,215 @@ impl Tenancy {
 
     /// Drops the tenant's database, and closes the application's connections to it first.
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
-        let announce = self.drop_announcer(tenant).await?;
+        let subject = self.database_subject(tenant).await?;
 
-        self.drop_database_then(tenant, announce).await
+        self.drop_database_then(tenant, subject).await?
     }
 
-    /// The tenant, read before its database is dropped, for
-    /// [`DatabaseDropped`](crate::events::DatabaseDropped). `None` in `rows` isolation, where
-    /// there's no database to drop.
-    pub(crate) async fn drop_announcer(&self, tenant: &Entry) -> Result<Option<Announce>> {
+    /// What the events about the tenant's database are about, read from the central database's
+    /// writer before the database changes, and before the tenant's row may be deleted. `None` in
+    /// `rows` isolation, where there's no database of the tenant's own, and for a tenant whose row
+    /// is gone.
+    pub(crate) async fn database_subject(&self, tenant: &Entry) -> Result<Option<Subject>> {
         if self.isolation()? == Isolation::Rows {
             return Ok(None);
         }
 
-        self.announcer(tenant).await
+        crate::events::subject(self, tenant).await
     }
 
-    /// Drops the tenant's database, then dispatches `announce`'s event about it.
+    /// Drops the tenant's database, then dispatches [`DatabaseDropped`](crate::events::DatabaseDropped)
+    /// about `subject`, when there was a database to drop. The outer error means the database
+    /// wasn't dropped; the inner one, that it was, and a listener of `DatabaseDropped` failed.
     pub(crate) async fn drop_database_then(
         &self,
         tenant: &Entry,
-        announce: Option<Announce>,
-    ) -> Result<()> {
+        subject: Option<Subject>,
+    ) -> Result<Result<()>> {
+        let existed = match &subject {
+            Some(_) => self.database_exists(tenant).await?,
+            None => false,
+        };
         self.drop_only(tenant).await?;
-        match announce {
-            Some(announce) => announce(Happened::Dropped).await,
-            None => Ok(()),
+
+        Ok(match subject {
+            Some(subject) if existed => crate::events::dispatch(subject, Happened::Dropped).await,
+            _ => Ok(()),
+        })
+    }
+
+    /// Makes sure the tenant's database, which the server's catalog doesn't list, is really gone.
+    /// MySQL leaves a database the central account has no privilege on out of its catalog, so
+    /// a missing entry there isn't proof: asking for the database itself is, as MySQL says it's
+    /// unknown only to an account that could see it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the database is there after all, or its absence can't be shown.
+    pub(crate) async fn confirm_absent(&self, tenant: &Entry) -> Result<()> {
+        if self.isolation()? != Isolation::Database {
+            return Ok(());
+        }
+        let server = self.server_url(tenant)?;
+        let driver = driver_of(server)?;
+        if !matches!(driver, Driver::MySql | Driver::MariaDb) {
+            return Ok(());
+        }
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let connection = self.server(server, driver)?;
+        let asked = connection
+            .query(AssertSqlSafe(format!(
+                "SHOW CREATE DATABASE {}",
+                quote(&database, '`')
+            )))
+            .select()
+            .await;
+        connection.close().await;
+        match asked {
+            Err(error) if is_unknown_database(&error) => Ok(()),
+            Ok(_) => Err(laravel::Error::msg(format!(
+                "the database `{database}` of the tenant `{}` is there, though the server's \
+                 catalog doesn't list it to the central account",
+                tenant.key
+            ))),
+            Err(error) => Err(error.context(format!(
+                "that the database `{database}` of the tenant `{}` is gone couldn't be shown: \
+                 the central account may have no privileges on it",
+                tenant.key
+            ))),
         }
     }
 
+    /// Whether the tenant's database or schema is there, or for SQLite its file: the target a
+    /// teardown drops.
+    pub(crate) async fn target_exists(&self, tenant: &Entry) -> Result<bool> {
+        self.database_exists(tenant).await
+    }
+
+    /// Whether something of the tenant's name outlived its database: a SQLite journal or
+    /// write-ahead file, or a PostgreSQL role or MySQL user named for it. A teardown that never
+    /// saw the database to be the tenant's doesn't take these for the tenant's own.
+    pub(crate) async fn has_residue(&self, tenant: &Entry) -> Result<bool> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        match self.isolation()? {
+            Isolation::Rows => Ok(false),
+            Isolation::Schema => {
+                if !self.config.schema_roles {
+                    return Ok(false);
+                }
+                let central = self.schemas()?;
+                let found = role_exists(&central, &database).await;
+                central.close().await;
+
+                found
+            }
+            Isolation::Database => {
+                let server = self.server_url(tenant)?;
+                let driver = driver_of(server)?;
+                if driver == Driver::Sqlite {
+                    let file = sqlite_file(server, &database)?;
+                    for suffix in ["-journal", "-wal", "-shm"] {
+                        let mut file = file.clone().into_os_string();
+                        file.push(suffix);
+                        match std::fs::symlink_metadata(&file) {
+                            Ok(_) => return Ok(true),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(error) => return Err(error.into()),
+                        }
+                    }
+
+                    return Ok(false);
+                }
+                let Some((user, _)) = self.database_user(server, &database, &tenant.id)? else {
+                    return Ok(false);
+                };
+                let connection = self.server(server, driver)?;
+                let found = if driver == Driver::Postgres {
+                    role_exists(&connection, &user).await
+                } else {
+                    mysql_user_exists(&connection, &user).await
+                };
+                connection.close().await;
+
+                found
+            }
+        }
+    }
+
+    /// Drops the tenant's database or schema, and its accounts, for its teardown, which has
+    /// already closed the tenant and seen its database to be its own. A role of the tenant's
+    /// is dropped only when it's marked as this tenant's exactly.
+    pub(crate) async fn drop_for_teardown(
+        &self,
+        tenant: &Entry,
+        effects: Effects<'_>,
+    ) -> Result<()> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let role = match self.isolation()? {
+            Isolation::Schema if self.config.schema_roles => {
+                Some((self.schemas()?, database.clone()))
+            }
+            Isolation::Database => {
+                let server = self.server_url(tenant)?;
+                let driver = driver_of(server)?;
+                match self.database_user(server, &database, &tenant.id)? {
+                    Some((user, _)) if driver == Driver::Postgres => {
+                        Some((self.server(server, driver)?, user))
+                    }
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some((connection, role)) = role {
+            let marked = marked_role(&connection, &role, &tenant.id).await;
+            connection.close().await;
+            if marked? == Some(false) {
+                return Err(laravel::Error::msg(format!(
+                    "the PostgreSQL role `{role}` of the tenant `{}` isn't marked as this \
+                     tenant's, so its teardown left the account for you to check",
+                    tenant.key
+                )));
+            }
+        }
+
+        self.drop_checked(tenant, Some(effects)).await
+    }
+
     async fn drop_only(&self, tenant: &Entry) -> Result<()> {
+        self.drop_checked(tenant, None).await
+    }
+
+    async fn drop_checked(&self, tenant: &Entry, effects: Option<Effects<'_>>) -> Result<()> {
+        let teardown = effects.is_some();
+        // Before each statement or file removal that changes something: a teardown renews its
+        // hold, and stops if another worker took it over meanwhile.
+        let before = async || match &effects {
+            Some(effects) => effects.guard.before_effect().await,
+            None => Ok(()),
+        };
+        let gone = async || match &effects {
+            Some(effects) => effects.guard.target_gone().await,
+            None => Ok(()),
+        };
+        // A teardown that saw its database gone already cleans up only what's left beside it.
+        let accounts_only = effects
+            .as_ref()
+            .is_some_and(|effects| effects.accounts_only);
         crate::tenant::refuse_mid_rename(tenant)?;
         self.prepare().await?;
+        // A tenant with a teardown is the teardown's to drop: an ordinary drop would leave it
+        // without the record of how far it got.
+        if !teardown {
+            crate::lifecycle::admit(self, tenant)
+                .await
+                .map_err(|error| {
+                    error.context(format!(
+                        "the tenant `{}` is being torn down: `tenants:prune` finishes that",
+                        tenant.key
+                    ))
+                })?;
+        }
         crate::provisioning::refuse_drop(self, tenant).await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let isolation = self.isolation()?;
@@ -606,7 +797,17 @@ impl Tenancy {
             let schema = quote(&database, '"');
             let has_role = if self.config.schema_roles {
                 match lock_role(&central, &database).await {
-                    Ok(()) => tenant_role(&central, &database, &tenant.id).await,
+                    Ok(()) => {
+                        let unmarked = if teardown {
+                            refuse_unmarked(&central, &database, &tenant.key, &tenant.id).await
+                        } else {
+                            Ok(())
+                        };
+                        match unmarked {
+                            Ok(()) => tenant_role(&central, &database, &tenant.id).await,
+                            Err(error) => Err(error),
+                        }
+                    }
                     Err(error) => Err(error),
                 }
             } else {
@@ -619,32 +820,48 @@ impl Tenancy {
                     return Err(error);
                 }
             };
-            let statements = if has_role {
+            let mut statements = Vec::new();
+            if has_role {
                 // As the tenant's own role, which owns the schema and everything in it, so this
                 // works whether or not the application's role inherits what its roles may do.
-                vec![
-                    // No connection signs in as the role from here on, and those that did, in
-                    // other processes too, are ended before its schema goes.
-                    format!("ALTER ROLE {schema} NOLOGIN"),
-                    format!(
-                        "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
-                         WHERE usename = {} AND pid <> pg_backend_pid()",
-                        quote(&database, '\'')
-                    ),
-                    format!("SET ROLE {schema}"),
-                    format!("DROP SCHEMA IF EXISTS {schema} CASCADE"),
-                    // What the role was granted elsewhere goes too, or PostgreSQL keeps the role.
-                    format!("DROP OWNED BY {schema}"),
-                    "RESET ROLE".to_owned(),
-                    format!("DROP ROLE IF EXISTS {schema}"),
-                ]
-            } else {
-                vec![format!("DROP SCHEMA IF EXISTS {schema} CASCADE")]
-            };
+                // No connection signs in as the role from here on, and those that did, in other
+                // processes too, are ended before its schema goes.
+                statements.push(format!("ALTER ROLE {schema} NOLOGIN"));
+                statements.push(format!(
+                    "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity \
+                     WHERE usename = {} AND pid <> pg_backend_pid()",
+                    quote(&database, '\'')
+                ));
+                statements.push(format!("SET ROLE {schema}"));
+                if !accounts_only {
+                    statements.push(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+                }
+                // What the role was granted elsewhere goes too, or PostgreSQL keeps the role.
+                statements.push(format!("DROP OWNED BY {schema}"));
+                statements.push("RESET ROLE".to_owned());
+                statements.push(format!("DROP ROLE IF EXISTS {schema}"));
+            } else if !accounts_only {
+                statements.push(format!("DROP SCHEMA IF EXISTS {schema} CASCADE"));
+            }
             let dropped = async {
                 for sql in statements {
                     let ending = sql.contains("pg_terminate_backend");
-                    central.query(AssertSqlSafe(sql)).statement().await?;
+                    let switching = sql.starts_with("SET ROLE") || sql == "RESET ROLE";
+                    if sql.starts_with("DROP OWNED") && teardown {
+                        // Only what the teardown made goes: a role that owns anything else is
+                        // left for you to look at.
+                        refuse_other_ownership(&central, &database, &tenant.key).await?;
+                    }
+                    if !switching {
+                        before().await?;
+                    }
+                    central
+                        .query(AssertSqlSafe(sql.as_str()))
+                        .statement()
+                        .await?;
+                    if sql.starts_with("DROP SCHEMA") {
+                        gone().await?;
+                    }
                     if ending {
                         sessions_ended(&central, &database).await?;
                     }
@@ -665,13 +882,23 @@ impl Tenancy {
             Driver::Sqlite => {
                 let file = sqlite_file(server, &database)?;
                 for suffix in ["", "-journal", "-wal", "-shm"] {
+                    if accounts_only && suffix.is_empty() {
+                        continue;
+                    }
                     let mut file = file.clone().into_os_string();
                     file.push(suffix);
+                    if !std::path::Path::new(&file).exists() {
+                        continue;
+                    }
+                    before().await?;
                     match std::fs::remove_file(&file) {
                         Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
                             return Err(error.into());
                         }
                         _ => {}
+                    }
+                    if suffix.is_empty() {
+                        gone().await?;
                     }
                 }
 
@@ -695,13 +922,20 @@ impl Tenancy {
                 let role = match &user {
                     Some((role, _)) => {
                         lock_role(&server, role).await?;
+                        if teardown {
+                            refuse_unmarked(&server, role, &tenant.key, &tenant.id).await?;
+                        }
                         tenant_role(&server, role, &tenant.id)
                             .await?
                             .then_some(role)
                     }
                     None => None,
                 };
-                server.query(AssertSqlSafe(sql)).statement().await?;
+                if !accounts_only {
+                    before().await?;
+                    server.query(AssertSqlSafe(sql)).statement().await?;
+                    gone().await?;
+                }
                 if let Some(role) = role {
                     let quoted = quote(role, '"');
                     for sql in [
@@ -712,24 +946,41 @@ impl Tenancy {
                             quote(role, '\'')
                         ),
                     ] {
+                        before().await?;
                         server.query(AssertSqlSafe(sql)).statement().await?;
                     }
                     sessions_ended(&server, role).await?;
+                    if teardown {
+                        refuse_other_ownership(&server, role, &tenant.key).await?;
+                    }
                     // What the role was granted elsewhere goes too, or PostgreSQL keeps the role.
                     for sql in [
                         format!("DROP OWNED BY {quoted}"),
                         format!("DROP ROLE IF EXISTS {quoted}"),
                     ] {
+                        before().await?;
                         server.query(AssertSqlSafe(sql)).statement().await?;
                     }
                 }
 
                 return Ok(());
             }
-            server.query(AssertSqlSafe(sql)).statement().await?;
-            if let Some((user, _)) = user {
+            // The tenant's user first, while its database is still there to say whose it is: a
+            // user found without its database is nothing anyone saw to be the tenant's.
+            // On a resumed teardown with the database gone, the user was dropped before it was:
+            // one of its name there now was made since, so it's left, and finishing stops on it.
+            if let Some((user, _)) = user.filter(|_| !accounts_only) {
+                if teardown {
+                    refuse_wider_grants(&server, &user, &database, &tenant.key).await?;
+                }
                 let sql = format!("DROP USER IF EXISTS {}@'%'", quote(&user, '\''));
+                before().await?;
                 server.query(AssertSqlSafe(sql)).statement().await?;
+            }
+            if !accounts_only {
+                before().await?;
+                server.query(AssertSqlSafe(sql)).statement().await?;
+                gone().await?;
             }
 
             Ok(())
@@ -811,9 +1062,57 @@ impl Tenancy {
         tenant: &Entry,
         starting: impl FnMut(&str) + Send,
     ) -> Result<usize> {
+        let subject = self.database_subject(tenant).await?;
+
+        self.migrate_as(tenant, starting, subject).await
+    }
+
+    /// Whether the central database is SQLite, with tenants that have databases of their own.
+    fn on_sqlite(&self) -> Result<bool> {
+        if self.isolation()? == Isolation::Rows {
+            return Ok(false);
+        }
+
+        Ok(db::connection(&scope::central_connection())?.driver() == Driver::Sqlite)
+    }
+
+    /// On a central SQLite database, refuses a tenant whose database isn't already its own,
+    /// marked with its primary key, rather than create or claim one, while the tenant may not be
+    /// committed. The database would outlive a rollback, and SQLite gives a rolled-back row's
+    /// primary key to the next row, so the next tenant would be given this database and whatever
+    /// was written to it.
+    async fn confirm_owned_on_sqlite(&self, tenant: &Entry) -> Result<()> {
+        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        // Looked for before it's opened, which would make an empty file.
+        let owned = self.database_exists(tenant).await?
+            && self.confirm(tenant, &database, None).await.is_ok();
+        if owned {
+            return Ok(());
+        }
+
+        Err(laravel::Error::msg(format!(
+            "the database of the tenant `{}` can't be created until the tenant is committed to the \
+             central SQLite database, and not inside a transaction on it: a rollback would give the \
+             tenant's primary key, and this database, to the next tenant. Create it once the \
+             transaction that creates the tenant commits",
+            tenant.key
+        )))
+    }
+
+    /// Runs the tenant migrations as [`migrate`](Self::migrate) does, and announces them about
+    /// `subject`, read before they ran.
+    async fn migrate_as(
+        &self,
+        tenant: &Entry,
+        starting: impl FnMut(&str) + Send,
+        subject: Option<Subject>,
+    ) -> Result<usize> {
+        refuse_own_transaction(tenant)?;
         let ran = self.migrate_only(tenant, starting).await?;
-        if ran > 0 {
-            self.announce(tenant, Happened::Migrated(ran)).await?;
+        if ran > 0
+            && let Some(subject) = subject
+        {
+            crate::events::dispatch(subject, Happened::Migrated(ran)).await?;
         }
 
         Ok(ran)
@@ -931,6 +1230,17 @@ impl Tenancy {
     /// Whether the tenant's database is built: there, and every tenant migration run on it. A
     /// database that's missing, or can't be reached, isn't.
     pub(crate) async fn is_built(&self, tenant: &Entry) -> Result<bool> {
+        self.is_built_with(tenant, false).await
+    }
+
+    /// As [`is_built`](Self::is_built), with the tenant's pool checked afresh even when it's
+    /// warm, for handing a pending tenant out: a warm pool says where the tenant was a moment
+    /// ago, not that the database there is still its own.
+    pub(crate) async fn is_built_checked(&self, tenant: &Entry) -> Result<bool> {
+        self.is_built_with(tenant, true).await
+    }
+
+    async fn is_built_with(&self, tenant: &Entry, fresh: bool) -> Result<bool> {
         if self.isolation()? == Isolation::Rows {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(true);
@@ -941,7 +1251,11 @@ impl Tenancy {
         if !self.database_exists(tenant).await? {
             return Ok(false);
         }
-        let bound = self.bound(tenant).await?;
+        let bound = if fresh {
+            self.bound_checked(tenant).await?
+        } else {
+            self.bound(tenant).await?
+        };
         let connection = db::connection(&bound.connection)?;
 
         scope::enter(bound, framework::is_migrated(connection, &self.migrations)).await
@@ -982,6 +1296,45 @@ impl Tenancy {
     pub(crate) async fn seed(&self, tenant: &Entry, seeder: &'static Seeder) -> Result<()> {
         scope::enter(self.bound(tenant).await?, framework::seed(seeder)).await
     }
+}
+
+/// What a teardown asks of a drop: whether the database is gone already, so only what's left
+/// beside it is removed, and the hold it renews before each change.
+pub(crate) struct Effects<'a> {
+    pub accounts_only: bool,
+    pub guard: &'a dyn EffectGuard,
+}
+
+/// Called around each statement or file removal of a teardown's drop.
+pub(crate) trait EffectGuard: Sync {
+    /// Renews the teardown's hold, or returns an error when it was lost.
+    fn before_effect(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+
+    /// Records that the database, schema or file itself is gone, the moment it is, so a retry
+    /// never drops one found under its name later.
+    fn target_gone(&self) -> std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send + '_>>;
+}
+
+/// Refuses to drop the PostgreSQL role `role` while it owns anything in `connection`'s database
+/// or across the server, other than what a teardown has dropped by now: `DROP OWNED` would take
+/// that with it.
+async fn refuse_other_ownership(connection: &Connection, role: &str, key: &str) -> Result<()> {
+    let sql = format!(
+        "SELECT count(*)::text FROM pg_shdepend d JOIN pg_roles r ON r.oid = d.refobjid \
+         WHERE r.rolname = {} AND d.deptype = 'o' \
+         AND d.dbid IN (0, (SELECT oid FROM pg_database WHERE datname = current_database()))",
+        quote(role, '\'')
+    );
+    let owned: Option<String> = connection.query(AssertSqlSafe(sql)).scalar().await?;
+    if owned.as_deref().unwrap_or("0") != "0" {
+        return Err(laravel::Error::msg(format!(
+            "the PostgreSQL role `{role}` of the tenant `{key}` owns something its teardown \
+             didn't make, so the account was left for you to check: reassign or drop what it \
+             owns, then take the teardown up again"
+        )));
+    }
+
+    Ok(())
 }
 
 /// Whether every role may create objects in the `public` schema of `connection`'s database.
@@ -1154,6 +1507,24 @@ fn base64(bytes: &[u8]) -> String {
     encoded
 }
 
+/// Refuses work on the tenant's database from inside a transaction on the tenant's own
+/// connection, even from code in it that has moved to another connection: migrations run there
+/// would commit or roll back with that transaction, after the event said they ran.
+fn refuse_own_transaction(tenant: &Entry) -> Result<()> {
+    if let Some(held) = scope::held_tenant()
+        && scope::same_id(&tenant.id, &held.id, held.ulid)
+        && db::connection(&held.connection)?.in_transaction()
+    {
+        return Err(laravel::Error::msg(format!(
+            "the tenant `{}` can't be migrated inside a transaction on its own database: migrate \
+             it before the transaction begins, or after it ends",
+            tenant.key
+        )));
+    }
+
+    Ok(())
+}
+
 /// The driver a database URL names.
 pub(crate) fn driver_of(url: &str) -> Result<Driver> {
     match url.split(':').next().unwrap_or_default() {
@@ -1224,11 +1595,7 @@ impl Tenancy {
 
 /// The file of the SQLite database `database` on `server`.
 fn sqlite_file(server: &str, database: &str) -> Result<std::path::PathBuf> {
-    let url = tenant_url(server, database)?;
-    let path = url.split('?').next().unwrap_or_default();
-    let path = path.strip_prefix("sqlite://").unwrap_or(path);
-
-    Ok(laravel::config().app.base_path.join(path))
+    Ok(crate::tenancy::sqlite_path(&tenant_url(server, database)?))
 }
 
 /// Whether the MySQL database `database`, on the server `server` is connected to, has a table
@@ -1258,6 +1625,122 @@ async fn schema_exists(central: &Connection, schema: &str) -> Result<bool> {
     Ok(!rows.is_empty())
 }
 
+async fn role_exists(connection: &Connection, role: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT 1 FROM pg_catalog.pg_roles WHERE rolname = {}",
+        quote(role, '\'')
+    );
+    let rows = connection.query(AssertSqlSafe(sql)).select().await?;
+
+    Ok(!rows.is_empty())
+}
+
+/// Whether the PostgreSQL role `role` is marked as the tenant `id`'s exactly: `None` when
+/// there's no such role.
+/// Refuses, under the role's lock, a teardown of a tenant whose role is there but no longer
+/// marked as this tenant's exactly: the mark seen before the lock was waited for may have gone.
+async fn refuse_unmarked(connection: &Connection, role: &str, key: &str, id: &str) -> Result<()> {
+    if marked_role(connection, role, id).await? == Some(false) {
+        return Err(laravel::Error::msg(format!(
+            "the PostgreSQL role `{role}` of the tenant `{key}` isn't marked as this tenant's, so \
+             its teardown left the account for you to check"
+        )));
+    }
+
+    Ok(())
+}
+
+async fn marked_role(connection: &Connection, role: &str, id: &str) -> Result<Option<bool>> {
+    let sql = format!(
+        "SELECT (shobj_description(oid, 'pg_authid') IS NOT DISTINCT FROM {})::text \
+         FROM pg_catalog.pg_roles WHERE rolname = {}",
+        quote(&role_mark(id), '\''),
+        quote(role, '\'')
+    );
+    let rows = connection.query(AssertSqlSafe(sql)).select().await?;
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+
+    Ok(Some(row.try_get::<String>(0)? == "true"))
+}
+
+/// Refuses to drop a MySQL user its teardown didn't only make: one granted anything beyond its
+/// tenant's database (another database, a table, a routine, a role, or a server-wide privilege)
+/// is someone's account too, and is left for them to check.
+async fn refuse_wider_grants(
+    server: &Connection,
+    user: &str,
+    database: &str,
+    key: &str,
+) -> Result<()> {
+    if !mysql_user_exists(server, user).await? {
+        return Ok(());
+    }
+    let sql = format!("SHOW GRANTS FOR {}@'%'", quote(user, '\''));
+    let rows = server
+        .query(AssertSqlSafe(sql))
+        .select()
+        .await
+        .map_err(|error| {
+            error.context(format!(
+                "the teardown of `{key}` couldn't read what the MySQL user `{user}` was granted, \
+                 so nothing was dropped: grant the central account SELECT on the `mysql` schema"
+            ))
+        })?;
+    // Only the spelling the package grants with: with `_` escaped where the server reads it as
+    // a wildcard, so a grant spelled the other way, which may cover other databases, isn't ours.
+    let own = format!("{}.*", quote(&granted(server, database).await, '`'));
+    let mut wider = Vec::new();
+    for row in &rows {
+        let grant = row.try_get::<String>(0)?;
+        let allowed = grant
+            .strip_prefix("GRANT ")
+            .and_then(|rest| rest.split_once(" ON "))
+            .and_then(|(privileges, rest)| {
+                let (object, _) = rest.split_once(" TO ")?;
+                Some((privileges, object))
+            })
+            .is_some_and(|(privileges, object)| {
+                (privileges == "USAGE" && object == "*.*") || object == own
+            });
+        if !allowed {
+            wider.push(grant);
+        }
+    }
+    if !wider.is_empty() {
+        return Err(laravel::Error::msg(format!(
+            "the MySQL user `{user}` of the tenant `{key}` was granted more than its database \
+             ({}), so the account was left for you to check: revoke those grants or drop the \
+             user, then take the teardown up again",
+            wider.join("; ")
+        )));
+    }
+
+    Ok(())
+}
+
+async fn mysql_user_exists(server: &Connection, user: &str) -> Result<bool> {
+    let sql = format!(
+        "SELECT 1 FROM mysql.user WHERE user = {} AND host = '%'",
+        quote(user, '\'')
+    );
+    let rows = server.query(AssertSqlSafe(sql)).select().await?;
+
+    Ok(!rows.is_empty())
+}
+
+/// Whether MySQL's error says the database is unknown (error 1049), which it says only to an
+/// account that would see the database if it were there.
+fn is_unknown_database(error: &laravel::Error) -> bool {
+    // By its error number, not its text, which names the database and so may hold any digits.
+    error
+        .chain()
+        .filter_map(|cause| cause.downcast_ref::<laravel::db::DatabaseError>())
+        .filter_map(laravel::db::DatabaseError::as_server_error)
+        .any(|server| server.mysql_errno == Some(1049))
+}
+
 async fn mysql_exists(server: &Connection, database: &str) -> Result<bool> {
     let sql = format!(
         "SELECT 1 FROM information_schema.schemata WHERE schema_name = {}",
@@ -1278,7 +1761,20 @@ async fn exists(server: &Connection, database: &str) -> Result<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::{base64, scram_verifier, without_password};
+    use super::{base64, is_unknown_database, scram_verifier, without_password};
+
+    #[test]
+    fn an_access_denied_error_naming_a_database_with_1049_in_it_isnt_taken_for_absence() {
+        let denied = laravel::Error::msg(
+            "1044 (42000): Access denied for user 'app'@'%' to database 'tenant_1049'",
+        );
+        assert!(!is_unknown_database(&denied));
+        let worded = laravel::Error::msg("1049 (42000): Unknown database 'tenant_acme'");
+        assert!(
+            !is_unknown_database(&worded),
+            "only the server's error number counts"
+        );
+    }
 
     #[test]
     fn a_scram_verifier_is_the_one_postgresql_would_make() {

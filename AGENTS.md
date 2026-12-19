@@ -18,7 +18,9 @@ It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl
 | `src/http.rs` | Tenant identification middleware (domain, subdomain, path, header) and session scoping. |
 | `src/queue.rs` | `TenantAware` jobs. |
 | `src/provisioning.rs` | Resumable provisioning: the recipe workflow, the `tenant_provisions` table, and the gate that keeps an unready tenant closed (`admit`). Tests in `tests/provisioning.rs`, including crash tests that kill a worker process. |
-| `src/cache.rs`, `src/storage.rs` | Tenant-prefixed cache keys and storage paths. |
+| `src/lifecycle.rs`, `src/lifecycle/` | The lifecycle outbox that delivers `TenantReady` and `TenantDeprovisioned` at least once, and resumable teardowns (`deprovision`, `tenants:prune`) with the gate that keeps a torn-down tenant closed. Tests in `tests/lifecycle.rs` and `tests/deprovisioning.rs`. |
+| `src/cache.rs`, `src/cache/` | The tenant cache stores (`tenant-memory`, `tenant-database`, `tenant-redis` behind the `redis` feature), `TenantStore`, and `tenancy::cache::key`. Tests in `tests/cache.rs`. |
+| `src/storage.rs` | Tenant-prefixed storage paths. |
 | `src/impersonation.rs` | Single-use impersonation tokens. |
 | `src/commands.rs` | The `tenants:*`, `provisioning:*` and `make:tenant-migration` console commands. They're auto-discovered. |
 | `src/config.rs` | `TenancyConfig`. Every setting comes from a `TENANCY_*` env var. |
@@ -45,9 +47,14 @@ TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_ISOLATION=sc
 # Shared tables with row-level security. Use an ordinary role, NOT a superuser:
 # superusers bypass row-level security, so the tests would pass while proving nothing.
 TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --test rows
+
+# The cache tests on the other tenant stores (Redis on 127.0.0.1:6379 for tenant-redis)
+TENANCY_TEST_CACHE=tenant-database cargo test --test cache
+TENANCY_TEST_CACHE=tenant-redis cargo test --features redis --test cache
+cargo clippy --all-targets --features redis
 ```
 
-Plain `cargo test` covers SQLite only. If your change touches connections, schemas, SQL, migrations or queues, run the PostgreSQL and MySQL variants too, or say clearly that you didn't.
+Plain `cargo test` covers SQLite only. If your change touches connections, schemas, SQL, migrations or queues, run the PostgreSQL and MySQL variants too, or say clearly that you didn't. If it touches the cache, run the cache tests on all three tenant stores.
 
 To release, write the notes in `releases/v0.7.0.md` and commit them, then run `scripts/release 0.7.0` on a clean, up-to-date `main`. It bumps the version, runs the checks, commits and pushes, waits for CI to pass, tags the release, releases it on GitHub with the notes, and asks before publishing to crates.io. Only release when asked.
 
@@ -65,7 +72,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
 7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** Keeping it to one file is what lets `Cargo.toml` accept every `0.4` release (`>=0.4.0, <0.5`), so a Laravel Rust patch release needs no release here. CI runs every job on `0.4.0` and on the newest release, and runs daily so a new release is tested even when nothing here changed. If a new patch release fails CI, fix `src/framework.rs` (or lower the upper bound) and release promptly. Supporting `0.5` is a deliberate change: check that file, read the framework's `docs/upgrade.md`, run the full matrix, and move the range. Every minor release before 1.0 can break the public API, so never widen the range past the next minor.
 
-`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources, `tests/provisioning.rs` for provisioning). If you add, change or remove a guarantee, update both.
+`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources, `tests/provisioning.rs` for provisioning, `tests/deprovisioning.rs` for teardowns). If you add, change or remove a guarantee, update both.
 
 ## Writing tests
 

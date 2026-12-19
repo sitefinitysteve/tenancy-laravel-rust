@@ -227,13 +227,79 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`the_table_of_impersonation_tokens_signs_nobody_in`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`an_impersonation_token_only_sends_its_bearer_to_a_path_on_the_tenants_domain`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_test_can_seed_a_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): a session that names a key without a primary key is replaced
+- [`only_a_successful_impersonation_sign_in_announces_the_two_parties`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs): making, redeeming, a missing user and a token taken to another tenant announce nothing
+- [`a_failed_observer_preserves_the_signed_in_session_and_headers`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_queued_sign_in_record_holds_only_who_signed_in_as_whom`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs): no token, redirect or session
+- [`a_sign_in_event_names_the_user_as_the_user_model_does`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 
 ## Cache, files, channels, search, and throttles
 
+- [`one_repository_keeps_concurrent_tenants_and_central_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_reused_key_inherits_neither_entries_nor_locks`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`case_distinct_text_ids_have_distinct_cache_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs): on a store that ignores case
+- [`a_carried_job_cannot_read_central_before_it_binds`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_scoped_store_refuses_work_nowhere_or_without_a_context`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_cache_operation_moved_to_another_tenant_returns_an_error`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_cache_call_on_another_connection_is_refused`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`memo_keys_keep_both_sides_of_identification_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_cancelled_callback_releases_only_its_own_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_restored_lock_cannot_refresh_or_release_another_tenants_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_tenant_cannot_flush_even_through_a_nested_central_block`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_job_a_tenant_dispatched_cannot_flush_from_central`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`central_flush_clears_only_this_stores_values_and_keeps_locks`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_custom_store_cannot_flush_its_backend`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_custom_store_receives_scoped_keys_for_every_operation`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_prefix_in_a_logical_key_stays_part_of_the_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_central_project_count_is_untouched_by_tenant_cache_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_tenant_store_default_gets_only_the_queue_lock_warning`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`the_checker_recognizes_drivers_even_under_other_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`renaming_a_raw_store_does_not_hide_its_warning`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`the_checker_warns_once_for_a_tenant_default_even_through_failover`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`a_tenant_store_used_by_name_alone_gets_no_queue_lock_warning`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`a_custom_driver_is_warned_about_as_unverified`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`two_apps_share_only_the_same_tenants_values_and_locks`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): in two processes
+- [`a_lock_and_a_value_with_the_same_name_are_independent`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`keys_that_differ_in_case_spaces_or_accents_stay_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`password_resets_belong_to_one_tenant_even_with_matching_users`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_login_only_clears_its_own_tenants_attempts`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`laravels_own_throttle_counts_each_tenant_apart_after_identification`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`concurrent_rate_limits_allow_exactly_the_limit_for_each_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`concurrent_counters_lose_no_updates`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_counter_reports_overflow_and_wrong_types`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`remember_and_flexible_refresh_only_their_own_tenants_value`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_stale_flexible_value_is_refreshed_in_the_background_as_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`batch_reads_keep_duplicates_misses_and_order`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`an_expired_owner_cannot_release_a_reacquired_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_lock_whose_write_waited_past_its_lifetime_is_not_acquired`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`a_refresh_or_touch_within_the_same_second_still_succeeds`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`a_refresh_that_waited_past_its_lease_does_not_revive_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`a_refresh_holds_its_row_lock_until_it_writes_and_outlives_a_rollback`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`a_shared_database_cache_uses_central_tables`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`central_flush_keeps_other_prefixes_and_every_live_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`central_prune_removes_only_this_stores_expired_entries`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`an_oversized_database_batch_writes_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-database`
+- [`redis_keeps_a_long_lifetime_and_gives_a_permanent_one_no_expiry`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs): `tenant-redis`
+- [`mixed_failover_cannot_bypass_a_refused_operation`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_failover_during_an_outage_keeps_tenants_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_persistent_tenant_store_needs_a_cache_prefix`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`redis_requires_its_feature_and_known_connections`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`sqs_overflow_in_a_tenant_store_refuses_to_boot`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`strict_mode_refuses_overflow_into_a_database_store_on_the_works_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs): `rows`
+- [`a_plain_unique_job_stays_locked_after_success_or_terminal_failure`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_finite_unique_lock_allows_dispatch_only_after_expiry`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_worker_cannot_release_another_tenants_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`an_unscoped_unique_release_cannot_unlock_a_tenant_by_name`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_debounce_read_before_middleware_never_reads_central_for_a_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_strict_worker_keeps_working_but_frees_no_unique_lock_and_sees_no_signal`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_strict_chain_stops_after_a_unique_link_and_runs_it_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`a_scheduler_with_a_central_lock_store_runs_in_strict_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`an_application_store_under_a_tenant_store_name_refuses_to_boot`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`the_tenant_memory_store_keeps_tenants_apart_with_shared_tables`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs) (shared tables)
+- [`a_shared_database_cache_uses_central_tables_even_in_rows_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs) (shared tables)
 - [`the_database_cache_keeps_each_tenants_values_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_cache_key_names_the_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
-- [`a_shared_cache_store_keeps_tenants_apart_only_under_the_tenants_cache_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
-- [`a_tenant_flushing_a_shared_cache_store_clears_every_tenants_entries`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_shared_cache_store_keeps_tenants_apart_only_under_the_tenants_cache_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): Laravel's own shared stores, not a tenant store
+- [`a_tenant_flushing_a_shared_cache_store_clears_every_tenants_entries`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): Laravel's own shared stores, not a tenant store
 - [`a_tenant_flushing_the_database_cache_clears_only_its_own_entries`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_cache_store_every_tenant_shares_is_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
 - [`a_database_cache_store_is_warned_about_only_where_tenants_share_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
@@ -277,6 +343,27 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`tenants_are_closed_and_reopened_from_the_console`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/closing.rs): leaving out `--tenant` never closes every tenant
 - [`closing_tenants_isnt_offered_for_shared_tables_yet`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
 
+## Tearing tenants down
+
+- [`a_deprovisioned_tenant_loses_its_data_and_keeps_its_row`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): another tenant and central keep their data, and the completion is announced once
+- [`deprovisioning_again_returns_the_same_teardown`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs)
+- [`a_deprovisioned_tenant_cant_be_built_renamed_or_reopened`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): and a retained tenant is never pruned later
+- [`a_stale_handle_cant_tear_down_a_renamed_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs)
+- [`a_tenant_cant_be_deprovisioned_from_its_own_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): nor from a central transaction
+- [`a_teardown_that_times_out_stays_closed_and_is_retried`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): work still running holds the drop back, and nothing is dropped until it ends
+- [`prune_finishes_a_failed_teardown_without_a_due_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): `--dry-run` and `--operation`
+- [`a_pruned_tenant_announces_its_teardown_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): a new tenant given the key starts empty and open
+- [`work_queued_before_a_teardown_never_runs_as_the_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): a job, a workflow step and a workflow start
+- [`a_torn_down_tenant_cant_be_provisioned_or_adopted`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs)
+- [`check_reports_a_database_that_comes_back_after_its_teardown`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): and leaves it where it is
+- [`a_torn_down_tenant_holds_up_no_other_tenants_copies`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): a synced record's changes still reach the other tenants, nothing new is attached to it, and its attachments go with its teardown
+- [`a_teardown_drops_the_tenants_own_account_too`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): a PostgreSQL role, a schema role or a MySQL user, and only its own
+- [`a_worker_killed_right_after_claiming_leaves_a_teardown_to_resume`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): in a process of its own, resumed from another
+- [`a_worker_killed_after_the_drop_resumes_without_dropping_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs): the same teardown, one completion
+- [`a_worker_killed_while_finishing_resumes_with_one_completion`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/deprovisioning.rs)
+- [`work_waiting_for_room_as_another_process_tears_its_tenant_down_never_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): the claim is read again once the pool is free
+- [`deprovisioning_isnt_offered_for_shared_tables_yet`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+
 ## Events, commands, and checks
 
 - [`a_new_tenants_database_is_announced_once_when_its_ready`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
@@ -292,7 +379,71 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`deploy_commands_see_a_tenant_a_replica_thats_behind_doesnt_have`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs): listed, migrated, checked, put down and up, closed and reopened, and cleared away when pending
 - [`a_command_of_your_own_finds_a_tenant_a_replica_thats_behind_doesnt_have`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`a_database_built_while_a_replica_is_behind_is_still_announced`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): its listener keeps the tenant's settings, runs the tenant's jobs, and finds the tenant as the current one
-- [`putting_a_tenant_down_and_up_is_announced`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): each event carries the state the command left the tenant in
+- [`putting_a_tenant_down_and_up_is_announced`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): each listener runs as the tenant in the state the command left it in
+- [`repeating_down_does_not_announce_a_second_transition`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`two_tenants_down_at_once_announce_the_transition_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_tenant_given_a_selected_key_is_never_put_down_in_its_place`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a tenant replaced under the same key while `tenants:down` runs is left up, with nothing announced
+- [`a_database_event_inside_a_central_transaction_waits_for_the_commit`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a tenant created in the same transaction is found and seeded, and a rollback announces nothing
+- [`a_listeners_error_inside_a_central_transaction_comes_back_from_the_transaction`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`on_sqlite_a_tenants_database_is_never_created_inside_a_central_transaction`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`on_sqlite_an_unmarked_database_is_never_claimed_inside_a_central_transaction`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): an empty file in the database's place isn't claimed, so the next tenant given the rolled-back primary key finds nothing of the first one's
+- [`on_sqlite_a_tenants_own_database_can_be_migrated_inside_a_central_transaction`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_database_event_waits_for_the_central_commit_not_another_connections`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a build inside a transaction on another connection is announced when the central transaction commits
+- [`a_hand_out_rolled_back_after_another_connection_committed_leaves_no_event_behind`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_tenant_built_while_another_connection_is_selected_is_still_announced`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_tenant_built_in_a_central_transaction_while_another_tenant_is_held_is_announced`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`on_sqlite_a_signup_cannot_build_its_uncommitted_database_from_another_tenants_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): the next tenant given the rolled-back primary key finds nothing of the first's
+- [`a_kept_pool_event_cannot_enter_after_a_handout_its_context_cant_see`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): with another connection selected, or from another tenant's work
+- [`an_event_sees_a_move_made_in_the_callers_central_transaction`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_refused_build_never_creates_a_moved_tenants_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_maintenance_change_stands_when_the_callers_transaction_rolls_back`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_pool_event_made_after_an_uncommitted_handout_cannot_enter`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): another tenant's work rebuilds the tenant before the hand-out commits; the next customer gets nothing the listener wrote
+- [`claiming_an_existing_empty_database_announces_it_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`pending_clear_leaves_a_replacement_under_a_selected_key_alone`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`pending_clear_never_deletes_a_tenant_given_the_cleared_tenants_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a rename that hands the listed key to a customer mid-clear leaves the customer in place
+- [`a_failed_build_never_deletes_a_tenant_given_its_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_pending_tenant_with_a_database_name_that_isnt_valid_can_be_cleared`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): its row goes, nothing is dropped, and the pool fills again
+- [`a_kept_pool_event_is_refused_at_once_inside_a_central_transaction_of_its_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): it doesn't wait on the hand-out it's part of
+- [`a_kept_event_runs_inside_its_tenants_transaction_on_a_one_connection_pool`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): the database check takes a connection of its own
+- [`a_tenant_pulled_in_another_tenants_work_stays_claimed_when_the_callers_transaction_rolls_back`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_customer_write_registered_on_the_claiming_transaction_waits_for_its_commit`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a transaction on another connection commits first, central rolls back, and the next customer finds nothing of the first's
+- [`pending_clear_drops_the_database_even_when_a_deletion_listener_fails`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`pending_tenants_are_cleared_and_failed_builds_removed_in_strict_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/central.rs): a failed build is never handed out
+- [`pending_clear_keeps_the_database_when_the_deletion_rolls_back`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a listener's error from its own transaction rolls the deletion back, and the database stays
+- [`a_customer_write_registered_on_the_claiming_savepoint_goes_with_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): the savepoint rolls back and the transaction around it commits; the next customer finds nothing
+- [`a_pending_tenant_moved_while_a_signup_checks_it_is_not_handed_out`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_second_signup_in_the_same_work_skips_a_tenant_being_handed_out`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): it doesn't wait for the first claim's lock
+- [`a_tenant_given_another_tenants_database_since_a_transaction_began_never_reaches_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): even where MySQL's snapshot hides it from the check
+- [`a_signup_in_other_work_passes_over_a_pending_tenant_its_caller_checked`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): instead of waiting for its caller's transaction
+- [`a_tenant_built_in_a_central_transaction_while_another_tenant_is_held_on_one_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): every check reads in that transaction
+- [`a_drop_in_a_central_transaction_sees_a_tenant_given_the_database_in_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): and refuses before anything is dropped
+- [`pending_clear_says_the_database_went_when_only_a_drop_listener_fails`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`prune_never_deletes_a_successor_whose_id_differs_only_in_case`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs)
+- [`prune_drops_the_database_even_when_a_deletion_listener_fails`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/closing.rs)
+- [`a_ready_tenant_is_dropped_in_a_central_transaction_opened_in_tenant_work_on_one_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): its provisioning is checked in that transaction
+- [`a_ready_tenant_is_built_in_a_central_transaction_opened_in_tenant_work_on_one_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): its provisioning is checked in that transaction
+- [`a_kept_event_runs_inside_a_central_transaction_opened_in_tenant_work_on_one_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_ready_tenants_event_runs_in_a_central_transaction_opened_in_tenant_work_on_one_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs)
+- [`an_event_never_enters_a_tenant_its_callers_transaction_closed`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): closed by a copy detached while it was away, in the caller's transaction
+- [`a_tenant_is_never_migrated_inside_a_transaction_on_its_own_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`listeners_entering_tenants_at_once_each_reach_their_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_successor_whose_id_differs_only_in_case_is_never_put_down`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs)
+- [`a_listener_reloads_its_tenant_on_every_attempt`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a tenant deleted between a queued listener's attempts isn't run as
+- [`a_reassigned_key_never_enters_the_new_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_moved_database_is_refused_even_with_a_warm_pool`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_drop_observer_cannot_enter_after_a_rebuild`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_synchronous_created_listener_seeds_a_still_pending_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`an_unclaimed_database_event_cannot_enter_after_handout`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): even an event kept after its listener returned
+- [`a_restored_pending_build_cannot_seed_even_before_handout`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_tenant_claimed_while_its_database_migrates_is_never_seeded`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): neither the listener that runs at once nor the queued one
+- [`a_hand_out_that_rolled_back_leaves_no_event_behind`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): no listener at dispatch, at once or queued writes into the database the next customer is given
+- [`a_listener_never_receives_the_recipes_permit`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a provisioning tenant's listener can't run as it before it's ready
+- [`a_maintenance_event_runs_only_while_its_change_stands`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a restored down event is only a record, and an up event doesn't run while the tenant is down again
+- [`a_queued_drop_observer_needs_no_tenant_row`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_partial_event_identity_never_runs_centrally`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs): a queued event with its tenant's primary key taken out doesn't run
+- [`an_unknown_envelope_version_is_refused`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_finished_run_leaves_the_caller_as_it_was`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
+- [`a_text_id_that_looks_like_a_ulid_still_matches_exactly`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs)
 - [`a_tenant_named_twice_in_two_spellings_is_migrated_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`a_packages_tenant_migrations_build_each_tenant_and_never_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
 - [`a_tenant_migration_added_twice_keeps_the_application_from_starting`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
@@ -308,6 +459,47 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`attachments_made_under_another_key_are_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
 - [`a_sqlite_tenants_table_that_reuses_primary_keys_is_warned_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs): however its `INTEGER` primary key is written, whatever names its other columns have, and whatever the case of its name
 
+## `TenantReady` and job chains
+
+- [`a_handed_out_tenant_gets_one_ready_event_that_runs_as_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_hand_out_queues_its_delivery_only_once_the_claim_commits`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_rolled_back_pool_claim_publishes_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): a rolled-back transaction, and a savepoint rolled back inside one that commits
+- [`only_the_winning_sign_up_publishes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`clearing_the_pool_never_welcomes_anyone`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_finished_recipe_delivers_one_ready_event_from_its_worker`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_ready_event_that_cant_be_recorded_keeps_the_tenant_closed`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): and the record already there isn't replaced
+- [`adopting_a_tenant_announces_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_failing_listener_is_retried_apart_from_on_ready`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): after 10 seconds, then 20
+- [`a_listener_that_always_fails_waits_an_hour_at_most`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_delivery_that_outlives_its_lease_leaves_the_record_to_its_successor`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): and isn't counted as delivered
+- [`a_held_event_is_delivered_once_its_lease_runs_out`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_ready_event_runs_only_as_the_tenant_it_is_about`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): renamed, moved to another database, pending again, deleted, or down for maintenance
+- [`a_missing_lifecycle_table_names_the_migration_on_entry`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): on a warm pool, in a request that isn't a `404`, in the commands and in `tenants:check`
+- [`a_lifecycle_table_missing_a_column_is_refused_too`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`provisioning_dispatch_names_a_missing_lifecycle_table_even_with_nothing_due`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`an_application_without_lifecycle_options_needs_no_lifecycle_tables`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_ready_listener_can_start_three_jobs_in_order_on_the_central_queue`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_chain_stops_when_its_tenant_is_gone_between_links`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_failed_chain_runs_its_callback_as_the_tenant_it_was_started_for`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_chain_stops_when_another_tenant_takes_its_key_between_links`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_failed_chains_callback_never_runs_as_a_tenant_that_took_its_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`nothing_one_tenants_listener_leaves_in_its_context_reaches_the_next`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): in the sweep, in `run`, in queued listeners, and in the wakeups queued for them
+- [`a_job_whose_tenant_is_deleted_while_it_waits_for_room_never_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_job_whose_tenant_moves_while_it_waits_for_room_never_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_missing_lifecycle_table_isnt_taken_for_an_empty_pool`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`two_sweeps_at_once_deliver_an_event_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_panicking_listener_fails_its_own_delivery_and_the_sweep_goes_on`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_delivery_that_fails_after_another_took_it_over_leaves_the_outcome_to_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_delivery_whose_outcome_cant_be_recorded_is_delivered_again_with_the_same_id`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): on SQLite, where a trigger refuses the record
+- [`a_wakeup_that_cant_be_queued_leaves_the_event_to_the_sweep`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_queued_ready_listener_still_runs_after_its_record_is_pruned`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`an_on_ready_whose_tenant_is_deleted_while_it_waits_for_room_never_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs)
+- [`a_queued_ready_listener_runs_as_its_tenant_and_a_forged_one_never_runs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs)
+- [`a_pending_tenant_whose_database_another_tenant_names_is_never_handed_out`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/lifecycle.rs): even with its pool warm
+- [`a_crash_after_a_hand_out_commits_cannot_lose_its_ready_event`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): a sign-up process killed after its claim commits, before the delivery is queued
+- [`a_crash_after_a_listener_ran_delivers_the_same_event_again`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs): a sweep killed after its listener ran, with the same ID the second time
+- [`a_tenant_handed_out_on_shared_tables_is_welcomed_in_its_own_rows`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+
 ## Jobs, workflows, and synced records
 
 - [`a_job_runs_as_the_tenant_that_dispatched_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
@@ -317,6 +509,14 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`jobs_for_two_tenants_on_one_worker_each_link_to_their_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_tenants_job_waits_in_the_central_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_failed_hook_can_run_as_the_jobs_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`maintenance_releases_a_waiting_job_without_advancing_its_chain`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_released_job_cannot_resume_as_a_successor`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_repair_job_still_runs_during_maintenance`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs): and a central job that waits for maintenance runs centrally
+- [`wait_for_maintenance_behaves_like_tenant_aware_without_maintenance_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`an_exhausted_wait_fails_without_running_the_handler`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_sync_job_cannot_silently_disappear_during_maintenance`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_job_whose_tenant_goes_down_while_it_waits_for_room_waits_too`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_refused_waiting_job_is_not_warned_about_as_central`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_queue_that_would_follow_a_tenants_connection_stops_the_application`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_job_that_names_a_tenant_without_its_primary_key_doesnt_run`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
 - [`a_unique_job_keyed_with_the_tenants_cache_key_runs_for_each_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
@@ -506,10 +706,14 @@ The tests in [`tests/load.rs`](https://github.com/sitefinitysteve/tenancy-larave
 
 ## What the tests don't prove
 
-Apart from the provisioning crash tests, the tests run in one process. Some things can't be shown that way, and some are left to your application:
+Apart from the crash tests for provisioning and teardowns, which kill a worker process, the tests run in one process. Some things can't be shown that way, and some are left to your application:
 
 - **Work in another process.** `drop_database()` closes the tenant's pools, and waits for their work, in the process that calls it. A worker or server in another process that is still running the deleted tenant's work keeps its own pools until that work ends, and with `TENANCY_LOOKUP_CACHE` on it can go on finding the deleted tenant for that long. Don't give a deleted tenant's key to a new tenant until its jobs and requests have finished everywhere, and `TENANCY_LOOKUP_CACHE` has passed.
 - **A reused primary key.** Every guarantee about a later tenant given a deleted tenant's key holds for a tenant with another primary key. A new tenant given the same primary key and key as a deleted one can't be told apart from it, by the package or by anything else: a `Tenant` value kept from before acts on it, and a database the old tenant left can be handed to it without provisioning. Never give a primary key to a second tenant. See [A primary key is for good](/guide/tenants#a-primary-key-is-for-good).
 - **Leftovers you named yourself.** The package's helpers put the tenant's primary key in their names, so a new tenant with a reused key starts clean. A cache key, file path, or channel you build from the tenant's key without them is shared with the next tenant given that key.
 - **A worker's lease while the last step runs.** Laravel renews a workflow run's lease every 20 seconds while a step runs. The step that makes a tenant ready does its work on a task of its own, so that renewal isn't held up. Showing it takes a 20-second race in real time, so no test does: it was checked by hand.
+- **Exactly-once delivery.** `TenantReady` and `TenantDeprovisioned` are delivered at least once. The tests show a delivery isn't lost to a crash, and that a repeat carries the same `id()`, not that a listener runs only once.
+- **Every process stopping at once.** A teardown waits for the tenant's work in its own process, and refuses new work in every process that reads the teardown record. It can't see work already running in another process, or in a process on an earlier release that doesn't read the record.
+- **A worker paused past its lease.** A teardown or an event delivery is held for a set time. The tests show a delivery that outlives its hold leaves the outcome to the one that took over, but not every point at which a paused teardown worker could wake up.
+- **Memo keys across identification.** A tenant store can't see a `cache::memo()` hit, so a raw memo key read on both sides of identification isn't kept apart by any store. The tests cover `tenancy::cache::key` on memoized keys, not raw ones.
 - **Everything listed under [What's yours to do](/guide/isolation#what-s-yours-to-do).**

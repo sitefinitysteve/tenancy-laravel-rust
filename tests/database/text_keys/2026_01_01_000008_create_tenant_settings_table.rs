@@ -1,0 +1,1 @@
+tenancy::settings::table!();

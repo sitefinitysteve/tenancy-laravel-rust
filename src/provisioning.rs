@@ -67,7 +67,6 @@ use laravel::time::Timestamp;
 use laravel::workflow::{self, Run, RunId, Started, Step, workflow};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 
 use crate::http::TenantNotFound;
 use crate::scope;
@@ -497,40 +496,9 @@ async fn touch(record: &Record) -> Result<bool> {
     Ok(touched > 0)
 }
 
-/// Where the tenant's data is, as a digest of the isolation mode, its database's name, and the
-/// server it's on, the central one when it has none of its own. The digest leaves the server's
-/// password out, so a rotated password doesn't stop a provisioning, and the table never holds it.
+/// Where the tenant's data is: see [`Tenancy::location`].
 fn location(tenancy: &Tenancy, tenant: &Entry) -> Result<String> {
-    let database = tenancy.database(&tenant.key, tenant.database.as_deref())?;
-    let mut digest = Sha256::new();
-    digest.update(format!("{:?}", tenancy.isolation()?).as_bytes());
-    digest.update([0]);
-    digest.update(database.as_bytes());
-    digest.update([0]);
-    digest.update(without_password(tenancy.server_url(tenant)?).as_bytes());
-
-    Ok(digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect())
-}
-
-/// `url` with the password in its user information, if it has one, left out.
-fn without_password(url: &str) -> String {
-    let Some((scheme, rest)) = url.split_once("://") else {
-        return url.to_owned();
-    };
-    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let (authority, path) = rest.split_at(authority_end);
-    let Some((user_info, host)) = authority.rsplit_once('@') else {
-        return url.to_owned();
-    };
-    let user = user_info
-        .split_once(':')
-        .map_or(user_info, |(user, _)| user);
-
-    format!("{scheme}://{user}@{host}{path}")
+    tenancy.location(tenant)
 }
 
 /// The refusal for work that would run as a tenant that isn't ready. It answers a request with a
@@ -667,6 +635,28 @@ pub(crate) async fn admit(tenancy: &Tenancy, tenant: &Entry) -> Result<()> {
     }
 
     Err(not_ready(&tenant.key, "its provisioning hasn't finished"))
+}
+
+/// Whether the provisioning the table records for `tenant` now is `operation`. `false` without
+/// provisioning, or with no record.
+pub(crate) async fn is_operation(
+    tenancy: &Tenancy,
+    tenant: &Entry,
+    operation: &str,
+    ready: bool,
+) -> Result<bool> {
+    if tenancy.provisioning.is_none() {
+        return Ok(false);
+    }
+    let in_transaction = scope::central(async { db::in_transaction() }).await?;
+    let record = if in_transaction {
+        find_shared("tenant_id", &tenant.id).await?
+    } else {
+        find("tenant_id", &tenant.id).await?
+    };
+
+    Ok(record
+        .is_some_and(|record| record.id == operation && (!ready || record.state == State::Ready)))
 }
 
 /// Whether `tenant` carries the permit of a step whose provisioning was cancelled while that very
@@ -890,11 +880,23 @@ pub(crate) async fn refuse_drop(tenancy: &Tenancy, tenant: &Entry) -> Result<()>
     if tenancy.provisioning.is_none() {
         return Ok(());
     }
-    let record = match find("tenant_id", &tenant.id).await? {
-        Some(record) => Some(settle(record).await?),
-        None => None,
-    };
-    refuse_drop_of(tenant, record)
+    // In the caller's central transaction when there is one, whatever tenant or connection the
+    // caller is on, as `admit` reads: it needs no second central connection, and never waits for
+    // a lock that transaction holds itself. Inside it, read as committed now, as `admit` does.
+    Box::pin(scope::central_read(async {
+        let in_transaction = scope::central(async { db::in_transaction() }).await?;
+        let found = if in_transaction {
+            find_shared("tenant_id", &tenant.id).await?
+        } else {
+            find("tenant_id", &tenant.id).await?
+        };
+        let record = match found {
+            Some(record) => Some(settle(record).await?),
+            None => None,
+        };
+        refuse_drop_of(tenant, record)
+    }))
+    .await?
 }
 
 /// As [`refuse_drop`], inside a transaction that's about to delete the tenant: the provisioning
@@ -1057,14 +1059,31 @@ fn refuse_drop_of(tenant: &Entry, record: Option<Record>) -> Result<()> {
 /// row is deleted. A later tenant given the same primary key, as SQLite can give, starts with
 /// none.
 pub(crate) async fn forget_tenant(id: String) -> Result<()> {
-    scope::central(async {
-        db::table(TABLE)
-            .filter(col("tenant_id").eq(id.as_str()))
-            .delete()
-            .await
-            .map(drop)
-    })
-    .await
+    // In the transaction the tenant is created in, whatever tenant or connection the caller is
+    // on, so it goes with that transaction and needs no second central connection.
+    Box::pin(scope::central_read(async {
+        // Only the record kept under exactly this primary key: where MySQL ignores trailing
+        // spaces, `pad` also finds the record of `pad `, which it isn't.
+        let exact = Tenancy::resolve().await.is_tenant_id(&id);
+        db::table(TABLE).filter(exact).delete().await.map(drop)
+    }))
+    .await?
+}
+
+/// Refuses provisioning work for a tenant whose primary key is longer than the provisions table
+/// holds, or ends in a space where the central database is MySQL: the provisions table can't
+/// tell it from the tenant whose key has no space.
+fn refuse_padded(tenancy: &Tenancy, tenant: &Entry, to: &str) -> Result<()> {
+    Tenancy::refuse_long_id(tenant, to)?;
+    if tenancy.pads_away(&tenant.id) {
+        return Err(laravel::Error::msg(format!(
+            "the tenant `{}` can't {to} on MySQL: its primary key ends in a space, so the \
+             provisions table can't tell it from the tenant whose key has no space",
+            tenant.key
+        )));
+    }
+
+    Ok(())
 }
 
 /// Whether the provisioning recorded for the primary key `id` is under way: waiting for its run,
@@ -1135,7 +1154,7 @@ async fn run_info(run: &str) -> Result<Option<workflow::RunInfo>> {
 fn refuse_in_tenant(method: &str) -> Result<()> {
     // A job without `TenantAware`, and a workflow's step, carry their tenant before anything
     // binds it, and are the tenant's work all the same.
-    if scope::holds_tenant() || scope::carried()?.is_some() {
+    if scope::in_tenant_work()? {
         return Err(laravel::Error::msg(format!(
             "`{method}` runs centrally: call it from central work, such as a central request, a job \
              that isn't `TenantAware` dispatched from central work, or a command. \
@@ -1157,7 +1176,9 @@ pub(crate) async fn provision(tenant: Entry) -> Result<Provisioning> {
         return Err(not_turned_on("provision_with::<..>", "tenant.provision()"));
     };
     tenancy.refuse_reserved(&tenant.key)?;
+    refuse_padded(&tenancy, &tenant, "be provisioned")?;
     let location = location(&tenancy, &tenant)?;
+    crate::lifecycle::refuse_retired(&tenancy, &tenant, "be provisioned").await?;
 
     let locked_by_id = tenancy.catalog.locked_by_id.clone();
     // In a transaction of its own, a savepoint inside the caller's, so a failure never leaves a
@@ -1188,6 +1209,9 @@ pub(crate) async fn provision(tenant: Entry) -> Result<Provisioning> {
                     tenant.key
                 )));
             }
+            // Checked again under the lock a teardown's claim takes too: whichever comes second
+            // finds what the first did.
+            crate::lifecycle::refuse_retired_locked(&tenancy, &locked, "be provisioned").await?;
             // A second provisioning of the tenant leaves the first alone.
             let now = now();
             db::table(TABLE)
@@ -2250,6 +2274,8 @@ async fn open_tenant(
                     tenant.key
                 )));
             }
+            // The primary key as the row has it, which a ULID's case may differ from.
+            let persisted = locked.map_or_else(|| tenant.id.clone(), |locked| locked.id);
             let Some(record) = find_locked("id", opening.operation()).await? else {
                 return Ok(Outcome::Changed);
             };
@@ -2268,7 +2294,7 @@ async fn open_tenant(
             let now = now();
             let written = match opening {
                 Opening::Publish { operation, run } => {
-                    db::table(TABLE)
+                    let written = db::table(TABLE)
                         .filter(col("id").eq(operation))
                         .filter(col("run_id").eq(run))
                         .filter(col("state").eq(State::Building.as_str()))
@@ -2278,7 +2304,23 @@ async fn open_tenant(
                             dispatched_at: now,
                             updated_at: now,
                         })
-                        .await?
+                        .await?;
+                    // Recorded in the transaction that makes the tenant ready, so the two commit
+                    // or roll back together. Only the run that made it ready records it: a
+                    // replay, or a tenant ready already, writes nothing above.
+                    if written > 0 {
+                        crate::lifecycle::record(&crate::lifecycle::Fact {
+                            kind: crate::lifecycle::Kind::Ready,
+                            operation: operation.to_owned(),
+                            tenant_id: persisted.clone(),
+                            tenant_key: tenant.key.clone(),
+                            location: checked.clone(),
+                            source: crate::lifecycle::Source::Recipe,
+                        })
+                        .await?;
+                    }
+
+                    written
                 }
                 Opening::Relocate { operation, from } => {
                     db::table(TABLE)
@@ -2336,6 +2378,9 @@ impl NotifyReady {
 }
 
 async fn notify(operation: &str) -> Result<()> {
+    // The tenant's `TenantReady` event is delivered first, whatever happens to `on_ready`: the
+    // two are retried apart, so neither one's failure holds the other up.
+    crate::lifecycle::wake(crate::lifecycle::Kind::Ready, operation.to_owned()).await;
     let tenancy = Tenancy::resolve().await;
     let Some(recipe) = tenancy.provisioning else {
         return Err(not_turned_on("provision_with::<..>", "provisioning"));
@@ -2381,6 +2426,26 @@ async fn notify(operation: &str) -> Result<()> {
                 operation: record.id.clone(),
             });
             let bound = tenancy.bound(&tenant).await?;
+            // Read again once bound: binding can wait for a free pool, and meanwhile the tenant
+            // may have been deleted, moved or renamed, or its provisioning forgotten.
+            let Some(latest) = (tenancy.catalog.fresh_by_id)(record.tenant_id.clone())
+                .await?
+                .filter(|latest| scope::same_id(&record.tenant_id, &latest.id, latest.ulid))
+            else {
+                // Deleted since, as above.
+                return Ok(());
+            };
+            if latest.key != tenant.key
+                || latest.database != tenant.database
+                || latest.server != tenant.server
+            {
+                return Err(laravel::Error::msg(format!(
+                    "the tenant `{}` changed while its `on_ready` waited to start, so it will be \
+                     tried again as the tenant is now",
+                    tenant.key
+                )));
+            }
+            Box::pin(scope::central_read(admit(&tenancy, &tenant))).await??;
             // The tenant's key now, which a rename since it was set up may have changed, and
             // which may have been given to another tenant since.
             let provisioned = Provisioned {
@@ -2477,6 +2542,8 @@ pub(crate) async fn adopt(tenancy: &Tenancy, tenant: &Entry) -> Result<bool> {
     // From the writer: a replica that's behind could still have the tenant at a database it has
     // since moved from, built and checked there, while the one it has now isn't.
     let tenant = &written(tenancy, tenant).await?;
+    refuse_padded(tenancy, tenant, "be adopted")?;
+    crate::lifecycle::refuse_retired(tenancy, tenant, "be adopted").await?;
     // A ready tenant whose database moved since is checked where it is now, and its
     // provisioning moved with it. Any other tenant that has a provisioning is left to it, and so
     // is one with a provisioning left under its primary key by another tenant: that one was set
@@ -2630,6 +2697,7 @@ async fn record_adopted(tenancy: &Tenancy, tenant: &Entry) -> Result<Option<Stri
                     tenant.key
                 )));
             }
+            crate::lifecycle::refuse_retired_locked(tenancy, tenant, "be adopted").await?;
             insert_adopted(&id, tenant, &location, now).await
         })
         .await

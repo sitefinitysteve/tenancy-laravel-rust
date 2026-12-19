@@ -5,9 +5,10 @@
 pub mod sweep;
 
 use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use laravel::Application;
-use laravel::auth::{Auth, Authenticatable, RememberToken};
+use laravel::auth::{Auth, Authenticatable, Passwords, RememberToken};
 use laravel::foundation::ApplicationBuilder;
 use laravel::hash::PasswordHash;
 use laravel::http::{JsonStream, Next, Request, Response, Streamed, middleware};
@@ -42,11 +43,32 @@ pub struct Tenant {
     pub domains: HasMany<Domain>,
 }
 
+/// How many changes to a tenant whose key starts `racing-` have reached its `updating` hook.
+static RACING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Waits, for up to two seconds, until a second change to a `racing-` tenant reaches the hook,
+/// so two changes made at once have both read the tenant before either writes, unless something
+/// keeps the second from reading it until the first is done.
+async fn race() {
+    use std::sync::atomic::Ordering;
+
+    RACING.fetch_add(1, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    while RACING.load(Ordering::SeqCst) < 2 && started.elapsed() < std::time::Duration::from_secs(2)
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+}
+
 /// A new key starting `refused-` is refused, one starting `undone-` is put back (and one starting
 /// `undone-reviewed-` also names the tenant `Reviewed`), and one starting `hooked-` gets `-final`
-/// added, so tests can see how a rename treats the model's own hook.
+/// added, so tests can see how a rename treats the model's own hook. A change to a tenant whose
+/// key starts `racing-` waits for another, so tests can make two at once.
 impl Hooks for Tenant {
     async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
+        if self.slug.starts_with("racing-") {
+            race().await;
+        }
         if !changes.has(Tenant::slug) {
             return Ok(());
         }
@@ -100,6 +122,51 @@ pub fn hold_next_lookup() -> (
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((reached, released));
 
     (waiting, release)
+}
+
+type ClaimWork = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
+
+/// Work to start once the pending tenant with the slug is claimed, by slug.
+static AFTER_CLAIM: Mutex<std::collections::BTreeMap<String, ClaimWork>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Starts `work` the next time the pending tenant with the slug is claimed, then gives it 300
+/// milliseconds before the claim goes on, as a busy server might. `work` runs centrally, in the
+/// context this is called from but outside any transaction the claim is in, on a connection of its
+/// own. Its result comes back on the receiver.
+pub fn after_claiming<F>(slug: &str, work: F) -> tokio::sync::oneshot::Receiver<laravel::Result<()>>
+where
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
+    let (done, result) = tokio::sync::oneshot::channel();
+    let context = laravel::context::Context::current().expect("a context");
+    let work: ClaimWork = Box::pin(context.scope(async move {
+        let _ = done.send(tenancy::central(work).await);
+    }));
+    AFTER_CLAIM
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(slug.to_owned(), work);
+
+    result
+}
+
+type ListingWork = std::pin::Pin<Box<dyn std::future::Future<Output = laravel::Result<()>> + Send>>;
+
+/// Work to run once the pending tenant with the slug is listed, by slug.
+static AFTER_LISTING: Mutex<std::collections::BTreeMap<String, ListingWork>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+/// Runs `work` the next time the pending tenant with the slug is listed as pending, right after
+/// the list is read and before anything claims it, where the list is read.
+pub fn after_listing<F>(slug: &str, work: F)
+where
+    F: std::future::Future<Output = laravel::Result<()>> + Send + 'static,
+{
+    AFTER_LISTING
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(slug.to_owned(), Box::pin(work));
 }
 
 /// Where the tenant named `remote` keeps its database: another directory, or the test server.
@@ -189,16 +256,37 @@ impl HasPending for Tenant {
             .name("Claimed")
             .await?;
         self.name = "Claimed".to_owned();
+        // A test can run work of its own here, after the claim and before it can commit.
+        let after = AFTER_CLAIM
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&self.slug);
+        if let Some(work) = after {
+            tokio::spawn(work);
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        }
 
         Ok(claimed == 1)
     }
 
     async fn only_pending() -> laravel::Result<Vec<Self>> {
-        Tenant::query()
+        let pending = Tenant::query()
             .filter(Tenant::name.eq("Pending"))
             .use_write_connection()
             .get()
-            .await
+            .await?;
+        // A test can change a listed tenant here, after it's read and before it's claimed.
+        for tenant in &pending {
+            let after = AFTER_LISTING
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(&tenant.slug);
+            if let Some(work) = after {
+                work.await?;
+            }
+        }
+
+        Ok(pending)
     }
 
     async fn create_pending() -> laravel::Result<Self> {
@@ -428,6 +516,19 @@ pub fn create_from(builder: ApplicationBuilder) -> Application {
             "DATABASE_URL",
             format!("{}/{name}", server.trim_end_matches('/')),
         )
+        .create()
+}
+
+/// As [`create`], with the central connection at `url`, for tests that open one database twice.
+pub fn create_from_url(url: String) -> Application {
+    configure().with_env("DATABASE_URL", url).create()
+}
+
+/// As [`create_from_url`], with writes going to `write`.
+pub fn create_from_urls(url: String, write: String) -> Application {
+    configure()
+        .with_env("DATABASE_URL", url)
+        .with_env("DB_WRITE_URL", write)
         .create()
 }
 
@@ -674,6 +775,62 @@ fn routes(route: &mut Router) {
                 auth.login(&user).await?;
 
                 Ok(user.email)
+            },
+        );
+        // Laravel's throttled login, as a login page uses it: three attempts a minute for each
+        // email and client.
+        route.get(
+            "/login/attempt/{email}/{password}",
+            async |Params((email, password)): Params<(String, String)>,
+                   auth: Auth<User>|
+                   -> laravel::Result<String> {
+                let password = laravel::hash::Password::from(password);
+                let user = auth
+                    .attempt(&email, &password)
+                    .throttle(laravel::rate_limit::Limit::per_minute(3))
+                    .await?;
+
+                Ok(user.name)
+            },
+        );
+        // Laravel's password resets, as an application's pages use them, with the token handed
+        // back in the response instead of emailed.
+        route.get(
+            "/password/forgot/{email}",
+            async |Params(email): Params<String>,
+                   passwords: Passwords<User>|
+                   -> laravel::Result<String> {
+                let sent = Arc::new(Mutex::new(String::new()));
+                let slot = Arc::clone(&sent);
+                passwords
+                    .send_reset_link_with(&email, async move |_, token| {
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = token;
+                        Ok(())
+                    })
+                    .await?;
+
+                Ok(sent.lock().unwrap_or_else(PoisonError::into_inner).clone())
+            },
+        );
+        route.get(
+            "/password/valid/{email}/{token}",
+            async |Params((email, token)): Params<(String, String)>,
+                   passwords: Passwords<User>|
+                   -> laravel::Result<String> {
+                Ok(passwords
+                    .validate(&email, &token)
+                    .await?
+                    .map_or_else(|| "invalid".to_owned(), |user| user.name))
+            },
+        );
+        route.get(
+            "/password/reset/{email}/{token}",
+            async |Params((email, token)): Params<(String, String)>,
+                   passwords: Passwords<User>|
+                   -> laravel::Result<String> {
+                let password = laravel::hash::Password::from("a new secret");
+
+                Ok(passwords.reset(&email, &token, &password).await?.name)
             },
         );
         route.get("/me", async |auth: Auth<User>| -> laravel::Result<String> {

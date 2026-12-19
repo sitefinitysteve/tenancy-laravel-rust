@@ -36,6 +36,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo clippy --all-targets --features redis -- -D warnings
 
   sqlite:
     name: Tests (SQLite, Laravel Rust ${{ matrix.laravel }})
@@ -54,6 +55,10 @@ jobs:
         if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
+      - name: The cache tests on tenant-database
+        run: cargo test --test cache
+        env:
+          TENANCY_TEST_CACHE: tenant-database
 
   postgres:
     name: Tests (PostgreSQL, ${{ matrix.isolation }}, Laravel Rust ${{ matrix.laravel }})
@@ -84,6 +89,10 @@ jobs:
         if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
+      - name: The cache tests on tenant-database
+        run: cargo test --test cache
+        env:
+          TENANCY_TEST_CACHE: tenant-database
 
   rows:
     name: Tests (PostgreSQL, shared tables, Laravel Rust ${{ matrix.laravel }})
@@ -143,3 +152,38 @@ jobs:
         if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test
+      - name: The cache tests on tenant-database
+        run: cargo test --test cache
+        env:
+          TENANCY_TEST_CACHE: tenant-database
+
+  redis:
+    name: Tests (Redis cache store, Laravel Rust ${{ matrix.laravel }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        laravel: ['0.4.0', 'latest']
+    services:
+      redis:
+        image: redis:8
+        ports: ['6379:6379']
+        options: >-
+          --health-cmd "redis-cli ping" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      TENANCY_TEST_CACHE: tenant-redis
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: laravel-${{ matrix.laravel }}-redis
+      - name: Use Laravel Rust ${{ matrix.laravel }}
+        if: matrix.laravel != 'latest'
+        run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
+      # Values and locks on the `redis` cache store's two connections.
+      - run: cargo test --features redis
+      - name: The cache tests with values and locks on one connection
+        run: cargo test --features redis --test cache
+        env:
+          REDIS_CACHE_LOCK_CONNECTION: cache

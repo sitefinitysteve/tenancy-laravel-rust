@@ -14,7 +14,9 @@ From the repository root:
 cargo test
 ```
 
-These tests use SQLite files in temporary directories, so you don't need a database server. To run them against PostgreSQL or MySQL, set `TENANCY_TEST_SERVER` to a server URL with no database name. Each test creates and cleans up its own databases there:
+`tests/docs.rs` checks the docs too: every test `docs/guide/proof.md` names must exist, and the README's comparison table must match `docs/guide/feature-parity.md` row for row, with only the links' root changed.
+
+The tests use SQLite files in temporary directories, so you don't need a database server. To run them against PostgreSQL or MySQL, set `TENANCY_TEST_SERVER` to a server URL with no database name. Each test creates and cleans up its own databases there:
 
 ```shell
 TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 cargo test
@@ -29,4 +31,11 @@ The shared-table tests in `tests/rows.rs` only run when `TENANCY_TEST_ROWS_SERVE
 TENANCY_TEST_ROWS_SERVER=postgres://app:password@127.0.0.1:5432 cargo test --test rows
 ```
 
-Run `cargo clippy --all-targets` and `cargo fmt` before you open a pull request.
+The cache tests in `tests/cache.rs` run on `tenant-memory` by default. Set `TENANCY_TEST_CACHE` to run them on another tenant store. `tenant-redis` needs the `redis` feature and Redis on `127.0.0.1:6379`, and its tests use keys of their own, so a Redis you share with other projects is fine:
+
+```shell
+TENANCY_TEST_CACHE=tenant-database cargo test --test cache
+TENANCY_TEST_CACHE=tenant-redis cargo test --features redis --test cache
+```
+
+Run `cargo clippy --all-targets`, `cargo clippy --all-targets --features redis` and `cargo fmt` before you open a pull request.

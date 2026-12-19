@@ -411,6 +411,19 @@ where
         }
     }
 
+    // Announced once the session is signed in. A listener's error is reported, since the
+    // sign-in it would be told about is done, and the response goes out the same.
+    if let Some(tenant) = scope::current() {
+        crate::events::signed_in(
+            tenant.key.clone(),
+            tenant.id.clone(),
+            // The id as the user model writes it, not as the token spelled it.
+            crate::framework::key_text(&user),
+            impersonation.impersonator_id.clone(),
+        )
+        .await;
+    }
+
     let mut response = impersonation.redirect().into_response();
     let headers = response.headers_mut();
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));

@@ -313,6 +313,9 @@ impl Tenancy {
     /// Returns an error for a database that belongs to another tenant.
     pub(crate) async fn adopt(&self, tenant: &Entry) -> Result<bool> {
         self.prepare().await?;
+        // A torn-down tenant's database is never marked as its own: its teardown drops only a
+        // marked one, and refused this one.
+        crate::lifecycle::refuse_retired(self, tenant, "have its database adopted").await?;
         if self.isolation()? == Isolation::Rows {
             return Ok(false);
         }

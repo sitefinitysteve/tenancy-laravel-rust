@@ -39,6 +39,107 @@ pub struct Tenant {
 
 impl Tenantable for Tenant {}
 
+/// A tenant named `Down` is down for maintenance.
+impl tenancy::MaintenanceMode for Tenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.name == "Down"
+    }
+
+    async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+        laravel::model::update!(self { name: "Down" }).await
+    }
+
+    async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+        let slug = self.slug.clone();
+        laravel::model::update!(self { name: slug }).await
+    }
+}
+
+/// A tenant named `Pending` waits in the pool for a sign-up.
+impl tenancy::HasPending for Tenant {
+    fn is_pending(&self) -> bool {
+        self.name == "Pending"
+    }
+
+    async fn claim_pending(&mut self) -> laravel::Result<bool> {
+        let claimed = Tenant::query()
+            .filter(Tenant::id.eq(self.id))
+            .filter(Tenant::name.eq("Pending"))
+            .update()
+            .name("Claimed")
+            .await?;
+        self.name = "Claimed".to_owned();
+
+        Ok(claimed == 1)
+    }
+
+    async fn only_pending() -> laravel::Result<Vec<Self>> {
+        Tenant::query()
+            .filter(Tenant::name.eq("Pending"))
+            .use_write_connection()
+            .get()
+            .await
+    }
+
+    async fn create_pending() -> laravel::Result<Self> {
+        static PENDING: AtomicU32 = AtomicU32::new(0);
+        let slug = format!("pending-{}", PENDING.fetch_add(1, Ordering::Relaxed));
+
+        create!(Tenant {
+            slug: slug,
+            name: "Pending"
+        })
+        .await
+    }
+}
+
+/// Writes a project as each tenant handed out from the pool, from its ready event.
+async fn welcome(
+    event: laravel::event::Event<tenancy::events::TenantReady>,
+) -> laravel::Result<()> {
+    event
+        .run(async { create!(Project { name: "Welcomed" }).await.map(drop) })
+        .await
+}
+
+#[laravel::test]
+async fn a_tenant_handed_out_on_shared_tables_is_welcomed_in_its_own_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure_providing(
+        &server,
+        "sync",
+        rows_migrations(),
+        TenancyServiceProvider::<Tenant>::new().pending_tenants(),
+    )
+    .with_events(|events, _| {
+        events.listen(welcome);
+    })
+    .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let globex = tenant("globex").await?;
+        app.command("tenants:pending-create --count 1")
+            .await
+            .assert_successful();
+
+        let given = <Tenant as tenancy::TenantOperations>::pull_pending()
+            .await?
+            .expect("the pending tenant");
+        app.command("tenants:dispatch-events")
+            .await
+            .assert_successful();
+
+        assert_eq!(given.run(names()).await?, ["Welcomed"]);
+        assert!(globex.run(names()).await?.is_empty());
+
+        Ok(())
+    })
+    .await
+}
+
 /// A model with no `tenant_id` field: PostgreSQL fills the column in, and filters by it.
 #[model]
 pub struct Project {
@@ -679,6 +780,33 @@ async fn closing_tenants_isnt_offered_for_shared_tables_yet() -> laravel::Result
     Ok(())
 }
 
+#[laravel::test]
+async fn deprovisioning_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    // A teardown here would close a tenant whose rows stay in the shared tables.
+    let app = configure_providing(
+        &server,
+        "sync",
+        laravel::db::Migrations::default(),
+        TenancyServiceProvider::<Tenant>::new().deprovisioning(),
+    )
+    .create();
+
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("deprovisioning")
+            && format!("{error:#}").contains("`TENANCY_ISOLATION=rows`"),
+        "{error:#}"
+    );
+
+    Ok(())
+}
+
 /// A recipe for the refusal below. The application never boots, so it never runs.
 struct Onboard;
 
@@ -886,6 +1014,89 @@ async fn the_database_cache_store_is_warned_about_with_shared_tables() -> larave
 }
 
 #[laravel::test]
+async fn the_tenant_memory_store_keeps_tenants_apart_with_shared_tables() -> laravel::Result<()> {
+    use laravel::cache;
+    use std::time::Duration;
+
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync")
+        .with_env("CACHE_STORE", "tenant-memory")
+        .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let hour = Duration::from_secs(3600);
+        let write = |owner: &'static str| async move {
+            cache::put("report", owner, hour).await?;
+            cache::lock("import", 1.hours())?.acquire().await
+        };
+        // Each takes its own lock of the same name.
+        assert!(acme.run(write("acme")).await?);
+        assert!(globex.run(write("globex")).await?);
+        assert!(tenancy::central(write("central")).await?);
+
+        let report = || cache::get::<String>("report");
+        assert_eq!(acme.run(report()).await?.as_deref(), Some("acme"));
+        assert_eq!(globex.run(report()).await?.as_deref(), Some("globex"));
+        assert_eq!(
+            tenancy::central(report()).await?.as_deref(),
+            Some("central")
+        );
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_shared_database_cache_uses_central_tables_even_in_rows_mode() -> laravel::Result<()> {
+    use laravel::cache;
+    use std::time::Duration;
+
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync")
+        .with_env("CACHE_STORE", "tenant-database")
+        .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        let hour = Duration::from_secs(3600);
+        acme.run(cache::put("report", "acme's", hour)).await?;
+        globex.run(cache::put("report", "globex's", hour)).await?;
+        tenancy::central(cache::put("report", "central's", hour)).await?;
+
+        let report = || cache::get::<String>("report");
+        assert_eq!(acme.run(report()).await?.as_deref(), Some("acme's"));
+        assert_eq!(globex.run(report()).await?.as_deref(), Some("globex's"));
+        assert_eq!(
+            tenancy::central(report()).await?.as_deref(),
+            Some("central's")
+        );
+        // All three are rows of the one central table, each under its owner's name.
+        let keys: Vec<String> =
+            tenancy::central(async { db::table("cache").pluck("key").await }).await?;
+        assert_eq!(keys.len(), 3, "{keys:?}");
+        for owner in [
+            format!("tenant:acme:{}:", acme.id),
+            format!("tenant:globex:{}:", globex.id),
+        ] {
+            assert!(keys.iter().any(|key| key.contains(&owner)), "{keys:?}");
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn requiring_migrations_is_refused_with_shared_tables() -> laravel::Result<()> {
     let Some(server) = server() else {
         return Ok(());
@@ -911,6 +1122,105 @@ async fn requiring_migrations_is_refused_with_shared_tables() -> laravel::Result
         );
         // Without the option, the check passes as before.
         app.command("tenants:check").await.assert_successful();
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn strict_mode_refuses_overflow_into_a_database_store_on_the_works_connection()
+-> laravel::Result<()> {
+    use laravel::config::cache::DatabaseStore;
+    use laravel::config::queue::{SqsOverflow, SqsQueue};
+
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let overflow_into = |store: &'static str| {
+        move |config: &mut laravel::config::Config, _: &laravel::config::Env| {
+            let central = config.database.default.clone();
+            config.cache.add_store(
+                "payloads",
+                DatabaseStore::new()
+                    .connection(central)
+                    .table("queue_payloads")
+                    .lock_table("queue_payload_locks"),
+            );
+            config.queue.add_connection(
+                "sqs",
+                SqsQueue::new().overflow(SqsOverflow::new().store(store)),
+            );
+        }
+    };
+
+    // With shared tables, the work's own connection is the central one, until strict mode makes
+    // the worker's unscoped reads go nowhere.
+    let app = configure(&server, "sync")
+        .with_config(overflow_into("database"))
+        .create();
+    app.boot().await?;
+
+    let app = configure(&server, "sync")
+        .with_env("TENANCY_STRICT", "true")
+        .with_config(overflow_into("database"))
+        .create();
+    let error = app
+        .boot()
+        .await
+        .expect_err("the application refuses to boot");
+    assert!(
+        format!("{error:#}").contains("the work's own connection"),
+        "{error:#}"
+    );
+
+    // A store on the central connection by name works in strict mode too.
+    let app = configure(&server, "sync")
+        .with_env("TENANCY_STRICT", "true")
+        .with_config(overflow_into("payloads"))
+        .create();
+    app.boot().await?;
+
+    Ok(())
+}
+
+/// Records, in the tenant's own rows, that the maintenance listener ran as it.
+async fn repair_while_down(
+    event: laravel::event::Event<tenancy::events::MaintenanceModeEnabled>,
+) -> laravel::Result<()> {
+    event
+        .run(async { create!(Project { name: "Repaired" }).await.map(drop) })
+        .await
+}
+
+#[laravel::test]
+async fn a_maintenance_listener_runs_as_its_tenant_on_shared_tables() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure_providing(
+        &server,
+        "sync",
+        rows_migrations(),
+        TenancyServiceProvider::<Tenant>::new().maintenance_mode(),
+    )
+    .with_events(|events, _| {
+        events.listen(repair_while_down);
+    })
+    .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        app.command("tenants:down --tenant acme")
+            .await
+            .assert_successful();
+
+        // Written while acme is down, into acme's rows and no one else's.
+        assert_eq!(acme.run(names()).await?, ["Repaired"]);
+        assert!(globex.run(names()).await?.is_empty());
 
         Ok(())
     })

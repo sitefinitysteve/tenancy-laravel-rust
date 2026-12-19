@@ -1038,3 +1038,193 @@ async fn only_a_tenants_own_users_can_be_impersonated(app: Application) -> larav
 
     Ok(())
 }
+
+/// The impersonation sign-ins listeners were told about, as
+/// `tenant-key:tenant-id:user:impersonator:tenant-the-listener-ran-as`.
+static SIGNED_IN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+fn signed_in_at(key: &str) -> Vec<String> {
+    SIGNED_IN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .iter()
+        .filter(|line| line.split(':').next() == Some(key))
+        .cloned()
+        .collect()
+}
+
+/// Records each sign-in, and fails for the tenant `sign-in-failing` once it has.
+async fn record_sign_in(
+    event: laravel::event::Event<tenancy::events::ImpersonationSignedIn>,
+) -> laravel::Result<()> {
+    SIGNED_IN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .push(format!(
+            "{}:{}:{}:{:?}:{:?}",
+            event.tenant_key(),
+            event.tenant_id(),
+            event.user_id(),
+            event.impersonator_id(),
+            tenancy::key()
+        ));
+    if event.tenant_key() == "sign-in-failing" {
+        return Err(laravel::Error::msg("the audit log is down"));
+    }
+
+    Ok(())
+}
+
+fn recording_sign_ins() -> Application {
+    common::create_from(common::configure().with_events(|events, _| {
+        events.listen(record_sign_in);
+    }))
+}
+
+#[laravel::test(app = recording_sign_ins)]
+async fn only_a_successful_impersonation_sign_in_announces_the_two_parties(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("sign-in-acme").await?;
+    let globex = tenant("sign-in-globex").await?;
+    alice_at(&acme).await?;
+    alice_at(&globex).await?;
+
+    // Making a token, redeeming one without signing in, a token for a user who isn't there,
+    // and a token taken to another tenant announce nothing.
+    let url = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard").await?;
+    let token = path_of(&url)
+        .rsplit('/')
+        .next()
+        .expect("a token")
+        .to_owned();
+    app.get(format!("/impersonate/{token}"))
+        .for_tenant(&acme)
+        .await
+        .assert_ok();
+    let missing = tenancy::impersonation::url::<common::User>(&acme, 99, "/dashboard").await?;
+    app.get(path_of(&missing))
+        .for_tenant(&acme)
+        .await
+        .assert_forbidden();
+    let stolen = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard").await?;
+    let stolen = stolen.replace("sign-in-acme", "sign-in-globex");
+    app.get(path_of(&stolen))
+        .for_tenant(&globex)
+        .await
+        .assert_forbidden();
+    assert!(signed_in_at("sign-in-acme").is_empty());
+    assert!(signed_in_at("sign-in-globex").is_empty());
+
+    let url = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await?;
+    app.get(path_of(&url))
+        .for_tenant(&acme)
+        .await
+        .assert_redirect_to("/dashboard");
+
+    // Once, centrally, naming the tenant, the user, and who's impersonating them.
+    assert_eq!(
+        signed_in_at("sign-in-acme"),
+        [format!("sign-in-acme:{}:1:Some(\"7\"):None", acme.id)]
+    );
+    assert!(signed_in_at("sign-in-globex").is_empty());
+
+    Ok(())
+}
+
+#[laravel::test(app = recording_sign_ins)]
+async fn a_sign_in_event_names_the_user_as_the_user_model_does(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("sign-in-spelled").await?;
+    alice_at(&acme).await?;
+
+    // An id with space around it, as a form field may carry it, finds the user whose id is 1,
+    // so the event names them as 1, the way the rest of the application knows them.
+    let url = tenancy::impersonation::url::<common::User>(&acme, " 1", "/dashboard").await?;
+    app.get(path_of(&url))
+        .for_tenant(&acme)
+        .await
+        .assert_redirect_to("/dashboard");
+
+    assert_eq!(
+        signed_in_at("sign-in-spelled"),
+        [format!("sign-in-spelled:{}:1:None:None", acme.id)]
+    );
+
+    Ok(())
+}
+
+#[laravel::test(app = recording_sign_ins)]
+async fn a_failed_observer_preserves_the_signed_in_session_and_headers(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let failing = tenant("sign-in-failing").await?;
+    alice_at(&failing).await?;
+
+    let url = tenancy::impersonation::url::<common::User>(&failing, 1, "/dashboard").await?;
+    let signed_in = app.get(path_of(&url)).for_tenant(&failing).await;
+
+    signed_in.assert_redirect_to("/dashboard");
+    assert_eq!(signed_in.header("cache-control"), Some("no-store"));
+    assert_eq!(signed_in.header("referrer-policy"), Some("no-referrer"));
+    app.get("/me")
+        .with_cookies_from(&signed_in)
+        .for_tenant(&failing)
+        .await
+        .assert_see("alice@acme.test");
+    assert_eq!(signed_in_at("sign-in-failing").len(), 1);
+
+    Ok(())
+}
+
+#[laravel::event::listener(queued)]
+async fn audit_sign_in(_: laravel::event::Event<tenancy::events::ImpersonationSignedIn>) {}
+
+#[laravel::test]
+async fn a_queued_sign_in_record_holds_only_who_signed_in_as_whom() -> laravel::Result<()> {
+    let app = common::create_from(
+        common::configure()
+            .with_envs([("QUEUE_CONNECTION", "database")])
+            .with_events(|events, _| {
+                events.listen(audit_sign_in);
+            }),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("sign-in-queued").await?;
+        alice_at(&acme).await?;
+
+        let url = tenancy::impersonation::url::<common::User>(&acme, 1, "/dashboard")
+            .impersonator(7)
+            .await?;
+        let token = path_of(&url).rsplit('/').next().expect("a token").to_owned();
+        let signed_in = app.get(path_of(&url)).for_tenant(&acme).await;
+        signed_in.assert_redirect_to("/dashboard");
+
+        let payloads = tenancy::central(async {
+            laravel::db::table("jobs").pluck::<String>("payload").await
+        })
+        .await?;
+        let [payload] = payloads.try_into().expect("one queued listener");
+        assert!(
+            payload.contains(&format!(
+                r#""signed_in":{{"version":"1","tenant_key":"sign-in-queued","tenant_id":"{}","user_id":"1","impersonator_id":"7"}}"#,
+                acme.id
+            )),
+            "{payload}"
+        );
+        // Neither the token, where it sends them, nor anything of the session.
+        assert!(!payload.contains(&token), "{payload}");
+        assert!(!payload.contains("/dashboard"), "{payload}");
+        assert!(!payload.contains("alice"), "{payload}");
+
+        Ok(())
+    })
+    .await
+}

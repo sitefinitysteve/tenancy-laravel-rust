@@ -38,7 +38,8 @@ pub struct Tenants {
 
 impl Tenants {
     /// The tenants named with `--tenant`, or every tenant, less the ones named with
-    /// `--skip-tenant`.
+    /// `--skip-tenant`. Every tenant leaves out those that have been torn down; one named with
+    /// `--tenant` is kept.
     ///
     /// # Errors
     ///
@@ -75,6 +76,12 @@ impl Tenants {
     /// The tenants to run for, as the package's commands use them, read from the central
     /// database's writer: a deploy step must see a tenant saved a moment ago, which a replica
     /// that's behind would leave out.
+    /// Whether the run is for every tenant, as when no `--tenant` is given, less any skipped,
+    /// and whether `key` is one of those skipped.
+    pub(crate) fn every_but(&self, key: &str) -> bool {
+        self.keys.is_empty() && !self.skipped.iter().any(|skipped| skipped == key)
+    }
+
     pub(crate) async fn entries(&self, tenancy: &Tenancy) -> Result<Vec<Entry>> {
         // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant
         // it meant to protect in the run, which for `tenants:migrate-fresh` drops its database.
@@ -103,6 +110,17 @@ impl Tenants {
         let mut tenants: Vec<Entry> = Vec::new();
         if self.keys.is_empty() {
             tenants = (tenancy.catalog.all)().await?;
+            // A torn-down tenant's row may be kept, but it's closed for good: a run for every
+            // tenant leaves it out, as it has nothing to migrate or run. One named with
+            // `--tenant` is kept, and refused where it would run.
+            if crate::lifecycle::turned_on(tenancy) {
+                let closed = crate::lifecycle::closed_ids().await?;
+                tenants.retain(|tenant| {
+                    !closed.iter().any(|closed| {
+                        crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid)
+                    })
+                });
+            }
         }
         for key in &self.keys {
             if tenants.iter().any(|tenant| tenant.key == *key) {
