@@ -1256,7 +1256,7 @@ impl Tenancy {
             .get(key.as_str())
             .is_none_or(|open| open.place != place || open.id != tenant.id)
         {
-            let config = self.connection_config(tenant)?;
+            let config = self.pool_config(tenant, &place.0)?;
             // The same tenant under the key it had before, as after a pending tenant is claimed
             // and renamed, keeps the pool that already reaches its database. In a test that uses
             // `refresh_database`, each pool is one transaction that never commits, so a new pool
@@ -1727,31 +1727,23 @@ impl Tenancy {
             .retain(|checked| !checked.starts_with(&prefix));
     }
 
-    /// Closes the tenant's pool and waits, up to `TENANCY_DROP_WAIT`, for the work still using
-    /// its connections to finish, as before its database is dropped. No new work starts on the
-    /// pool meanwhile: its name is never used again.
+    /// Closes the pool and waits up to `TENANCY_DROP_WAIT` for work still bound to it, even
+    /// between queries. No new work starts on the pool. Its name is never used again.
     ///
     /// # Errors
     ///
     /// Returns an error when work is still using the pool once the wait is over.
     pub(crate) async fn release(&self, key: &str) -> Result<()> {
-        let leases = matches!(self.isolation()?, Isolation::Rows | Isolation::Schema);
-
-        self.release_waiting(key, None, leases).await
+        self.release_waiting(key, None).await
     }
 
-    /// As [`release`](Self::release), and waits for every piece of work bound to the tenant to
-    /// end, whatever the isolation: a teardown drops nothing while this process still runs as
-    /// the tenant.
-    ///
-    /// Pools the tenant opened under an earlier key, before a rename, are waited on too: they're
-    /// found by its primary key.
+    /// As [`release`](Self::release), including pools the tenant opened under an earlier key,
+    /// before a rename. A teardown finds those by the tenant's primary key.
     pub(crate) async fn release_all(&self, tenant: &Entry) -> Result<()> {
-        self.release_waiting(&tenant.key, Some(&tenant.id), true)
-            .await
+        self.release_waiting(&tenant.key, Some(&tenant.id)).await
     }
 
-    async fn release_waiting(&self, key: &str, id: Option<&str>, leases: bool) -> Result<()> {
+    async fn release_waiting(&self, key: &str, id: Option<&str>) -> Result<()> {
         let pools = {
             let mut connected = self
                 .connected
@@ -1809,18 +1801,14 @@ impl Tenancy {
             self.forget_lookups_of(id);
         }
 
-        // Laravel Rust's pool can still hand out a connection that a query was taking as it
-        // closed. With shared tables or a schema, that late write would reach what a new tenant
-        // given the key takes for its own, so the drop also waits for every piece of work bound
-        // to the tenant to end: work that's bound to nothing can't take a connection.
+        // Laravel can give back a connection, then reconnect to retry the same query. Waiting
+        // for the pool alone could let the retry reach a new database under the old name.
         let wait = Duration::from(self.config.drop_wait);
         let closed = async {
             for closing in &pools {
                 closing.pool.close().await;
             }
-            if leases {
-                unleased(&pools).await;
-            }
+            unleased(&pools).await;
         };
         if tokio::time::timeout(wait, closed).await.is_err() {
             return Err(laravel::Error::msg(format!(
@@ -2215,7 +2203,7 @@ pub(crate) fn sqlite_path(url: &str) -> std::path::PathBuf {
 
 /// `text` with each `%` and two hex digits decoded to its byte, read as UTF-8 with anything
 /// invalid replaced, as Laravel decodes a SQLite URL's path.
-fn percent_decoded(text: &str) -> String {
+pub(crate) fn percent_decoded(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());
     let mut at = 0;

@@ -7,7 +7,7 @@
 //! tenant has, and a tenant runs on it, migrates it, or drops it only when that's its own.
 
 use laravel::Result;
-use laravel::config::database::Source;
+use laravel::config::database::{ConnectionConfig, Source};
 use laravel::db::{self, AssertSqlSafe, Connection, Driver};
 
 use crate::tenancy::{Isolation, Tenancy, quote, tenant_url};
@@ -235,6 +235,98 @@ pub(crate) async fn remove(connection: &Connection, place: Place<'_>) -> Result<
 }
 
 impl Tenancy {
+    /// Check the owner on the socket that will run the query. Laravel can replace a lost
+    /// connection and retry without running the application's before-query hooks again.
+    pub(crate) fn pool_config(&self, tenant: &Entry, database: &str) -> Result<ConnectionConfig> {
+        let mut config = self.connection_config(tenant)?;
+        let driver = crate::database::driver_of(self.server_url(tenant)?)?;
+        // SQL run at connection time takes no bindings. Hex keeps arbitrary text keys out of
+        // the SQL and compares them byte for byte, including trailing spaces on MySQL.
+        let hex = |text: &str| {
+            text.as_bytes()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect::<String>()
+        };
+        let (column, id) = if tenant.ulid {
+            ("lower(tenant_id)", hex(&tenant.id.to_ascii_lowercase()))
+        } else {
+            ("tenant_id", hex(&tenant.id))
+        };
+        if driver == Driver::Sqlite {
+            // Another process can replace the file while this pool is idle. SQLite takes
+            // the first row of a scalar subquery, so let a temporary NOT NULL constraint reject a missing or mismatched owner.
+            return Ok(config
+                .initialize("CREATE TEMP TABLE tenancy_owner (ours INTEGER NOT NULL)")
+                .initialize(AssertSqlSafe(format!(
+                    "INSERT INTO temp.tenancy_owner SELECT NULLIF(MIN(CAST({column} AS BLOB) IS X'{id}'), 0) FROM main.{TABLE}"
+                )))
+                .initialize("DROP TABLE temp.tenancy_owner"));
+        }
+        let isolation = self.isolation()?;
+        let valid = match isolation {
+            Isolation::Rows => {
+                let table = quote(self.catalog.table, '"');
+                let primary = quote(self.catalog.primary_key, '"');
+                let key = quote(&tenant.key, '\'');
+                // A refresh_database test creates the tenant in an uncommitted transaction
+                // that its separate pool can't see.
+                let owner = if self.testing && crate::framework::refreshing_database() {
+                    "true".to_owned()
+                } else {
+                    format!(
+                        "(SELECT count(*) = 1 AND bool_and(convert_to({column}, 'UTF8') = decode('{id}', 'hex')) \
+                             FROM (SELECT {primary}::text AS tenant_id FROM {table} WHERE {route}::text = {key}) t)",
+                        route = quote(self.catalog.route_key, '"')
+                    )
+                };
+                format!(
+                    "({owner}) AND EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user \
+                         AND NOT rolsuper AND NOT rolbypassrls)"
+                )
+            }
+            Isolation::Database if matches!(driver, Driver::MySql | Driver::MariaDb) => {
+                format!("(SELECT MIN(CAST({column} AS BINARY) <=> X'{id}') FROM {TABLE})")
+            }
+            Isolation::Database | Isolation::Schema => {
+                let login = if isolation == Isolation::Schema {
+                    self.config.schema_roles && self.config.schema_users
+                } else {
+                    self.config.database_users
+                };
+                if login {
+                    // A tenant's own login needn't be able to read the application's marker.
+                    let mark = hex(&crate::database::role_mark(&tenant.id));
+                    let role = quote(database, '\'');
+                    format!(
+                        "EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = current_user \
+                        AND rolname = {role} AND convert_to(pg_catalog.shobj_description(oid, 'pg_authid'), 'UTF8') = decode('{mark}', 'hex'))"
+                    )
+                } else {
+                    let place = if isolation == Isolation::Schema {
+                        Place::Schema(database)
+                    } else {
+                        Place::Current
+                    };
+                    let table = place.table(driver);
+                    format!(
+                        "(SELECT bool_and(pg_catalog.convert_to({column}, 'UTF8') IS NOT DISTINCT FROM pg_catalog.decode('{id}', 'hex')) FROM {table})"
+                    )
+                }
+            }
+        };
+        // A scalar subquery with two rows is an error on both servers, even when MySQL
+        // is running without strict mode. An empty marker must fail too.
+        let check = format!("SELECT (SELECT 1 UNION ALL SELECT 1 WHERE ({valid}) IS NOT TRUE)");
+        config = config.initialize(AssertSqlSafe(check));
+        if isolation == Isolation::Schema && self.config.schema_roles && !self.config.schema_users {
+            // Read the marker as the application, before SET ROLE.
+            let last = config.init_sql.len() - 1;
+            config.init_sql.swap(last - 1, last);
+        }
+        Ok(config)
+    }
+
     /// A connection of its own to the tenant's database as the package's own account, never the
     /// tenant's, for reading and writing whose it is. With `schema` isolation, a connection to
     /// the central database, where the tenant's schema is, with where the table is.
@@ -246,6 +338,19 @@ impl Tenancy {
         if self.isolation()? == Isolation::Schema {
             return Ok((self.schemas()?, Place::Schema(database)));
         }
+        let config = self.identity_config(tenant, database)?;
+        Ok((
+            db::manager().connect(crate::database::single_session(config)?)?,
+            Place::Current,
+        ))
+    }
+
+    /// The application's account on the tenant's database, also used by pg_dump.
+    pub(crate) fn identity_config(
+        &self,
+        tenant: &Entry,
+        database: &str,
+    ) -> Result<ConnectionConfig> {
         let mut config = self.shared_database()?;
         config.max_connections = 1;
         config.read = None;
@@ -254,7 +359,7 @@ impl Tenancy {
         config.password_provider = self.password_provider_for(server)?;
         config.source = Source::Url(tenant_url(server, database)?);
 
-        Ok((db::manager().connect(config)?, Place::Current))
+        Ok(config)
     }
 
     /// Records that the tenant's database is its own, as `create_database` does: a database that

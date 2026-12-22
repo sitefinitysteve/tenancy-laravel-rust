@@ -19,10 +19,10 @@ name = "tenancy"
 redis = ["laravel-rust/redis"]
 
 [dependencies]
-# Any 0.4 release. `src/framework.rs` uses internals that a patch release could change,
+# Any 0.5 release. `src/framework.rs` uses internals that a patch release could change,
 # so CI runs every job on the oldest version and on the newest, and checks the newest every day.
-laravel-rust = { version = ">=0.4.0, <0.5", default-features = false, features = ["database"] }
-laravel-internals = { package = "laravel-rust-database", version = ">=0.4.0, <0.5", default-features = false, features = ["database"] }
+laravel-rust = { version = ">=0.5.0, <0.6", default-features = false, features = ["database"] }
+laravel-internals = { package = "laravel-rust-database", version = ">=0.5.0, <0.6", default-features = false, features = ["database"] }
 hmac = "0.13"
 # To catch a panicking listener, as Laravel Rust's queue worker does. Laravel Rust already depends
 # on it.
@@ -34,6 +34,7 @@ sha2 = "0.11"
 # For a task-local flag only. Laravel Rust already depends on it.
 tokio = { version = "1", default-features = false, features = ["rt", "sync", "time"] }
 tracing = "0.1"
+url = "2"
 
 # Laravel Rust's database crate only compiles once a database driver is enabled, which every
 # application does and the package leaves to them. docs.rs builds the package on its own, so it
@@ -42,7 +43,7 @@ tracing = "0.1"
 features = ["laravel-rust/database-sqlite"]
 
 [dev-dependencies]
-laravel-rust = { version = ">=0.4.0, <0.5", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql", "search"] }
+laravel-rust = { version = ">=0.5.0, <0.6", default-features = false, features = ["database-sqlite", "database-postgres", "database-mysql", "search", "ai"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = "0.3"
 tempfile = "3"

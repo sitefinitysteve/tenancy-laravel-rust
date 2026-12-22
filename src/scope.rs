@@ -37,7 +37,8 @@ pub(crate) fn carried() -> laravel::Result<Option<(String, String)>> {
     let Some(context) = Context::current() else {
         return Ok(None);
     };
-    let (_, hidden) = framework::values(&context);
+    let values = framework::values(&context);
+    let hidden = values.hidden();
     match (hidden.get(HIDDEN), hidden.get(HIDDEN_ID)) {
         (None, None) => Ok(None),
         (Some(serde_json::Value::String(key)), Some(serde_json::Value::String(id))) => {
@@ -448,7 +449,7 @@ pub(crate) async fn bind(bound: Bound, next: Next, request: Request) -> laravel:
     {
         return Err(laravel::abort_with(
             403,
-            "this link was signed for another tenant",
+            laravel::lang::get!("this link was signed for another tenant"),
         ));
     }
     let context = context("tenancy");
@@ -495,11 +496,11 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
     }
 
     let fresh = framework::fresh(&context);
-    let (mut logged, mut hidden) = framework::values(&context);
-    logged.insert(VALUE.to_owned(), bound.key.clone().into());
-    hidden.insert(HIDDEN.to_owned(), bound.key.clone().into());
-    hidden.insert(HIDDEN_ID.to_owned(), bound.id.clone().into());
-    framework::restore_values(&fresh, logged, hidden);
+    framework::values(&context).restore(&fresh, |logged, hidden| {
+        logged.insert(VALUE.to_owned(), bound.key.clone().into());
+        hidden.insert(HIDDEN.to_owned(), bound.key.clone().into());
+        hidden.insert(HIDDEN_ID.to_owned(), bound.id.clone().into());
+    });
 
     let connection = bound.connection.clone();
     let _ = framework::local::<Slot>(&fresh).0.set(Arc::new(bound));
@@ -511,6 +512,15 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
         db::using_connection(connection, framework::finishing(future)),
     )))
     .await
+}
+
+fn clear_tenant(
+    logged: &mut serde_json::Map<String, serde_json::Value>,
+    hidden: &mut serde_json::Map<String, serde_json::Value>,
+) {
+    logged.remove(VALUE);
+    hidden.remove(HIDDEN);
+    hidden.remove(HIDDEN_ID);
 }
 
 /// Runs `future` in the central context: on the application's default connection, as no tenant.
@@ -533,11 +543,16 @@ pub(crate) async fn enter<F: Future>(bound: Bound, future: F) -> F::Output {
 /// Panics outside the application.
 pub async fn central<F: Future>(future: F) -> F::Output {
     let context = context("tenancy::central()");
-    let (mut logged, mut hidden) = framework::values(&context);
+    let values = framework::values(&context);
+    let hidden = values.hidden();
     // Central already means no tenant anywhere: none bound to the context, none named in the
     // values a dispatched job would carry, and queries going to the central database. Anything
     // less, and the work moves to a context that has all three.
-    if held(&context).is_none() && !hidden.contains_key(HIDDEN) && on_central() {
+    if held(&context).is_none()
+        && !hidden.contains_key(HIDDEN)
+        && !hidden.contains_key(HIDDEN_ID)
+        && on_central()
+    {
         return future.await;
     }
 
@@ -551,10 +566,7 @@ pub async fn central<F: Future>(future: F) -> F::Output {
     if carries {
         let _ = framework::local::<Carrying>(&fresh).0.set(());
     }
-    logged.remove(VALUE);
-    hidden.remove(HIDDEN);
-    hidden.remove(HIDDEN_ID);
-    framework::restore_values(&fresh, logged, hidden);
+    values.restore(&fresh, clear_tenant);
     Box::pin(fresh.scope(db::using_connection(
         central_connection(),
         framework::finishing(future),
@@ -589,8 +601,13 @@ pub(crate) async fn central_read<F: Future>(future: F) -> laravel::Result<F::Out
         return Ok(central(future).await);
     }
     let context = context("tenancy::central()");
-    let (mut logged, mut hidden) = framework::values(&context);
-    if held(&context).is_none() && !hidden.contains_key(HIDDEN) && on_central() {
+    let values = framework::values(&context);
+    let hidden = values.hidden();
+    if held(&context).is_none()
+        && !hidden.contains_key(HIDDEN)
+        && !hidden.contains_key(HIDDEN_ID)
+        && on_central()
+    {
         return Ok(future.await);
     }
 
@@ -602,10 +619,7 @@ pub(crate) async fn central_read<F: Future>(future: F) -> laravel::Result<F::Out
     if let Some(holder) = holder {
         let _ = framework::local::<Holding>(&fresh).0.set(holder);
     }
-    logged.remove(VALUE);
-    hidden.remove(HIDDEN);
-    hidden.remove(HIDDEN_ID);
-    framework::restore_values(&fresh, logged, hidden);
+    values.restore(&fresh, clear_tenant);
 
     Ok(Box::pin(fresh.scope(db::using_connection(
         central_connection(),

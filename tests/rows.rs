@@ -1226,3 +1226,53 @@ async fn a_maintenance_listener_runs_as_its_tenant_on_shared_tables() -> laravel
     })
     .await
 }
+
+#[laravel::test]
+async fn a_reconnecting_pool_never_reads_or_writes_the_next_owners_rows() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let first = tenant("acme").await?;
+        first
+            .run(async { create!(Project { name: "Old" }).await })
+            .await?;
+        let config = first
+            .run(async {
+                db::manager()
+                    .default_connection()
+                    .map(|c| c.configuration().clone())
+            })
+            .await?;
+        let old = db::manager().connect(config)?;
+        let read = async || {
+            old.query("SELECT name FROM projects")
+                .scalar::<String>()
+                .await
+        };
+        assert_eq!(read().await?.as_deref(), Some("Old"));
+        old.disconnect();
+        assert_eq!(read().await?.as_deref(), Some("Old"));
+        old.disconnect();
+        first.drop_database().await?;
+        Tenant::query().delete().await?;
+        let next = tenant("acme").await?;
+        assert_ne!(first.id, next.id);
+        next.run(async { create!(Project { name: "New" }).await })
+            .await?;
+        assert!(read().await.is_err());
+        assert!(
+            old.query("UPDATE projects SET name = 'Late'")
+                .statement()
+                .await
+                .is_err()
+        );
+        old.close().await;
+        assert_eq!(next.run(names()).await?, ["New"]);
+        assert!(names().await?.is_empty());
+        Ok(())
+    })
+    .await
+}

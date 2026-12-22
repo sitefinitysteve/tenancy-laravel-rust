@@ -3777,11 +3777,6 @@ async fn a_tenant_finds_only_its_own_workflow_runs() -> laravel::Result<()> {
 async fn work_still_running_when_its_tenant_is_deleted_never_reaches_the_next_owner_of_the_key(
     app: Application,
 ) -> laravel::Result<()> {
-    // With a schema, the drop waits for such work to end instead, and gives up if it doesn't:
-    // `with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`.
-    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
-        return Ok(());
-    }
     app.command("migrate --force").await.assert_successful();
     let first = tenant("acme").await?;
     first
@@ -3807,10 +3802,16 @@ async fn work_still_running_when_its_tenant_is_deleted_never_reaches_the_next_ow
     let straggler = straggler.await;
     let _ = waiting.await;
 
-    // The tenant is deleted, and its key is given to a new customer, whose connection opens.
-    first.drop_database().await?;
+    // The row is replaced outside the package while work is running. An ordinary drop
+    // now waits for that work in every isolation mode.
     Tenant::query().delete().await?;
-    let second = tenant("acme").await?;
+    let second = create!(Tenant {
+        slug: "acme",
+        name: "Next",
+        database: Some("tenant_acme_next".to_owned())
+    })
+    .await?;
+    second.create_database().await?;
     assert_ne!(first.id, second.id);
     second
         .run(async { create!(Project { name: "Secret" }).await })
@@ -4061,13 +4062,7 @@ async fn a_tenant_signed_up_during_a_central_request_gets_a_database_of_its_own(
 }
 
 #[laravel::test]
-async fn with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write()
--> laravel::Result<()> {
-    // A late write to a dropped schema would reach the schema a new tenant given the key gets. A
-    // database of its own is dropped from under its work instead.
-    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
-        return Ok(());
-    }
+async fn a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write() -> laravel::Result<()> {
     let app = common::configure_with([("TENANCY_DROP_WAIT", "1")]);
 
     app.scope(async || {
@@ -4109,7 +4104,7 @@ async fn with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_
         let error = refused.expect_err("no work starts as a tenant that's being dropped");
         assert!(format!("{error:#}").contains("being deleted"), "{error:#}");
         // Its pool was withdrawn when the drop began, so the work's next query failed rather
-        // than writing, and the schema is as the drop found it.
+        // than writing, and the data is as the drop found it.
         assert!(busy.is_err());
         assert_eq!(acme.run(names()).await?, ["Rocket", "Before"]);
 
@@ -4122,12 +4117,7 @@ async fn with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_
 }
 
 #[laravel::test(app = common::create)]
-async fn with_a_schema_a_tenant_cant_be_dropped_from_its_own_work(
-    app: Application,
-) -> laravel::Result<()> {
-    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
-        return Ok(());
-    }
+async fn a_tenant_cant_be_dropped_from_its_own_work(app: Application) -> laravel::Result<()> {
     app.command("migrate --force").await.assert_successful();
     let acme = tenant("acme").await?;
 
@@ -4246,6 +4236,125 @@ async fn a_tenant_flushing_the_database_cache_clears_only_its_own_entries() -> l
             Some("central's")
         );
 
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_reconnecting_pool_never_reads_or_writes_the_next_owners_database(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    create!(Project { name: "Central" }).await?;
+    let first = tenant("acme").await?;
+    first
+        .run(async { create!(Project { name: "Old" }).await })
+        .await?;
+
+    // Like another worker, keep a pool outside this application's registry. Replacing the
+    // socket must preserve access for the same owner, and refuse it once the owner changes.
+    let config = db::manager().configuration(&common::connection("acme"))?;
+    let old = db::manager().connect(config)?;
+    assert_eq!(projects_on(old.clone()).await?, ["Old"]);
+    old.disconnect();
+    assert_eq!(projects_on(old.clone()).await?, ["Old"]);
+    old.disconnect();
+
+    first.drop_database().await?;
+    Tenant::query().delete().await?;
+    let next = tenant("acme").await?;
+    assert_ne!(first.id, next.id);
+    next.run(async { create!(Project { name: "New" }).await })
+        .await?;
+    assert!(projects_on(old.clone()).await.is_err());
+    assert!(
+        old.query("UPDATE projects SET name = 'Late'")
+            .statement()
+            .await
+            .is_err()
+    );
+    old.close().await;
+    assert_eq!(next.run(names()).await?, ["New"]);
+    assert_eq!(names().await?, ["Central"]);
+    Ok(())
+}
+
+#[laravel::test]
+async fn losing_the_session_that_locked_a_role_stops_the_drop() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([("TENANCY_SCHEMA_ROLES", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "Old" }).await })
+            .await?;
+        let schema = acme
+            .run(value("SELECT current_schema()".to_owned()))
+            .await?;
+        let database = value("SELECT current_database()".to_owned()).await?;
+        let server = std::env::var("TENANCY_TEST_SERVER")?;
+        let other = db::manager().connect(ConnectionConfig::new(format!(
+            "{}/{database}",
+            server.trim_end_matches('/')
+        )))?;
+
+        // End just this test's session after SET ROLE succeeds, before the DROP. The
+        // application login could drop the schema itself if Laravel replayed the statement.
+        let switch = format!("SET ROLE \"{schema}\"");
+        let sql = format!(
+            "SELECT pg_terminate_backend(pid, 5000)::text FROM pg_locks \
+             WHERE locktype = 'advisory' AND granted AND objsubid = 1 \
+             AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) \
+             AND objid = hashtext('tenancy: the role {schema}')::oid"
+        );
+        let once = std::sync::atomic::AtomicBool::new(false);
+        db::listen(move |query| {
+            if query.sql != switch || once.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                return;
+            }
+            let sql = sql.clone();
+            let other = other.clone();
+            let ended = std::thread::spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("runtime")
+                    .block_on(async move {
+                        let result = other.query(db::AssertSqlSafe(sql)).scalar::<String>().await;
+                        other.close().await;
+                        result
+                    })
+            })
+            .join()
+            .expect("the session ended")
+            .expect("the lock holder");
+            assert_eq!(ended.as_deref(), Some("true"));
+        });
+        let error = acme
+            .drop_database()
+            .await
+            .expect_err("the role lock was lost");
+        assert!(
+            format!("{error:#}").contains("session was lost"),
+            "{error:#}"
+        );
+        assert_eq!(acme.run(names()).await?, ["Old"]);
+        assert_eq!(
+            acme.run(value("SELECT current_user::text".to_owned()))
+                .await?,
+            schema
+        );
+        acme.drop_database().await?;
+        assert_eq!(
+            value(format!(
+                "SELECT count(*)::text FROM pg_roles WHERE rolname = '{schema}'"
+            ))
+            .await?,
+            "0"
+        );
         Ok(())
     })
     .await

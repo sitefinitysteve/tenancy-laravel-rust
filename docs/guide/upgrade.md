@@ -2,6 +2,84 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.21 from 0.20
+
+Tenancy `0.21` moves the package to Laravel Rust `0.5` (`>=0.5.0, <0.6`), verifies tenant ownership on every fresh database connection, stops database and role administration when its session is lost, and carries the caller's language through tenant scopes and queued jobs.
+
+Upgrade `laravel-rust` and `tenancy-laravel-rust` together, keeping your database driver and any other features you use:
+
+```toml
+laravel-rust = { version = "0.5", features = ["database-postgres"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.21" }
+```
+
+Laravel Rust `0.4` is no longer supported. If your application stays on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`). No new tenancy migration is required for `0.21`. To roll back, stop the new processes and restore your application code, Laravel Rust `0.4` and tenancy `0.20` together.
+
+Read [Laravel Rust's 0.5 upgrade guide](https://github.com/laravel/rust-framework/blob/v0.5.0/docs/upgrade.md) for all framework changes, or paste the [coding agent prompt](/guide/upgrade-with-an-agent#to-0-21-from-0-20) into your agent.
+
+### Dropping a tenant
+
+**Impact:** High if you delete tenants from a tenant request, job, or `run` block; low otherwise.
+
+In `0.21`, `drop_database()` withdraws the tenant's pool and waits for all work bound to the tenant in this process across **every** isolation mode (`database`, `schema`, and `rows`), including work between queries or waiting for Laravel to retry a lost connection. Calling `drop_database()` from the tenant's own work would wait for itself and now fails immediately.
+
+Move tenant deletion to central work — a central route, a central job dispatched inside `tenancy::central`, or a console command — and handle timeout errors if in-flight work exceeds `TENANCY_DROP_WAIT`. To delete a tenant from a tenant request, dispatch a central job and let the request finish.
+
+**What to search for:** `drop_database(` and `tenants:drop` across `src/` and `tests/`.
+
+#### Deploying and draining before reuse
+
+`drop_database()` can wait only for work in its own process. Before reusing a tenant key or database name, stop new work, drain in-flight requests and jobs on every web server and queue worker, and wait for `TENANCY_LOOKUP_CACHE` (and read-replica lag) to expire. When deploying `0.21`, restart every web server, queue worker, and scheduler so no process keeps pre-0.21 pools without connection-open ownership checks.
+
+### Database retries and PostgreSQL sessions
+
+**Impact:** Medium if you call `retry_on_lost_connection` or run non-idempotent writes outside transactions.
+
+Laravel Rust `0.5` automatically retries a query once after a lost connection outside transactions (including writes, though not cursors or transactions), and removes `Query::retry_on_lost_connection`. Remove every call to `retry_on_lost_connection`.
+
+Every fresh connection opened by a tenant pool checks database, schema, role, or row ownership before running tenant queries. This check covers new connections, including retries. Drain existing connections in other processes before reuse. If the database committed a write before the reply was lost, retrying that query can apply the write twice. Make writes safe to repeat, or protect writes that must not run twice (such as creating an order or charging a balance) with a transaction or a unique index.
+
+Administrative operations that depend on one physical session — creating or dropping databases, schemas, and roles under a PostgreSQL advisory lock or `SET ROLE` — refuse to reconnect and stop immediately if that session is lost. If an administrative operation fails with a lost-session error, inspect the database, role, and [teardown status](/guide/tenants#tearing-a-tenant-down-now) before retrying. Always connect to PostgreSQL directly or through a session-mode pooler (never a transaction-mode pooler) for `rows`, `schema`, and database or role administration.
+
+**What to search for:** `retry_on_lost_connection` across `src/`, `database/`, and `tests/`.
+
+In PostgreSQL `rows` mode, commit the tenant's creation or key change before starting tenant work. A new connection checks the key and primary key together and can't see an uncommitted change. Check signup handlers and jobs dispatched before commit.
+
+### Unique job dispatches
+
+**Impact:** Medium if you bind or return the result of `dispatch`, `queue::bulk`, or `queue::chain`.
+
+Awaiting a job dispatch now tells you whether the job was queued or suppressed by a unique lock:
+
+| Call | 0.20 (Laravel Rust 0.4) | 0.21 (Laravel Rust 0.5) |
+| --- | --- | --- |
+| `job.dispatch().await?` / `queue::dispatch(job).await?` | `JobId` | `Option<JobId>` |
+| `queue::bulk(jobs).await?` | `Vec<JobId>` | `Vec<Option<JobId>>` |
+| `queue::chain(jobs).await?` | `ChainDispatched` | `Option<ChainDispatched>` |
+
+Handle `None` when a unique job is skipped. Inside a database transaction (`after_commit`), `dispatch` returns `Some(id)` immediately before commit and before the unique lock is taken, so don't treat an ID as proof that the worker ran. Keep `TenantAware`, tenant-scoped `unique_id` via `tenancy::cache::key`, and a shared default cache store (or central `DB_CACHE_LOCK_CONNECTION`) for worker locks. See [Unique jobs](/guide/queues#unique-jobs).
+
+**What to search for:** `JobId`, `ChainDispatched`, and `let` bindings of `dispatch`, `queue::bulk`, and `queue::chain` across `src/` and `tests/`.
+
+### Languages, authentication, and throttles
+
+**Impact:** Low.
+
+- **`App` config struct literals:** `laravel::config::app::App` adds `locale` and `fallback_locale` (read from `APP_LOCALE` and `APP_FALLBACK_LOCALE`, defaulting to `en`). Update exhaustive `App { ... }` literals to set both fields or spread `..App::from_env(env)`.
+- **Tenant languages:** Choosing a language with `laravel::lang::set_locale` carries across nested `tenant.run(..)` and `tenancy::central(..)` scopes and into queued jobs without leaking across tenants. `TenantKey` validation and signed-link refusals read from your `lang/` files. See [Choosing a language](/guide/tenants#choosing-a-language).
+- **Credential validation and IPv6 throttles:** `auth.validate(&email, &password).await?` checks credentials against the identified tenant's users without signing in (verify tenant authorization separately). Laravel Rust `0.5` groups IPv6 addresses by `/64` in guest rate limits and login throttles; `tenancy::http::Throttle` keeps each tenant's counts apart across IPv4 and IPv6 `/64` networks. If you build your own login throttle on a shared cache store, switch `request.ip()` to [`request.ip_network()`](/guide/central#login-attempts) alongside `tenancy::cache::key`.
+
+**What to search for:** `App {` and `.ip()` in custom login throttles across `src/` and `tests/`.
+
+### Optional AI features
+
+If you adopt Laravel Rust `0.5`'s `ai` feature for tenants:
+
+- Point `AI_EMBEDDINGS_CACHE_STORE` at a [tenant store](/guide/search#embedding-caches) (`tenant-database` or `tenant-redis`) so cached embeddings don't cross tenants while your default `CACHE_STORE` stays shared for unique job locks.
+- Pass per-tenant provider keys per call (for example, `.provider(Gemini::with_api_key(api_key))`) and keep keys out of queued job payloads.
+- Put `laravel::ai::tables!()` in a tenant migration on SQLite and PostgreSQL. On MySQL and MariaDB, two index names generated by Laravel Rust `0.5.0` exceed MySQL's 64-character limit: use [the tenant migration with shorter index names](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/database/ai/2026_01_01_000000_create_conversations.rs) instead.
+- Run `.for_user(...)` reads, writes, resumes, and `ai::prune_conversations(..)` inside the tenant's scope. In `rows` isolation, protect both `agent_conversations` and `agent_conversation_messages` with `tenancy::rows::belongs_to_tenant` before enabling history. See [Conversation history](/guide/search#conversation-history).
+
 ## To 0.20 from 0.19
 
 0.20 turns the package's events into records you can queue, adds `TenantReady` and `TenantDeprovisioned` delivered from your central database, lets a teardown take up where it stopped, and adds cache stores that keep tenants apart without a prefix of your own. The breaking changes come first, then how to deploy, then what's new and only changes things once you use it.
@@ -653,7 +731,7 @@ impl Tenantable for Tenant {
 }
 ```
 
-If you computed the name in Rust instead of reading a column, store it in a column first. If you only added a prefix, set `TENANCY_DATABASE_PREFIX` and drop the method. See [The tenant's database](/guide/tenants#the-tenants-database).
+If you computed the name in Rust instead of reading a column, store it in a column first. If you only added a prefix, set `TENANCY_DATABASE_PREFIX` and drop the method. See [The tenant's database](/guide/tenants#the-tenant-s-database).
 
 ### Tenant databases are checked before they are used
 

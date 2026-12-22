@@ -6,6 +6,52 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.21 from 0.20
+
+This prompt upgrades your application from tenancy `0.20` to `0.21` and from Laravel Rust `0.4` to `0.5` together, applies both upgrade guides, checks retry safety and optional AI features, and produces a deploy and worker-restart plan.
+
+```text
+Upgrade this application from tenancy-laravel-rust 0.20 to 0.21 and Laravel Rust 0.4 to 0.5 together. Follow these steps in order. Never run migrations or SQL against production or staging databases, never edit secrets in .env files, never print secrets or credentials, and do not deploy. See https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade#to-0-21-from-0-20 for full details.
+
+0. Check the current versions and update together.
+   Read the resolved tenancy-laravel-rust and laravel-rust versions in Cargo.toml and Cargo.lock.
+   - If tenancy-laravel-rust is older than 0.20, stop here and apply the earlier prompts on https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/upgrade-with-an-agent in order first.
+   - If it's 0.20, update laravel-rust to "0.5" (keeping its existing features) and tenancy-laravel-rust to "0.21" together, then run `cargo update -p laravel-rust -p tenancy-laravel-rust`. Check the lockfile diff and confirm both resolved versions.
+   - Read docs/upgrade.md bundled with the installed laravel-rust 0.5 crate and tenancy 0.21's docs/guide/upgrade.md. Note that no new tenancy migration is required, and rolling back to Laravel Rust 0.4 requires rolling back to tenancy 0.20 together.
+
+1. Move tenant drops out of tenant work.
+   Search for `drop_database(` and `tenants:drop` across src/ and tests/. In 0.21, every isolation mode (database, schema, and rows) waits for bound work in the current process and immediately refuses a drop called from the tenant's own work. Move any drop called inside a tenant request, `TenantAware` job, or `tenant.run(..)` to central work (for example, dispatch a central job and let the request finish), and handle `TENANCY_DROP_WAIT` timeout errors.
+
+2. Update database retries and check PostgreSQL session rules.
+   - Search for `retry_on_lost_connection` across src/, database/, and tests/, and remove every call.
+   - Review writes outside transactions for duplicate-write safety: Laravel Rust 0.5 retries a query once after a lost connection outside transactions, including writes. Fresh connections check tenant ownership. A write whose reply was lost after committing can run twice unless wrapped in a transaction or guarded by a unique index. List any non-idempotent writes you wrapped or flagged.
+   - In rows mode, check signups, renames and jobs. Start tenant work only after the central transaction commits so a fresh connection can verify the key and primary key. Test this without `refresh_database`.
+   - If the app uses PostgreSQL (rows, schema, or database/role administration), check `.env.example`, config, and deployment notes to verify it connects directly or through a session-mode pooler, never a transaction-mode pooler. Note that lost administrative sessions stop instead of reconnecting, so operators must inspect database, role, and teardown state before retrying.
+
+3. Handle optional job dispatch results.
+   Search for `JobId`, `ChainDispatched`, and `let` bindings of `dispatch`, `queue::bulk`, and `queue::chain` across src/ and tests/. Update callers for `Option<JobId>`, `Vec<Option<JobId>>`, and `Option<ChainDispatched>`, handling `None` when a unique job is skipped. Keep `TenantAware`, `tenancy::cache::key` in `unique_id`, and a shared default cache store (or central `DB_CACHE_LOCK_CONNECTION`) for worker locks. Do not treat an ID returned inside a transaction (`after_commit`) as proof the worker ran.
+
+4. Update locales, authentication, and throttles.
+   - Search for exhaustive `App {` struct literals across src/ and tests/, and add `locale` and `fallback_locale` or spread `..App::from_env(env)`.
+   - If the app uses localization, verify `lang/` translations and test validation (including `TenantKey`) and queued work in two languages across two tenants.
+   - Search for custom login throttles using `.ip()` on a shared cache store and update them to `.ip_network()` with `tenancy::cache::key` for Laravel 0.5's IPv6 /64 grouping.
+   - Search for `auth.validate(` on tenant routes (especially header- or origin-identified API routes) and confirm tenant authorization is checked separately from identification.
+
+5. Check optional AI features (if `laravel-rust`'s `ai` feature is enabled).
+   - Point `AI_EMBEDDINGS_CACHE_STORE` in `.env.example` at a tenant store (`tenant-database` or `tenant-redis`), keeping a shared default store for unique job locks, and verify embedding calls run inside the tenant's scope.
+   - Confirm per-tenant provider keys are passed per call (e.g. `.provider(Gemini::with_api_key(api_key))`) and never serialized into queued payloads.
+   - For conversation history: put `laravel::ai::tables!()` in a tenant migration on SQLite and PostgreSQL; on MySQL or MariaDB, use shorter index names (two generated names in Laravel Rust 0.5.0 exceed MySQL's 64-character limit — see https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/database/ai/2026_01_01_000000_create_conversations.rs). Verify `.for_user(...)` reads, writes, resumes, and `ai::prune_conversations(..)` run inside the tenant's scope. In `rows` mode, protect both `agent_conversations` and `agent_conversation_messages` with `tenancy::rows::belongs_to_tenant` before enabling history.
+
+6. Verify on a disposable local environment.
+   Run `cargo fmt`, `cargo build`, `cargo clippy --all-targets`, and the app's test suite on its actual isolation mode, including tests with two tenants that have matching user IDs and distinct records (and localized validation/jobs or AI conversation/embedding isolation where used). Run `laravel tenants:check --json` against a disposable local fixture and inspect all findings.
+
+7. Report back to the human:
+   - Resolved laravel-rust and tenancy-laravel-rust versions upgraded from and to.
+   - Every file changed, moved `drop_database()` calls, removed `retry_on_lost_connection` calls, non-idempotent writes reviewed, dispatch call sites updated, `App {` literals fixed, throttle/auth/locale updates, and any AI checks.
+   - Test and `tenants:check` results, plus any failures or unverified checks.
+   - The deploy plan: restart every web server, queue worker, and scheduler so no process keeps pre-0.21 pools; stop new work, drain in-flight requests and jobs across every process, and wait for `TENANCY_LOOKUP_CACHE` to expire before reusing a tenant key or database name; rollback to Laravel Rust 0.4 requires rolling back to tenancy 0.20 together.
+```
+
 ## To 0.20 from 0.19
 
 The prompt changes your listeners of the package's events, adds the lifecycle tables migration where your provider needs it, and lists what has to happen at deploy. It doesn't switch your cache store: that's a choice to make yourself, after checking your unique and debounced jobs.

@@ -375,7 +375,7 @@ const IMPERSONATOR: &str = "tenancy.impersonator";
 /// route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
 /// ```
 ///
-/// Make the link with [`url`]. When the token named who's impersonating,
+/// Make the link with [`url()`]. When the token named who's impersonating,
 /// [`impersonator`] reads them from the session for the rest of it.
 ///
 /// The response isn't cached, and sends no referrer on, so the token isn't left anywhere.
@@ -530,7 +530,7 @@ where
     Ok(path)
 }
 
-/// An impersonation URL that's made when you await it. [`url`] returns one.
+/// An impersonation URL that's made when you await it. [`url()`] returns one.
 #[must_use = "the token is made only when it's awaited"]
 pub struct PendingUrl {
     token: PendingToken,

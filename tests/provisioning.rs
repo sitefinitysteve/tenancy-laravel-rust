@@ -1585,6 +1585,18 @@ async fn a_provisioning_worker_process() -> laravel::Result<()> {
     };
 
     app.scope(async || {
+        if mode == "pool-replace" {
+            let old = Tenant::query()
+                .filter(Tenant::slug.eq("acme"))
+                .first_or_fail()
+                .await?;
+            old.drop_database().await?;
+            old.delete().await?;
+            let next = common::tenant("acme").await?;
+            next.run(async { create!(Project { name: "New" }).await })
+                .await?;
+            return Ok(());
+        }
         if mode == "pool-handout" {
             return db::transaction(async |_| {
                 // Runs first after the commit, before the hand-out's delivery is queued, as
@@ -7462,6 +7474,49 @@ async fn claim_held_open(shared: &str, id: i64) -> laravel::Result<()> {
         hold.await.expect("no panic")?;
         assert!(refused.is_err(), "the drain gave up");
 
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_pool_cannot_reconnect_after_another_process_reuses_its_database() -> laravel::Result<()>
+{
+    let shared = Shared::new();
+    let app = shared.pool_app();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        create!(Project { name: "Central" }).await?;
+        let first = common::tenant("acme").await?;
+        first
+            .run(async {
+                create!(Project { name: "Old" }).await?;
+                assert_eq!(names().await?, ["Old"]);
+                let connection = db::manager().default_connection()?;
+                assert!(shared.process("pool-replace", None).await);
+                // PostgreSQL has already ended this session with DROP DATABASE ... WITH
+                // (FORCE). Other backends may still have the original socket or file open.
+                if connection.driver() != db::Driver::Postgres || shared.isolation == "schema" {
+                    connection.disconnect();
+                }
+                assert!(names().await.is_err());
+                assert!(
+                    connection
+                        .query("UPDATE projects SET name = 'Late'")
+                        .statement()
+                        .await
+                        .is_err()
+                );
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
+        let next = Tenant::query()
+            .filter(Tenant::slug.eq("acme"))
+            .first_or_fail()
+            .await?;
+        assert_ne!(first.id, next.id);
+        assert_eq!(next.run(names()).await?, ["New"]);
+        assert_eq!(names().await?, ["Central"]);
         Ok(())
     })
     .await

@@ -60,7 +60,7 @@ app.command("tenants:migrate").await.assert_successful();
 Laravel's `refresh_database` gives each test its own copy of your central database and rolls back changes afterward. Because tenant databases are created dynamically during a test, the package manages their lifecycle automatically in the `testing` environment:
 
 - Each test gets a unique prefix for its tenant databases (such as `tenant_test_4821_3_acme`). Two parallel tests that both create an `acme` tenant never collide.
-- A database name kept in a [column](/guide/tenants#the-tenants-database) gets the test's prefix too, so two tests that both store `ledger` never share a database either.
+- A database name kept in a [column](/guide/tenants#the-tenant-s-database) gets the test's prefix too, so two tests that both store `ledger` never share a database either.
 - When a test run creates its first tenant database, it cleans up any databases left behind by previous finished runs, with the MySQL users and PostgreSQL roles made for them. One your application's account may not drop is left in place.
 
 No manual setup or teardown is needed. Databases from the most recent run remain on disk until the next run, which is handy if you want to inspect what a failing test wrote.

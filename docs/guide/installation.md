@@ -3,7 +3,7 @@
 This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-This package supports every Laravel Rust `0.4` release. Running tenant migrations relies on internal framework APIs, so CI tests the newest Laravel Rust release every day, and a release that breaks the package gets a fix here quickly. Laravel Rust `0.5` will need a new release of this package.
+Tenancy `0.21` supports Laravel Rust `0.5` (`>=0.5.0, <0.6`). If your application is on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`) until you [upgrade both together](/guide/upgrade#to-0-21-from-0-20). Running tenant migrations uses internal framework APIs, so CI tests the oldest and newest supported releases every day, and a release that breaks the package gets a fix here quickly.
 :::
 
 ## Set up with a coding agent
@@ -58,7 +58,7 @@ The crate is published on crates.io as [`tenancy-laravel-rust`](https://crates.i
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.20" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.21" }
 ```
 
 ## Create your tenant model

@@ -66,7 +66,7 @@ let link = tenancy::url::signed_route(invoices::download, [("invoice", 42)])?;
 let link = tenancy::url::temporary_signed_route(invoices::download, 30.minutes(), [("invoice", 42)])?;
 ```
 
-The URL carries the tenant's primary key in a `_tenant` parameter, inside the signature. A request that brings it to another tenant, or to a later tenant given the same key, gets a `403` as soon as its tenant is identified, so Laravel's own `ValidateSignature` middleware is all the route needs:
+The URL carries the tenant's primary key in a `_tenant` parameter, inside the signature. A request that brings it to another tenant, or to a later tenant given the same key, gets a `403` as soon as its tenant is identified, so Laravel's own `ValidateSignature` middleware is all the route needs. Both refusal messages (`"this link was signed for a tenant"` and `"this link was signed for another tenant"`) are resolved through Laravel's `lang/` translations:
 
 ```rust
 route

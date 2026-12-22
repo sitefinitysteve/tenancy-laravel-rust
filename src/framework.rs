@@ -42,19 +42,37 @@ pub(crate) fn with_routes<R>(f: impl FnOnce(&laravel::routing::RouteTable) -> R)
     Some(f(context.part::<laravel::routing::RouteTable>()))
 }
 
-/// The values the context carries, as `(logged, hidden)`.
-pub(crate) fn values(context: &Context) -> (Values, Values) {
-    let values = context.values();
-
-    (values.logged.clone(), values.hidden().clone())
+/// A refreshed test holds the central database in a transaction outside the test's own.
+pub(crate) fn refreshing_database() -> bool {
+    Context::current().is_some_and(|context| {
+        context
+            .services()
+            .built::<laravel_internals::db::migrations::refresh::RefreshDatabase>()
+            .is_some()
+    })
 }
 
-/// Replaces the values the context carries.
-pub(crate) fn restore_values(context: &Context, logged: Values, hidden: Values) {
-    context.restore_values(logged, hidden);
+/// A snapshot of everything a job or workflow would carry, including the caller's locale.
+pub(crate) struct Values(std::sync::Arc<laravel_internals::context::Values>);
+
+type Map = serde_json::Map<String, serde_json::Value>;
+
+pub(crate) fn values(context: &Context) -> Values {
+    Values(context.values())
 }
 
-pub(crate) type Values = serde_json::Map<String, serde_json::Value>;
+impl Values {
+    pub(crate) fn hidden(&self) -> &Map {
+        &self.0.hidden
+    }
+
+    /// Change just the tenant entries, leaving the caller's snapshot alone.
+    pub(crate) fn restore(mut self, context: &Context, edit: impl FnOnce(&mut Map, &mut Map)) {
+        let values = std::sync::Arc::make_mut(&mut self.0);
+        edit(&mut values.logged, &mut values.hidden);
+        context.restore_values(self.0);
+    }
+}
 
 /// The name of the job Laravel queues to advance a workflow run. Laravel doesn't export it.
 pub(crate) const WORKFLOW_ADVANCE: &str = "laravel.workflow.advance.v1";

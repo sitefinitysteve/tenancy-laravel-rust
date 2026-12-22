@@ -650,6 +650,16 @@ pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> Applicat
                 .web(routes)
                 .api(|route: &mut Router| {
                     route.get("/whoami", whoami);
+                    route.get(
+                        "/validate/{password}",
+                        async |Params(password): Params<String>,
+                               auth: Auth<User>|
+                               -> laravel::Result<String> {
+                            let password = laravel::hash::Password::from(password);
+                            let user = auth.validate("sam@example.com", &password).await?;
+                            Ok(user.map_or_else(|| "guest".to_owned(), |user| user.name))
+                        },
+                    );
                     route
                         .get("/signed", signed_by_header)
                         .middleware(laravel::http::middleware::ValidateSignature);

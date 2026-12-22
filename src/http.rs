@@ -262,7 +262,10 @@ impl Middleware for IdentifyTenant {
 
 /// The refusal for a tenant's signed URL brought where no tenant is identified.
 fn signed_for_a_tenant() -> laravel::Error {
-    laravel::abort_with(403, "this link was signed for a tenant")
+    laravel::abort_with(
+        403,
+        laravel::lang::get!("this link was signed for a tenant"),
+    )
 }
 
 /// Whether `route`'s middleware identify a tenant on a central domain: by its path, or, in the

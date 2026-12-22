@@ -51,6 +51,8 @@ If a tenant needs to dispatch a job that should run centrally (such as recording
 tenancy::central(async { RecordUsage { tenant_id }.dispatch().await }).await?;
 ```
 
+Laravel carries the dispatching locale to the worker alongside the context. Set it with `laravel::lang::set_locale` before dispatching if you know the recipient's language. The locale is separate from the tenant key and primary key that `TenantAware` checks, and never identifies a tenant.
+
 ## Waiting out maintenance
 
 A tenant's jobs keep running while it's [down for maintenance](/guide/tenants#maintenance-mode), so a repair job can fix it while it's offline. For a job that should wait until the tenant is back up instead, use `TenantAware.wait_for_maintenance()`:
@@ -205,6 +207,8 @@ Laravel tracks debounced jobs in your cache under keys that do not include the t
 
 ## Unique jobs
 
+In Laravel Rust 0.5, awaiting `dispatch` returns `Some(JobId)` when a job is queued (or held for a database transaction to commit) and `None` when a unique lock suppresses it. Likewise, `queue::bulk` returns `Vec<Option<JobId>>` and `queue::chain` returns `Option<ChainDispatched>`. Inside a transaction, `dispatch` returns `Some(id)` before commit and before the lock is taken, so treat a returned ID as a dispatch handle, not proof that the worker ran.
+
 A [unique job](https://github.com/laravel/rust-framework/blob/0.x/docs/queues.md#unique-jobs) (`#[job(unique)]` or `#[job(unique_for = ..)]`) takes a cache lock named after the job and its `unique_id`, with no tenant in the name. Two tenants that each dispatch `Reindex { product: 5 }` would share one lock, and the second tenant's job would be dropped without an error. Put the tenant in the ID with `tenancy::cache::key`:
 
 ```rust
@@ -257,7 +261,7 @@ Workers cannot tell whether a workflow's steps ran as their tenant, so they do n
 
 Every tenant's runs share the central tables, along with their wait tokens (including `inbox_for` and `claim`) and `unique` keys. Because two tenants can each have an expense `42`, a plain token like `expenses.42.decision` would collide across tenants: one tenant's resume or webhook could resume another tenant's run, and a `unique` start would return the other tenant's run.
 
-The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.4 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
+The workflow store doesn't scope tokens for you. That would take a store that wraps Laravel's own, and Laravel Rust 0.5 keeps the parts such a store needs private. Use the helpers in `tenancy::workflow` to keep runs and tokens scoped to their tenant:
 
 - `tenancy::workflow::start(workflow)` builds a start that belongs to the current tenant, or to central in the central context. Chain `.on_queue(..)`, `.unique(..)`, `.claim(..)` and the rest of the start as you would on Laravel's `PendingStart`. `.unique(..)` and `.claim(..)` make the key and token the tenant's own, as `token` does, so one tenant's key never blocks or returns another tenant's run. A `unique` start that finds an unfinished run that isn't the starter's, such as one started before 0.19, returns an error rather than that run's ID. Await it as the tenant that built it, or centrally for a central start. A start built as one tenant and awaited as another, or centrally, returns an error, since the run's steps would otherwise run as whoever awaited it. That holds at whatever point it's moved, so it never hands one tenant another's run ID.
 - `tenancy::workflow::token(name)` returns `"tenant:{key}:{id}:{name}"` for the current tenant (including inside a workflow run that tenant started, even though `handle` starts outside the tenant), and `"central:{name}"` in the central context, so no central token is ever the text of a tenant's. Use it for `run.wait_for(..)` and `laravel::workflow::resume(..)`.

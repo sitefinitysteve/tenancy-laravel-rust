@@ -88,15 +88,17 @@ let key = tenancy::cache::key(&format!("login:{}", user.id));
 
 ### Login attempts
 
-Laravel's `auth.attempt(..).throttle(limit)` counts attempts under `login:{email}|{ip}`, with no tenant in the name. With a [tenant store](/guide/cache#tenant-stores) as your default, the store puts the tenant in the name, so it's fine. With the database cache store in `database` or `schema` isolation, that count is kept in the tenant's own database, so it's fine too. On a store every tenant shares, such as Redis or Laravel's `database` store with `rows` isolation, two tenants with a user `ada@example.com` share one count. A successful login at one tenant then clears the count at the other: someone who can sign in to their own tenant with that email can keep guessing the password at yours.
+To verify credentials without signing anyone in (for example, on an API route or before checking extra account rules), call `auth.validate(&email, &password).await?` after the tenant is identified. When your `User` model uses the tenant connection, `auth.validate` checks only the identified tenant's users; identification is not authorization, so verify the caller's access to the tenant separately.
 
-On a shared store, count login attempts yourself, with the tenant in the key. This is Laravel's [clearing attempts](https://github.com/laravel/rust-framework/blob/0.x/docs/rate-limiting.md#clearing-attempts) example, with `tenancy::cache::key` added:
+Laravel's `auth.attempt(..).throttle(limit)` counts attempts under `login:{email}|{network}` (an IPv4 address or an IPv6 `/64` network), with no tenant in the key. With a [tenant store](/guide/cache#tenant-stores) as your default, the store puts the tenant in the key, so it's fine. With the database cache store in `database` or `schema` isolation, that count is kept in the tenant's own database, so it's fine too. On a store every tenant shares, such as Redis or Laravel's `database` store with `rows` isolation, two tenants with a user `ada@example.com` share one count. A successful login at one tenant then clears the count at the other: someone who can sign in to their own tenant with that email can keep guessing the password at yours.
+
+On a shared store, count login attempts yourself with the tenant in the key and `ip_network()` for IPv6 `/64` grouping. This is Laravel's [clearing attempts](https://github.com/laravel/rust-framework/blob/0.x/docs/rate-limiting.md#clearing-attempts) example, with `tenancy::cache::key` added:
 
 ```rust
 let key = tenancy::cache::key(&format!(
     "login:{}|{}",
     login.email.ascii().to_lowercase(),
-    login.request().ip()
+    login.request().ip_network()
 ));
 
 rate_limit::attempt(&key, Limit::per_minute(5)).await??;

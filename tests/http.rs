@@ -831,6 +831,32 @@ async fn a_throttle_counts_each_tenants_requests_apart() -> laravel::Result<()> 
             .assert_status(429);
         app.get("/throttled").for_tenant(&globex).await.assert_ok();
 
+        // Changing addresses inside the same IPv6 /64 doesn't start another allowance.
+        let address =
+            |network, host| std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, network, 0, 0, 0, host);
+        for host in [1, 2] {
+            app.get("/throttled")
+                .with_ip(address(1, host))
+                .for_tenant(&acme)
+                .await
+                .assert_ok();
+        }
+        app.get("/throttled")
+            .with_ip(address(1, 3))
+            .for_tenant(&acme)
+            .await
+            .assert_status(429);
+        app.get("/throttled")
+            .with_ip(address(1, 3))
+            .for_tenant(&globex)
+            .await
+            .assert_ok();
+        app.get("/throttled")
+            .with_ip(address(2, 1))
+            .for_tenant(&acme)
+            .await
+            .assert_ok();
+
         // Laravel's own throttle, for contrast, counts the two tenants together.
         for _ in 0..2 {
             app.get("/throttled-together")
@@ -1224,6 +1250,85 @@ async fn a_queued_sign_in_record_holds_only_who_signed_in_as_whom() -> laravel::
         assert!(!payload.contains("/dashboard"), "{payload}");
         assert!(!payload.contains("alice"), "{payload}");
 
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_tenant_key_is_rejected_in_the_callers_language() -> laravel::Result<()> {
+    use laravel::validation::{Validate, ValidationError};
+    struct Translations;
+    impl laravel::foundation::ServiceProvider for Translations {
+        fn register(&self, app: &mut laravel::container::Registrar) {
+            app.translations(laravel::embed!("tests/lang"));
+        }
+    }
+    #[derive(Validate)]
+    struct SignUp {
+        #[validate(required, tenancy::validation::TenantKey)]
+        slug: String,
+    }
+
+    let app = common::create_from(common::configure().with_providers(|providers| {
+        providers.add(Translations);
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let check = async |locale: &str, message: &str| {
+            laravel::lang::set_locale(locale);
+            tokio::task::yield_now().await;
+            let form = SignUp {
+                slug: "www".to_owned(),
+            };
+            let Err(ValidationError::Invalid(invalid)) = form.validate().await else {
+                panic!("a reserved tenant key was accepted")
+            };
+            assert_eq!(invalid.errors()["slug"], [message]);
+        };
+        let globex = tenant("globex").await?;
+        tokio::join!(
+            acme.run(check("fr", "Ce nom est déjà pris.")),
+            globex.run(check("en", "The slug has already been taken."))
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_api_request_checks_credentials_only_at_the_identified_tenant() -> laravel::Result<()> {
+    use common::User;
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        for slug in ["acme", "globex"] {
+            let tenant = tenant(slug).await?;
+            tenant
+                .run(async {
+                    create!(User {
+                        name: slug,
+                        email: "sam@example.com",
+                        password: slug
+                    })
+                    .await
+                })
+                .await?;
+        }
+        for (slug, password, expected) in [
+            ("acme", "acme", "acme"),
+            ("globex", "acme", "guest"),
+            ("globex", "globex", "globex"),
+            ("acme", "globex", "guest"),
+        ] {
+            let response = app
+                .get(format!("/api/validate/{password}"))
+                .header("x-tenant", slug)
+                .await;
+            response.assert_ok();
+            assert_eq!(response.text(), expected);
+        }
         Ok(())
     })
     .await

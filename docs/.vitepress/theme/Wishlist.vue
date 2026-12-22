@@ -13,6 +13,7 @@ const groups = [
   .map((g) => ({ ...g, wishes: data.wishes.filter((w) => w.tier === g.key) }))
   .filter((g) => g.wishes.length)
 
+const landed = data.wishes.filter((w) => w.status === 'landed').length
 const planned = data.wishes.filter((w) => w.status === 'planned').length
 
 function esc(s: string): string {
@@ -38,8 +39,9 @@ function linkLabel(url: string): string {
       <h1 class="wl-title">What multi-tenant apps need from Laravel Rust</h1>
       <p v-for="(p, i) in data.intro" :key="i" class="wl-lede" v-html="inline(p)" />
       <p class="wl-summary">
-        {{ data.wishes.length }} gaps:
-        <template v-for="(g, i) in groups" :key="g.key"><a :href="`#${g.key}`">{{ g.wishes.length }} {{ g.short }}</a>{{ i < groups.length - 1 ? ', ' : '. ' }}</template>
+        {{ data.wishes.length - landed }} gaps remaining.
+        <template v-for="(g, i) in groups" :key="g.key"><a :href="`#${g.key}`">{{ g.wishes.filter((w) => w.status !== 'landed').length }} {{ g.short }}</a>{{ i < groups.length - 1 ? ', ' : '. ' }}</template>
+        <template v-if="landed">{{ landed }} shipped. </template>
         <template v-if="planned">{{ planned }} planned upstream.</template>
       </p>
       <p class="wl-source">

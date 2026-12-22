@@ -2,27 +2,21 @@
 
 <!-- Rendered at https://sitefinitysteve.github.io/tenancy-laravel-rust/wishlist. The page reads this file. -->
 
-Stock `laravel/framework` features a multi-tenant, multi-language SaaS app depends on that Laravel Rust
-doesn't have yet, checked against `laravel/rust-framework` `0.x` (`e36ee04`, 2026-12-13). Items are ordered
-from blockers down to minor gaps. Every numbered item ships in `laravel/framework` itself; separate Composer
-packages are listed at the end as crates. Thanks for shipping Precognition in #1127.
+This list tracks Laravel features that multi-tenant apps use, checked against Laravel Rust `0.5.0` on 22 December 2026. Shipped items keep their numbers so earlier links still work. Separate packages are listed at the end.
 
 ### 1. Translations (`__()`, `lang/` files)
 
-<!-- tier: blocker · status: open -->
+<!-- tier: blocker · status: landed -->
 
-A SaaS app with customers in more than one country renders every page, email and PDF in the user's language.
-Laravel Rust has no translation loader or helper yet, so every app has to build and maintain its own i18n layer.
+Laravel Rust 0.5 loads JSON files from `lang/`. Use `laravel::lang::get!` for translated text and `laravel::lang::set_locale` to choose the language for the current work.
 
 https://github.com/laravel/framework/blob/13.x/src/Illuminate/Translation/Translator.php
 
 ### 2. Localized validation messages
 
-<!-- tier: blocker · status: open -->
+<!-- tier: blocker · status: landed -->
 
-Validation errors have to come back in the user's language too. In Laravel Rust the built-in messages are
-English strings inside the framework, and custom messages are static attributes on structs, so they can't
-switch by locale at runtime.
+Laravel Rust 0.5 translates validation messages in the current locale, including messages from custom rules such as `tenancy::validation::TenantKey`.
 
 https://github.com/laravel/framework/blob/13.x/src/Illuminate/Translation/lang/en/validation.php
 
@@ -106,10 +100,9 @@ https://github.com/laravel/framework/blob/13.x/src/Illuminate/Support/Carbon.php
 
 <!-- tier: big · status: open -->
 
-Jobs like count refreshes, external syncs and media processing must not queue duplicates or run two copies at
-once. Laravel Rust has `debounce_for`, which is different: it delays every dispatch and runs the last one, and
-it checks debounce state before job middleware has switched to the tenant. Without unique jobs or overlap
-middleware, every app writes its own locking.
+Laravel Rust 0.4 added unique jobs. In 0.5 a dispatch returns `None` when another job holds its lock. Use `tenancy::cache::key` in `unique_id` to keep each tenant's locks separate.
+
+Job middleware to prevent two jobs from running at once is still missing. The scheduler's `without_overlapping` protects scheduled tasks only.
 
 https://github.com/laravel/framework/blob/13.x/src/Illuminate/Contracts/Queue/ShouldBeUnique.php
 https://github.com/laravel/framework/blob/13.x/src/Illuminate/Contracts/Queue/ShouldBeUniqueUntilProcessing.php
@@ -189,9 +182,7 @@ https://github.com/laravel/framework/blob/13.x/src/Illuminate/Validation/Rules/P
 
 <!-- tier: papercut · status: open -->
 
-In a multi-tenant app, two tenants can each have a user with the same email, so the login throttle key needs
-the tenant in it or they share a lockout counter. `auth.attempt(..).throttle(..)` hardcodes
-`login:{email}|{ip}`, so multi-tenant apps skip `.throttle()` and wire `laravel::rate_limit` by hand.
+Two tenants can each have a user with the same email. Laravel Rust 0.5 still keys the login throttle by email and client network, grouping IPv6 addresses by /64. On a shared store, include the tenant with `tenancy::cache::key` and use `laravel::rate_limit` until the login throttle accepts a custom key.
 
 https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/RateLimiter.php
 

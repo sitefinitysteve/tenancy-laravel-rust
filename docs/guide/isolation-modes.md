@@ -45,6 +45,8 @@ These are ordinary application migrations run with `migrate`. Do not create a `d
 
 `tenant.create_database()` does not create a database here; it validates the tenant's key and checks that row-level security is active. `tenant.drop_database()` deletes the tenant's rows from every tenant table in foreign-key order inside a single transaction, so either all of the tenant's data is removed or none of it is.
 
+Commit the tenant's central record before starting tenant work. A fresh connection checks the tenant key and primary key against committed data. It refuses a missing or mismatched owner, including a tenant you just created in an open central transaction.
+
 ### Reading across tenants
 
 For admin dashboards or reports that intentionally read across all tenants, configure a separate PostgreSQL connection whose role has `BYPASSRLS`, and use it explicitly where needed:
@@ -178,7 +180,7 @@ Details to keep in mind:
 
 ## A database for each tenant
 
-In `database` mode (the default), each tenant gets its own database on your database server (such as `tenant_acme`). This is the only supported mode on MySQL and SQLite. See the [tenants](/guide/tenants#the-tenants-database) and [migrations](/guide/migrations) guides for details.
+In `database` mode (the default), each tenant gets its own database on your database server (such as `tenant_acme`). This is the only supported mode on MySQL and SQLite. See the [tenants](/guide/tenants#the-tenant-s-database) and [migrations](/guide/migrations) guides for details.
 
 ### What a database doesn't stop on MySQL
 
@@ -260,7 +262,7 @@ If you run many active tenants at once, you can also put a connection pooler lik
 
 ### Short-lived passwords
 
-Laravel Rust 0.4 lets a connection sign in with a password that expires, such as an RDS IAM token, through a [`password_provider`](https://github.com/laravel/rust-framework/blob/0.x/docs/database.md#short-lived-passwords) on its config. Give your central connection one, and tenants' connections to the same server, as the same user, use it too: each tenant's pool asks it for a password whenever it opens a connection, and so do `create_database()`, `drop_database()`, and the package's checks.
+Laravel Rust 0.5 lets a connection sign in with a password that expires, such as an RDS IAM token, through a [`password_provider`](https://github.com/laravel/rust-framework/blob/0.x/docs/database.md#short-lived-passwords) on its config. Give your central connection one, and tenants' connections to the same server, as the same user, use it too: each tenant's pool asks it for a password whenever it opens a connection, and so do `create_database()`, `drop_database()`, and the package's checks.
 
 A tenant that signs in as anyone else never gets it. A tenant with a [server of its own](/guide/tenants#a-database-server-of-the-tenant-s-own) signs in with the credentials in that server's URL, and tenants with users of their own (`TENANCY_DATABASE_USERS`, `TENANCY_SCHEMA_USERS`) sign in with the passwords the package gives them. Your provider is never asked for them, so your central login's password never goes to another server.
 
@@ -268,12 +270,14 @@ A tenant that signs in as anyone else never gets it. A tenant with a [server of 
 
 A tenant's pool counts toward the limit whether a request, a job, or a scheduled loop opened it. A loop over every tenant in your web process closes the idle pools your web requests were using, and they reopen, and are checked again, the next time they're needed. Run scheduled loops and queue workers in processes of their own: each process has its own pools and its own limit. Count every process when you compare `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` with your server's `max_connections`.
 
-::: danger Never use a pooler in transaction mode with `rows` or `schema`
-In `rows` and `schema` modes, each connection in a tenant's pool configures its tenant once when it opens: `rows` sets the tenant for row-level security, `schema` sets the search path, and `TENANCY_SCHEMA_ROLES` sets the role. A pooler in transaction mode (PgBouncer's `pool_mode = transaction`, and many hosted "pooled" endpoints) hands that server connection to other clients between transactions, so another tenant's queries can run with this tenant's settings, and this tenant's next transaction can land on another tenant's connection. Connect directly or through a pooler in session mode. `database` mode names the database in the connection itself, so it is unaffected.
+::: danger Never use a pooler in transaction mode with `rows`, `schema`, or PostgreSQL administration
+In `rows` and `schema` modes, each connection in a tenant's pool configures its tenant once when it opens: `rows` sets the tenant for row-level security, `schema` sets the search path, and `TENANCY_SCHEMA_ROLES` sets the role. A pooler in transaction mode (PgBouncer's `pool_mode = transaction`, and many hosted "pooled" endpoints) hands that server connection to other clients between transactions, so another tenant's queries can run with this tenant's settings, and this tenant's next transaction can land on another tenant's connection. Connect directly or through a pooler in session mode. Use a direct or session-mode connection for PostgreSQL database and role administration in `database` mode too: a transaction-mode pooler can switch server sessions without the client reconnecting, dropping advisory locks and `SET ROLE` state.
 :::
 
 ## Testing
 
 The package's own test suite runs every isolation mode on PostgreSQL. When using Laravel's `refresh_database`, each test runs against an isolated copy of your central database, and `rows` and `schema` tenants share that copy.
 
-In those tests, each tenant connection runs inside its own transaction that rolls back when the test finishes. In a `rows` test, uncommitted writes made by a tenant are visible to that tenant, and invisible to the central context or other connections.
+In `rows` mode, a `refresh_database` test skips the connection's ownership lookup because the central test transaction never commits. The role check still runs. Use a test without `refresh_database` to verify reconnects after a key changes hands.
+
+With `refresh_database`, each tenant connection runs inside its own transaction that rolls back when the test finishes. In a `rows` test, uncommitted writes made by a tenant are visible to that tenant, and invisible to the central context or other connections.

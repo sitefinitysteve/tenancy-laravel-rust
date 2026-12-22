@@ -32,7 +32,7 @@ impl Tenancy {
         server.max_connections = 1;
         server.password_provider = self.password_provider_for(url)?;
 
-        db::manager().connect(server)
+        db::manager().connect(single_session(server)?)
     }
 
     /// A connection to the server at `url`, like [`server`](Self::server), that the application's
@@ -46,7 +46,7 @@ impl Tenancy {
         server.max_connections = 1;
         server.password_provider = self.password_provider_for(url)?;
         let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
-        let connection = manager.connect(server)?;
+        let connection = manager.connect(single_session(server)?)?;
 
         Ok((manager, connection))
     }
@@ -58,48 +58,33 @@ impl Tenancy {
     /// The password is set every time, so it follows a new `APP_KEY`. PostgreSQL is sent a SCRAM
     /// verifier of it, never the password itself, on a connection the application's query
     /// listeners don't hear: a server that logs statements logs nothing anyone can sign in with.
-    async fn let_role_sign_in(&self, tenant: &Entry, role: &str) -> Result<()> {
+    async fn let_role_sign_in(
+        &self,
+        unheard: &Connection,
+        tenant: &Entry,
+        role: &str,
+    ) -> Result<()> {
         let schema = quote(role, '"');
         let password = self.schema_password(role, &tenant.id)?;
         let verifier = scram_verifier(&password, laravel::str::random(16).as_bytes())?;
-        let mut config = self.shared_database()?;
-        config.max_connections = 1;
-        config.read = None;
-        config.write = None;
-        let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
-        let unheard = manager.connect(config)?;
-        let set = async {
-            for sql in [
-                format!(
-                    "ALTER ROLE {schema} LOGIN PASSWORD {}",
-                    quote(&verifier, '\'')
-                ),
-                format!(
-                    "ALTER ROLE {schema} SET search_path TO {}",
-                    self.schema_path(role)?
-                ),
-            ] {
-                unheard
-                    .query(AssertSqlSafe(sql))
-                    .statement()
-                    .await
-                    // The database's own error is left out: the statement carries the role's
-                    // password verifier, which no log should hold.
-                    .map_err(|_| {
-                        laravel::Error::msg(format!(
-                            "the PostgreSQL role `{role}` couldn't be let sign in: your application's role \
-                             needs the right to change it, such as `CREATEROLE`. The server's error is left out because the statement carries the \
-                             role's password verifier"
-                        ))
-                    })?;
-            }
-
-            Ok(())
+        for sql in [
+            format!(
+                "ALTER ROLE {schema} LOGIN PASSWORD {}",
+                quote(&verifier, '\'')
+            ),
+            format!(
+                "ALTER ROLE {schema} SET search_path TO {}",
+                self.schema_path(role)?
+            ),
+        ] {
+            unheard
+                .query(AssertSqlSafe(sql))
+                .statement()
+                .await
+                .map_err(|_| role_password_error(role))?;
         }
-        .await;
-        unheard.close().await;
 
-        set
+        Ok(())
     }
 
     /// In tests, drops the databases that finished test runs left behind, once.
@@ -132,12 +117,7 @@ impl Tenancy {
     /// a schema. They mustn't join a transaction the caller has open on the central connection,
     /// which the tenant's own connection couldn't see into.
     pub(crate) fn schemas(&self) -> Result<Connection> {
-        let mut central = self.shared_database()?;
-        central.max_connections = 1;
-        central.read = None;
-        central.write = None;
-
-        db::manager().connect(central)
+        db::manager().connect(single_session(self.shared_database()?)?)
     }
 
     /// Creates the tenant's database, or its schema. One that already exists is left as it is.
@@ -161,7 +141,13 @@ impl Tenancy {
         }
         self.refuse_shared(tenant, &database).await?;
         if self.isolation()? == Isolation::Schema {
-            let central = self.schemas()?;
+            // Keep password changes on the session that holds the role lock. Its private
+            // manager keeps the verifier out of application query logs.
+            let central = if self.config.schema_roles && self.config.schema_users {
+                private_session(self.shared_database()?)?
+            } else {
+                self.schemas()?
+            };
             let swept = self
                 .sweep
                 .lock()
@@ -217,7 +203,7 @@ impl Tenancy {
                     }
                 }
                 if self.config.schema_roles && self.config.schema_users {
-                    self.let_role_sign_in(tenant, &database).await?;
+                    self.let_role_sign_in(&central, tenant, &database).await?;
                 }
 
                 self.claim(tenant, &database, false).await
@@ -391,7 +377,9 @@ impl Tenancy {
         password: &str,
     ) -> Result<()> {
         let quoted = quote(role, '"');
-        let server = self.server(url, Driver::Postgres)?;
+        let mut config = ConnectionConfig::new(tenant_url(url, "postgres")?);
+        config.password_provider = self.password_provider_for(url)?;
+        let server = private_session(config)?;
         let given = async {
             let version = server
                 .query("SELECT current_setting('server_version_num')")
@@ -467,7 +455,7 @@ impl Tenancy {
                      own and your application's: your application's role must own the database"
                 )));
             }
-            self.set_role_password(url, role, password).await
+            Self::set_role_password(&server, role, password).await
         }
         .await;
         server.close().await;
@@ -516,34 +504,19 @@ impl Tenancy {
 
     /// Lets the PostgreSQL role sign in with `password`. PostgreSQL is sent a SCRAM verifier of it,
     /// never the password itself, on a connection the application's query listeners don't hear.
-    async fn set_role_password(&self, url: &str, role: &str, password: &str) -> Result<()> {
+    async fn set_role_password(unheard: &Connection, role: &str, password: &str) -> Result<()> {
         let verifier = scram_verifier(password, laravel::str::random(16).as_bytes())?;
-        let mut config = ConnectionConfig::new(tenant_url(url, "postgres")?);
-        config.max_connections = 1;
-        config.password_provider = self.password_provider_for(url)?;
-        let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
-        let unheard = manager.connect(config)?;
         let sql = format!(
             "ALTER ROLE {} LOGIN NOINHERIT PASSWORD {}",
             quote(role, '"'),
             quote(&verifier, '\'')
         );
-        let set = unheard
+        unheard
             .query(AssertSqlSafe(sql))
             .statement()
             .await
-            .map(drop);
-        unheard.close().await;
-
-        // The database's own error is left out: the statement carries the role's password
-        // verifier, which no log should hold.
-        set.map_err(|_| {
-            laravel::Error::msg(format!(
-                "the PostgreSQL role `{role}` couldn't be let sign in: your application's role needs \
-                 `CREATEROLE`. The server's error is left out because the statement carries the role's \
-                 password verifier"
-            ))
-        })
+            .map(drop)
+            .map_err(|_| role_password_error(role))
     }
 
     /// Drops the tenant's database, and closes the application's connections to it first.
@@ -760,10 +733,9 @@ impl Tenancy {
         crate::provisioning::refuse_drop(self, tenant).await?;
         let database = self.database(&tenant.key, tenant.database.as_deref())?;
         let isolation = self.isolation()?;
-        // With shared tables or a schema, the drop waits for every piece of the tenant's work to
-        // end, and the work asking for it would be waiting for itself. A database of its own is
-        // dropped from under it instead, which ends what it's still doing there.
-        if matches!(isolation, Isolation::Rows | Isolation::Schema) && scope::runs_as(&tenant.key) {
+        // The drop waits for every piece of bound work, including one between attempts of
+        // a query. Work asking for its own drop would be waiting for itself.
+        if scope::runs_as(&tenant.key) {
             return Err(laravel::Error::msg(format!(
                 "the tenant `{}` can't be deleted from its own work: delete it from central work, \
                  such as a central request, a job that isn't `TenantAware`, or a command",
@@ -1152,7 +1124,8 @@ impl Tenancy {
                 self.load_dump(tenant, &pool, dump.as_ref()).await?;
                 return framework::migrate(pool, &self.migrations, starting).await;
             }
-            let mut config = self.connection_config(tenant)?;
+            let database = self.database(&tenant.key, tenant.database.as_deref())?;
+            let mut config = self.pool_config(tenant, &database)?;
             config.max_connections = 1;
             let own = db::manager().connect(config)?;
             let ran = async {
@@ -1215,7 +1188,9 @@ impl Tenancy {
             // `pg_dump` locks every table it dumps, and the tenant's own role may not lock the
             // record of whose the database is, so it's dumped as your application's role.
             let database = self.database(&tenant.key, tenant.database.as_deref())?;
-            let (connection, _) = self.identity_connection(tenant, &database)?;
+            // The dump tool opens its own connections and asks for each password. It
+            // doesn't hold a role lock or change the database.
+            let connection = db::manager().connect(self.identity_config(tenant, &database)?)?;
             let dumped = framework::dump(&connection, path).await;
             connection.close().await;
             drop(bound);
@@ -1757,6 +1732,72 @@ async fn exists(server: &Connection, database: &str) -> Result<bool> {
     let rows = server.query(AssertSqlSafe(sql)).select().await?;
 
     Ok(!rows.is_empty())
+}
+
+/// The server error could include the statement and its password verifier.
+fn role_password_error(role: &str) -> laravel::Error {
+    laravel::Error::msg(format!(
+        "the PostgreSQL role `{role}` couldn't be let sign in: your application's role needs \
+         the right to change it, such as `CREATEROLE`. The server's error is left out because \
+         the statement carries the role's password verifier"
+    ))
+}
+
+/// The session that locks and changes a login role must also keep its verifier private.
+fn private_session(config: ConnectionConfig) -> Result<Connection> {
+    let manager = DatabaseManager::new(&Database::default(), &laravel::config().app.base_path);
+    manager.connect(single_session(config)?)
+}
+
+/// Keep a sequence of administrative statements on one physical session. A new session would
+/// have lost the advisory lock and any SET ROLE. It could also repeat a DROP whose reply was
+/// lost after the server committed it. Some statements cannot run inside a transaction.
+///
+/// Laravel calls the password provider before opening each physical connection, including when
+/// it replaces a pool for a retry. Only the first open may proceed, even with a static login.
+pub(crate) fn single_session(mut config: ConnectionConfig) -> Result<ConnectionConfig> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let Source::Url(url) = &config.source else {
+        return Err(laravel::Error::msg(
+            "tenant administration needs a database URL",
+        ));
+    };
+    if url.starts_with("sqlite:") {
+        return Ok(config);
+    }
+    let parsed = url::Url::parse(url)?;
+    let mut password = crate::tenancy::percent_decoded(parsed.password().unwrap_or_default());
+    if matches!(parsed.scheme(), "postgres" | "postgresql") {
+        for (key, value) in parsed.query_pairs() {
+            if key == "password" {
+                password = value.into_owned();
+            }
+        }
+    }
+    let provider = config.password_provider.take();
+    let opened = AtomicBool::new(false);
+    config.max_connections = 1;
+    config.read = None;
+    config.write = None;
+    config.idle_timeout = None;
+    config.max_lifetime = None;
+    Ok(config.password_provider(move |request| {
+        let replaced = opened.swap(true, Ordering::SeqCst);
+        let provider = provider.clone();
+        let password = password.clone();
+        async move {
+            if replaced {
+                return Err(laravel::Error::msg(
+                    "the database session was lost during tenant administration, so the operation stopped",
+                ));
+            }
+            match provider {
+                Some(provider) => provider.password(request).await,
+                None => Ok(password),
+            }
+        }
+    }))
 }
 
 #[cfg(test)]

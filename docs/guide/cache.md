@@ -61,7 +61,7 @@ Names are stored so you can read them: acme's `report` is `acme_production_:tena
 `tenant-redis` needs the package's `redis` feature, which turns on Laravel's Redis support too:
 
 ```toml
-tenancy = { package = "tenancy-laravel-rust", version = "0.20", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.21", features = ["redis"] }
 ```
 
 It uses the value and lock connections of your `redis` cache store, so its entries go wherever your Redis cache settings send them. The application refuses to boot when `tenant-redis` is in use without the feature, without a `redis` cache store, or with a connection your Redis settings don't define.
@@ -329,6 +329,8 @@ Inside the `acme` tenant whose primary key is `7`, this returns `tenant:acme:7:v
 ::: warning This one is on you
 Laravel Rust does not currently let packages attach an automatic prefix to every Redis command, so keys written without `tenancy::redis::key` are shared between tenants. [`tenant-redis`](#tenant-redis) covers the cache, not direct commands.
 :::
+
+For AI and semantic search embeddings, [point `AI_EMBEDDINGS_CACHE_STORE` at a tenant store](/guide/search#embedding-caches) (`tenant-database` or `tenant-redis`). That isolates cached embeddings per tenant while keeping your default cache store shared for unique and debounced job locks.
 
 ## What Laravel keeps in the cache for you
 

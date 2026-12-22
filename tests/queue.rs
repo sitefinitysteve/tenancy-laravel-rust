@@ -2,6 +2,7 @@ mod common;
 
 use common::{Project, RecordTenant, tenant};
 use futures_util::FutureExt;
+use laravel::lang;
 use laravel::model::create;
 use laravel::queue::{Queueable, job};
 use tenancy::queue::TenantAware;
@@ -1666,4 +1667,64 @@ async fn a_job_whose_tenant_goes_down_while_it_waits_for_room_waits_too(
     assert!(acme.run(names()).await?.is_empty());
 
     Ok(())
+}
+
+#[derive(Queueable)]
+struct RecordLocale;
+
+#[job(unique)]
+impl RecordLocale {
+    fn unique_id(&self) -> String {
+        tenancy::cache::key("report")
+    }
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project {
+            name: format!("{}:{}", tenancy::key().expect("tenant"), lang::locale())
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_worker_keeps_the_dispatching_language_and_unique_lock_per_tenant() -> laravel::Result<()>
+{
+    let app = common::configure_with([("QUEUE_CONNECTION", "database"), ("CACHE_STORE", "memory")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        lang::set_locale("en");
+        let dispatch = |locale: &'static str| async move {
+            assert_eq!(lang::locale(), "en");
+            lang::set_locale(locale);
+            tokio::task::yield_now().await;
+            tenancy::central(async {
+                assert_eq!(lang::locale(), locale);
+                assert_eq!(tenancy::key(), None);
+                lang::set_locale("de");
+            })
+            .await;
+            assert_eq!(lang::locale(), locale);
+            assert!(RecordLocale.dispatch().await?.is_some());
+            assert!(RecordLocale.dispatch().await?.is_none());
+            Ok::<_, laravel::Error>(())
+        };
+        let (a, b) = tokio::join!(acme.run(dispatch("fr")), globex.run(dispatch("es")));
+        a?;
+        b?;
+        assert_eq!(lang::locale(), "en");
+        app.command("queue:work --stop-when-empty")
+            .await
+            .assert_successful();
+        assert_eq!(acme.run(common::names()).await?, ["acme:fr"]);
+        assert_eq!(globex.run(common::names()).await?, ["globex:es"]);
+        assert!(common::names().await?.is_empty());
+        assert_eq!(lang::locale(), "en");
+        Ok(())
+    })
+    .await
 }

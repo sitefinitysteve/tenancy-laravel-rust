@@ -13,12 +13,12 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `Tenant` base model | Your own model with `impl Tenantable` |
 | `CentralConnection` trait | `#[model(connection = "..")]` |
 | `InitializeTenancyBySubdomain` | `IdentifyTenant` (registered automatically) |
-| `InitializeTenancyByDomain` | [`Tenantable::find_by_domain`](/guide/identification#a-domain-of-the-tenants-own) |
+| `InitializeTenancyByDomain` | [`Tenantable::find_by_domain`](/guide/identification#a-domain-of-the-tenant-s-own) |
 | `InitializeTenancyByRequestData` | [`TENANCY_HEADER`](/guide/identification#a-header-that-names-the-tenant) |
 | `InitializeTenancyByPath` | [`IdentifyTenantByPath`](/guide/identification#a-path-that-names-the-tenant) |
 | `InitializeTenancyByOriginHeader` | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) |
 | `BroadcastChannelPrefixBootstrapper` | [`tenancy::broadcast::channel`](/guide/broadcasting) |
-| `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenants-channel) parameter |
+| `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenant-s-channel) parameter |
 | `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
 | `RootUrlBootstrapper` | [`tenancy::url::to(..)`](/guide/files-and-urls#urls) for the current tenant, or `tenant.url(..)` for any tenant |
 | `CacheTenancyBootstrapper` | A [tenant store](/guide/cache#tenant-stores): `tenant-memory`, `tenant-database` or `tenant-redis` |
@@ -28,7 +28,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::rows::belongs_to_tenant` |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` with [`TENANCY_SCHEMA_USERS=true`](/guide/isolation-modes#a-user-for-each-tenant) |
 | `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
-| `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenants-own) |
+| `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenant-s-own) |
 | Maintenance mode | [`impl MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()` on `TenancyServiceProvider` |
 | Pending tenants | [`impl HasPending`](/guide/tenants#pending-tenants) + `.pending_tenants()` on `TenancyServiceProvider` |
 | `central_connection`, `CentralConnection` | Your default connection with `#[model(connection = "..")]`; [`TENANCY_STRICT`](/guide/central#strict-mode) rejects unscoped work |
@@ -49,8 +49,8 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `drop_tenant_databases_on_migrate_fresh` | Run [`tenants:drop`](/guide/commands#tenants-drop) before `migrate:fresh` |
 | `RedisTenancyBootstrapper` | [`tenancy::redis::key`](/guide/cache#redis) |
 | Scout integration | Default `database` search engine, which [queries tenant tables directly](/guide/search) |
-| `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenants-files) route handler |
-| `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesnt-stop-on-mysql) |
+| `TenantAssetController`, `tenant_asset()` | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenant-s-files) route handler |
+| `PermissionControlledMySQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesn-t-stop-on-mysql) |
 | `PermissionControlledPostgreSQLDatabaseManager` | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL 15+ |
 | `Jobs\CreateDatabase` + `Jobs\MigrateDatabase` | `tenant.create_database()`, or [`tenant.provision()`](/guide/provisioning) to run it in the background |
 | `Jobs\DeleteDatabase` | `tenant.drop_database()`, or [`tenant.deprovision()`](/guide/tenants#tearing-a-tenant-down-now) for a teardown that resumes after a failure |
@@ -79,7 +79,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `PreventAccessFromUnwantedDomains` | `RequireTenant`, `RequireCentral` | Matches Laravel Rust's `RequireVerifiedEmail`; unknown hosts already return `404` globally |
 | `central_connection`, `CentralConnection` | Default connection | Keeps one connection name and one pool for central |
 | `tenancy.database.prefix` | `TENANCY_DATABASE_PREFIX` | Configuration uses environment variables, matching Laravel Rust |
-| `tenancy_db_name` | [`Database::column(Tenant::database)`](/guide/tenants#the-tenants-database) in `Tenantable::database()` | A typed column on your model instead of a magic attribute |
+| `tenancy_db_name` | [`Database::column(Tenant::database)`](/guide/tenants#the-tenant-s-database) in `Tenantable::database()` | A typed column on your model instead of a magic attribute |
 | `DatabaseTenancyBootstrapper::$harden` | Always on | Checked before a tenant's pool is first used, then once every `TENANCY_CHECK_INTERVAL` seconds (default `60`) rather than on every request. Set it to `0` to check every time, as `$harden` does. See [How tenants are kept apart](/guide/isolation) |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | `Tenantable::database_server()` | Single connection URL, matching `DATABASE_URL` |
 | `Jobs\CreateDatabase`, `Jobs\MigrateDatabase` | `tenant.create_database()`, or `tenant.provision()` | A direct call, or a [provisioning](/guide/provisioning) recipe whose steps survive a crash and keep the tenant closed until they finish. For jobs that run once a tenant is ready, start a chain from [`TenantReady`](/guide/tenants#tenantready) |
@@ -126,10 +126,10 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - `tenants:run` for any command: only commands you [register](/guide/commands#tenants-run) can be run for each tenant, since Laravel Rust can't run a command by its name.
 - [Provisioning](/guide/provisioning) with shared tables or pending tenants: `.provision_with` is refused with `TENANCY_ISOLATION=rows` or `.pending_tenants()`.
 - Mail settings for each tenant: keep a sender address in [tenant settings](/guide/tenants#settings) and set it on each message yourself.
-- Backups and restore: Laravel Rust 0.4 gives a package no database dump that includes data.
+- Backups and restore: Laravel Rust 0.5 gives a package no database dump that includes data.
 - Stopping an impersonation without logging out: an admin who [impersonates](/guide/impersonation) a user stays signed in as them until they log out. Signing in dispatches `ImpersonationSignedIn`, but nothing announces the end.
 - Closing and tearing down tenants with [shared tables](/guide/isolation-modes#shared-tables): a closed tenant's key would be free before its rows were deleted, so `.closing_tenants` and `.deprovisioning()` are refused with `TENANCY_ISOLATION=rows`.
 - Prefixing memoized keys for you: Laravel Rust's `cache::memo()` finds a memo by the key you pass before any store sees it, so even a [tenant store](/guide/cache#tenant-stores) can't keep a memo read on both sides of identification apart. Use `tenancy::cache::key` for memoized keys.
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
-- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.4 dispatches no event before it drops tables, so run `tenants:drop` first.
+- Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.5 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.

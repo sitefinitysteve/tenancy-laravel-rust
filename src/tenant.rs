@@ -1356,6 +1356,8 @@ pub(crate) struct Catalog {
     pub model: &'static str,
     /// The table the tenants are kept in, in the central database.
     pub table: &'static str,
+    pub primary_key: &'static str,
+    pub route_key: &'static str,
     pub find: Find,
     /// Finds the tenant whose primary key, as text, is the one given, read from the central
     /// database's writer.
@@ -1682,6 +1684,8 @@ impl Catalog {
             }),
             model: T::META.name,
             table: T::META.table,
+            primary_key: T::META.key.name(),
+            route_key: T::META.route_key,
             find: Arc::new(move |key| {
                 Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(entry)) })
             }),

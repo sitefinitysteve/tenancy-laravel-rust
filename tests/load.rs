@@ -423,13 +423,6 @@ async fn workers_running_at_once_run_each_job_as_its_tenant() -> laravel::Result
 
 #[laravel::test]
 async fn tenants_deleted_and_recreated_under_load_never_reach_each_other() -> laravel::Result<()> {
-    // Keys are given to new tenants while other work runs, and while the old tenants' work may
-    // still be in flight. With a schema, a drop waits for such work to end instead, and gives up
-    // if it doesn't, so the old work can never be in flight:
-    // `with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`.
-    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
-        return Ok(());
-    }
     let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "3")]);
 
     app.scope(async || {
@@ -446,38 +439,32 @@ async fn tenants_deleted_and_recreated_under_load_never_reach_each_other() -> la
         }
 
         for _ in 0..3 {
-            // Work bound to each tenant, still running when it's replaced. It reads once before,
-            // then waits until every key has a new owner and reads again.
-            let (replaced, waiting) = tokio::sync::watch::channel(false);
-            let stragglers: Vec<_> = current
-                .values()
-                .map(|tenant| {
-                    let mark = format!("{}#{}", tenant.slug, tenant.id);
-                    let tenant = tenant.clone();
-                    let mut waiting = waiting.clone();
-                    laravel::task::spawn(async move {
-                        tenant
-                            .run(async {
-                                let before = names().await;
-                                let _ = waiting.wait_for(|replaced| *replaced).await;
-                                let mut after = Vec::new();
-                                for _ in 0..5 {
-                                    after.push(names().await);
-                                    tokio::task::yield_now().await;
-                                }
-
-                                (mark, before, after)
-                            })
-                            .await
-                    })
-                })
-                .collect();
-            // Every straggler has read once, and holds its tenant's connection.
-            tokio::task::yield_now().await;
-
+            // Each drop must let the old work finish before the key changes hands.
+            // Keep reading under load until the pool is withdrawn.
+            let replace = current.values().map(|old| async move {
+                let mark = format!("{}#{}", old.slug, old.id);
+                let (started, waiting) = tokio::sync::oneshot::channel();
+                let busy = old.run(async {
+                    assert_eq!(names().await?, [mark.as_str()]);
+                    let _ = started.send(());
+                    while let Ok(read) = names().await {
+                        assert_eq!(read, [mark.as_str()]);
+                        tokio::task::yield_now().await;
+                    }
+                    Ok::<_, laravel::Error>(())
+                });
+                let drop = async {
+                    waiting.await?;
+                    old.drop_database().await
+                };
+                tokio::try_join!(busy, drop)?;
+                Ok::<_, laravel::Error>(())
+            });
+            for result in join_all(replace).await {
+                result?;
+            }
             for key in keys {
                 let old = current.remove(key).expect("a tenant");
-                old.drop_database().await?;
                 Tenant::query()
                     .filter(Tenant::id.eq(old.id))
                     .delete()
@@ -488,16 +475,6 @@ async fn tenants_deleted_and_recreated_under_load_never_reach_each_other() -> la
                     .await?;
                 current.insert(key, new);
                 tokio::task::yield_now().await;
-            }
-
-            let _ = replaced.send(true);
-            for straggler in stragglers {
-                let (mark, before, after) = straggler.await.expect("no panic");
-                assert_eq!(before?, vec![mark.clone()]);
-                // Once its tenant is gone, its work fails: it never reads the new owner's data.
-                for read in after {
-                    assert!(read.is_err(), "{mark} read {read:?}");
-                }
             }
         }
 

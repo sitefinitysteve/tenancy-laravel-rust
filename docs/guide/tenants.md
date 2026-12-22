@@ -77,6 +77,19 @@ impl Tenantable for Tenant {
 
 If you override `tenant_key`, make sure it matches the model's `route_key`, since incoming requests look up tenants by `route_key`.
 
+### Choosing a language
+
+After identification, set the caller's language (or fall back to the tenant's default) once in your request middleware:
+
+```rust
+laravel::lang::set_locale("fr");
+let title = laravel::lang::get!("Projects");
+```
+
+Put translations in `lang/<locale>.json` (for example, `lang/fr.json`). Translating `"The :attribute has already been taken."` (such as `{"The :attribute has already been taken.": "Ce nom est déjà pris."}`) localizes `TenantKey` rejections for reserved keys as well as uniqueness failures. The package's signed-link refusal messages (`"this link was signed for a tenant"` and `"this link was signed for another tenant"`) read from your translations too.
+
+Entering another tenant or calling `tenancy::central(..)` from a tenant copies the caller's language. Changes in that new context stay there. Re-entering the current tenant or calling `central` while already central can reuse the caller's context, so language changes can persist after the block returns. Tasks sharing a context share its language. Queued jobs carry the dispatching locale to the worker. A locale never identifies a tenant.
+
 ## The tenant's database
 
 By default, each tenant's database is named `<prefix><key>` (for example, `tenant_acme`). You can change the prefix with `TENANCY_DATABASE_PREFIX`.
@@ -133,10 +146,10 @@ acme.drop_database().await?;     // drops the database and all of its data
 
 `drop_database()` closes the tenant's connection pool first, so no new work starts on it, then waits for work that's still using the tenant's database, such as an open transaction or a streamed export, before it deletes anything. It waits up to `TENANCY_DROP_WAIT` seconds (default: `30`). If the work isn't done by then, nothing is dropped and `drop_database()` returns an error, so you can try again. That way a late write from a deleted tenant can't land in a database, schema, or set of rows that a new tenant later gets under the same key.
 
-No new work starts as the tenant while the drop is under way. With `rows` or `schema` isolation, the drop waits for every piece of the tenant's work to end, so it's refused from the tenant's own work, which would wait for itself: call it from central work instead.
+Call `drop_database()` from central work (a central route, a central job, or a console command). In every isolation mode it waits for all work bound to the tenant in this process, including work between queries or waiting for a retry. Calling it from the tenant's own work would wait for itself and fails immediately.
 
-::: warning
-Work in other processes isn't seen. Laravel Rust's pool (0.3 and 0.4) can still hand it a connection that a query was taking just as the pool closed. Stop a tenant's work before you delete it, and don't reuse its key straight away. See [Isolation](/guide/isolation).
+::: warning Drain other processes before reuse
+`drop_database()` can wait only for work in its own process. Before deleting a tenant or reusing its key or database name, stop new work, drain in-flight requests and jobs on every server and worker, and wait for `TENANCY_LOOKUP_CACHE` to expire. See [How tenants are kept apart](/guide/isolation).
 :::
 
 `create_database()` is idempotent. If the tenant's database already exists, it leaves existing data alone and only runs migrations that have not run yet, so you can safely retry it after a failure. It returns an error if the tenant's key is [reserved](/guide/identification#reserved-keys).
@@ -149,7 +162,7 @@ Each tenant's database (or schema) records which tenant it belongs to, by the te
 
 This is what keeps a database left behind from reaching a new tenant. If you delete a tenant's row without calling `drop_database()`, its database stays under the same name. A new tenant given the same key would find it, but the record names the old tenant's primary key, so `create_database()`, `run`, `tenants:migrate`, and `drop_database()` all refuse it with an error. Drop the old database by hand, or give the new tenant another database.
 
-A database that holds tables but no record, such as one made before version 0.17 or by something other than the package, is refused too. If you know it's the tenant's own, record it with [`tenants:adopt`](/guide/commands#tenants-adopt). The package always reads and writes the record as your application's role. With [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL, a tenant's role can't read or change it. With [schema roles](/guide/isolation-modes#what-a-schema-doesnt-stop), the tenant's role owns its schema, and a schema's owner may drop any table in it, the record included. That only locks the tenant out of its own schema: it gives no way into anyone else's. Don't name a table of your own `tenancy_identity`.
+A database that holds tables but no record, such as one made before version 0.17 or by something other than the package, is refused too. If you know it's the tenant's own, record it with [`tenants:adopt`](/guide/commands#tenants-adopt). The package always reads and writes the record as your application's role. With [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL, a tenant's role can't read or change it. With [schema roles](/guide/isolation-modes#what-a-schema-doesn-t-stop), the tenant's role owns its schema, and a schema's owner may drop any table in it, the record included. That only locks the tenant out of its own schema: it gives no way into anyone else's. Don't name a table of your own `tenancy_identity`.
 
 Inserting a tenant row does not automatically create its database. Database creation can fail midway, so you choose when to run it, whether directly during sign-up or in a background job.
 

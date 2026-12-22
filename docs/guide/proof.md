@@ -55,10 +55,29 @@ A request, job, or `run` block is bound to one tenant for its whole life, throug
 - [`the_current_tenant_follows_the_scope`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/scope.rs)
 - [`tenants_running_at_once_never_see_each_other`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/scope.rs)
 
+## Language and tenant identity
+
+The caller's language stays isolated per scope and carries to queued workers alongside tenant-scoped unique locks, and `auth.validate` checks credentials only against the identified tenant.
+
+- [`a_worker_keeps_the_dispatching_language_and_unique_lock_per_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/queue.rs)
+- [`a_tenant_key_is_rejected_in_the_callers_language`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`an_api_request_checks_credentials_only_at_the_identified_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+
+## Optional AI features
+
+These tests use tenant migrations (with shorter index names on MySQL for Laravel Rust `0.5.0`) and fake provider responses. They cover separate databases and schemas; shared tables need your own row-level security policies on both conversation tables.
+
+- [`a_user_cannot_resume_or_prune_another_tenants_conversation`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/ai.rs)
+- [`identical_embedding_requests_hit_only_the_callers_tenant_cache`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/ai.rs)
+
 ## Work that outlives its tenant
 
-A tenant can be deleted while some of its work is still running, such as a slow job or a streamed export, and its key given to a new tenant. That work fails from then on. It never reads the new tenant's data, and `Tenant::current()` never hands it the new tenant.
+An ordinary `drop_database()` waits for bound work in this process across every isolation mode. If a tenant row is replaced outside that path, the old scope still cannot become the next tenant. A pool that reconnects after a database, schema, or row set changes hands cannot read or update the successor's data, and a lost administrative session stops a role drop rather than reconnecting without its lock.
 
+- [`a_pool_cannot_reconnect_after_another_process_reuses_its_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/provisioning.rs)
+- [`a_reconnecting_pool_never_reads_or_writes_the_next_owners_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_reconnecting_pool_never_reads_or_writes_the_next_owners_rows`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs) (shared tables)
+- [`losing_the_session_that_locked_a_role_stops_the_drop`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL schemas, `TENANCY_SCHEMA_ROLES`)
 - [`work_still_running_when_its_tenant_is_deleted_never_reaches_the_next_owner_of_the_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`tenants_deleted_and_recreated_under_load_never_reach_each_other`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs)
 - [`a_tenant_isnt_dropped_while_its_work_still_holds_its_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -76,7 +95,7 @@ A tenant can be deleted while some of its work is still running, such as a slow 
 - [`a_record_detached_as_its_tenant_is_renamed_in_one_transaction_leaves_no_copy`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/sync.rs)
 - [`a_tenant_keeps_its_copies_when_its_key_changes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/sync.rs): an update that changes its key is refused and rolled back, and `rename` carries them
 
-It works because every connection pool a tenant opens gets a name no pool had before. Work holds the name of the pool it started on, so once that pool is closed, the work's next query has nowhere to go and fails. And `drop_database()` waits for work that's mid-query or mid-transaction to finish before it deletes anything, so nothing the old tenant writes lands after the delete:
+It works because every connection pool a tenant opens gets a name no pool had before. Work holds the name of the pool it started on, so once that pool is closed, the work's next query has nowhere to go and fails. `drop_database()` also waits for work between queries or retries.
 
 <figure class="sync-diagram-figure">
   <svg
@@ -142,8 +161,8 @@ It works because every connection pool a tenant opens gets a name no pool had be
 - [`a_tenant_whose_database_cant_be_checked_doesnt_run`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`no_two_tenants_can_share_a_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`the_central_password_provider_is_never_asked_for_a_tenants_own_server`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/scope.rs) (PostgreSQL and MySQL)
-- [`with_a_schema_a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL schemas)
-- [`with_a_schema_a_tenant_cant_be_dropped_from_its_own_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL schemas)
+- [`a_tenant_isnt_dropped_while_work_bound_to_it_could_still_write`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_tenant_cant_be_dropped_from_its_own_work`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`no_two_tenants_can_run_under_one_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_replica_thats_behind_cant_hide_the_tenant_a_database_belongs_to`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`no_tenant_can_be_given_a_connection_the_application_configures`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -313,7 +332,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_tenants_asset_is_served_only_to_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_channel_can_be_joined_only_from_that_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_search_finds_only_the_tenants_rows`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
-- [`a_throttle_counts_each_tenants_requests_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_throttle_counts_each_tenants_requests_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs): including IPv6 `/64` grouping per tenant
 - [`a_rate_limit_keyed_with_the_tenants_cache_key_counts_each_tenant_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_tenant_given_a_deleted_tenants_key_inherits_nothing_left_under_its_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_schema_is_dumped_without_its_data`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -691,7 +710,7 @@ The tests in [`tests/load.rs`](https://github.com/sitefinitysteve/tenancy-larave
 | [`an_impersonation_token_redeemed_many_times_at_once_signs_in_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 12 requests redeem one token at once. Exactly one signs in. |
 | [`many_sign_ups_at_once_each_get_a_pending_tenant_of_their_own`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 10 sign-ups race for 3 pending tenants. Each tenant goes to one sign-up. |
 | [`workers_running_at_once_run_each_job_as_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 3 queue workers at once drain jobs from 5 tenants and central. Each job runs once, as its tenant. |
-| [`tenants_deleted_and_recreated_under_load_never_reach_each_other`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | Tenants are deleted and their keys reused, three times over, while their old work is still running. The old work fails instead of reading the new tenants' data. |
+| [`tenants_deleted_and_recreated_under_load_never_reach_each_other`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | Drops withdraw busy pools and wait for their work to end. Each key changes hands three times. |
 | [`a_tenant_renamed_under_load_keeps_its_work_to_itself`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | A tenant moves to another database while work runs as it and as another tenant. |
 | [`with_a_wait_the_open_tenant_limit_holds_while_every_tenant_is_busy`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 20 tenants at once, with `TENANCY_OPEN_TENANT_WAIT` and room for 5 pools of one connection. No more than 5 pools are ever open, and on PostgreSQL the server never has more connections than the budget. |
 | [`with_a_wait_the_limit_holds_for_tenants_on_many_threads`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/load.rs) | 12 tenants on 4 threads race for room for 3 pools. No more than 3 are ever open. |
@@ -708,7 +727,7 @@ The tests in [`tests/load.rs`](https://github.com/sitefinitysteve/tenancy-larave
 
 Apart from the crash tests for provisioning and teardowns, which kill a worker process, the tests run in one process. Some things can't be shown that way, and some are left to your application:
 
-- **Work in another process.** `drop_database()` closes the tenant's pools, and waits for their work, in the process that calls it. A worker or server in another process that is still running the deleted tenant's work keeps its own pools until that work ends, and with `TENANCY_LOOKUP_CACHE` on it can go on finding the deleted tenant for that long. Don't give a deleted tenant's key to a new tenant until its jobs and requests have finished everywhere, and `TENANCY_LOOKUP_CACHE` has passed.
+- **Work in another process.** `drop_database()` closes the tenant's pools, and waits for their work, in the process that calls it. A pool in another process that reconnects checks ownership before running queries, but an already-open connection in another worker or web server can still be in flight until that work ends (PostgreSQL ends existing connections with `DROP DATABASE ... WITH (FORCE)`), and with `TENANCY_LOOKUP_CACHE` on that process can keep finding the deleted tenant until the cache expires. Drain work everywhere and wait out `TENANCY_LOOKUP_CACHE` before reusing a deleted tenant's key or database name.
 - **A reused primary key.** Every guarantee about a later tenant given a deleted tenant's key holds for a tenant with another primary key. A new tenant given the same primary key and key as a deleted one can't be told apart from it, by the package or by anything else: a `Tenant` value kept from before acts on it, and a database the old tenant left can be handed to it without provisioning. Never give a primary key to a second tenant. See [A primary key is for good](/guide/tenants#a-primary-key-is-for-good).
 - **Leftovers you named yourself.** The package's helpers put the tenant's primary key in their names, so a new tenant with a reused key starts clean. A cache key, file path, or channel you build from the tenant's key without them is shared with the next tenant given that key.
 - **A worker's lease while the last step runs.** Laravel renews a workflow run's lease every 20 seconds while a step runs. The step that makes a tenant ready does its work on a task of its own, so that renewal isn't held up. Showing it takes a 20-second race in real time, so no test does: it was checked by hand.
