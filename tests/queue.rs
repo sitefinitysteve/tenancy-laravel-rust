@@ -842,11 +842,11 @@ async fn a_job_whose_tenant_id_isnt_text_never_runs(app: Application) -> laravel
 #[laravel::test]
 async fn a_workflow_lookup_moved_to_another_tenant_while_it_reads_returns_an_error()
 -> laravel::Result<()> {
-    use futures_util::FutureExt;
     use tenancy::workflow::{find, start, token, waiting_for};
 
     let app = common::configure_with([
         ("QUEUE_CONNECTION", "database"),
+        ("DB_MAX_CONNECTIONS", "1"),
         ("WORKFLOW_STORE", "database"),
     ]);
     app.scope(async || {
@@ -857,43 +857,31 @@ async fn a_workflow_lookup_moved_to_another_tenant_while_it_reads_returns_an_err
         app.command("queue:work --stop-when-empty").await;
         let waiting = acme.run(async { token("decision") }).await;
 
-        // Each lookup starts as acme, which passes its check, and is left waiting on the store. A
-        // fast store can answer on the first poll, which finishes the lookup as acme, so that one
-        // is built again until one is left waiting.
-        let lookups = acme
+        globex
             .run(async {
-                let mut started = Vec::new();
-                for which in 0..2 {
-                    let waiting = waiting.clone();
-                    let build = move || -> futures_util::future::BoxFuture<'static, _> {
-                        if which == 0 {
-                            find(id).boxed()
-                        } else {
-                            waiting_for(waiting.clone()).boxed()
-                        }
-                    };
-                    let lookup = 'build: {
-                        for _ in 0..200 {
-                            let mut lookup = build();
-                            if futures_util::poll!(&mut lookup).is_pending() {
-                                break 'build lookup;
-                            }
-                        }
-                        panic!("the store always answered before it was read");
-                    };
-                    started.push(lookup);
+                let (lookup, by_token) = acme
+                    .run(async {
+                        // Hold the store's only connection so even a fast lookup must wait.
+                        let held = tenancy::central(async { laravel::db::begin().await }).await?;
+                        let mut lookup = find(id).boxed();
+                        let mut by_token = waiting_for(waiting).boxed();
+                        assert!(futures_util::poll!(&mut lookup).is_pending());
+                        assert!(futures_util::poll!(&mut by_token).is_pending());
+                        held.rollback().await?;
+                        Ok::<_, laravel::Error>((lookup, by_token))
+                    })
+                    .await?;
+
+                // The next poll runs as globex, which must never receive acme's run.
+                for error in [
+                    lookup.await.expect_err("a lookup moved to globex"),
+                    by_token.await.expect_err("a token lookup moved to globex"),
+                ] {
+                    assert!(error.to_string().contains("other work than"), "{error}");
                 }
-                started
+                Ok::<_, laravel::Error>(())
             })
-            .await;
-        // It finishes as globex, which isn't given acme's run.
-        for lookup in lookups {
-            let error = globex
-                .run(lookup)
-                .await
-                .expect_err("a lookup moved to globex");
-            assert!(error.to_string().contains("other work than"), "{error}");
-        }
+            .await?;
         Ok(())
     })
     .await
@@ -1087,6 +1075,7 @@ async fn a_workflow_start_moved_to_another_tenant_while_it_saves_returns_an_erro
 
     let app = common::configure_with([
         ("QUEUE_CONNECTION", "database"),
+        ("DB_MAX_CONNECTIONS", "1"),
         ("WORKFLOW_STORE", "database"),
     ]);
     app.scope(async || {
@@ -1099,30 +1088,30 @@ async fn a_workflow_start_moved_to_another_tenant_while_it_saves_returns_an_erro
             .await?;
         assert!(matches!(held, Started::New(_)), "{held:?}");
 
-        // Each start begins as acme, which passes its check, and is left saving the run.
-        let (unique, plain) = acme
+        globex
             .run(async {
-                let mut unique = start(WaitForDecision).unique("decision").into_future();
-                let polled = futures_util::poll!(&mut unique);
-                assert!(polled.is_pending(), "the unique start finished at once");
-                let mut plain = start(RecordStep).into_future();
-                let polled = futures_util::poll!(&mut plain);
-                assert!(polled.is_pending(), "the start finished at once");
-                (unique, plain)
-            })
-            .await;
+                let (unique, plain) = acme
+                    .run(async {
+                        // Don't race the store. Hold its only connection during the first poll.
+                        let connection =
+                            tenancy::central(async { laravel::db::begin().await }).await?;
+                        let mut unique = start(WaitForDecision).unique("decision").into_future();
+                        let mut plain = start(RecordStep).into_future();
+                        assert!(futures_util::poll!(&mut unique).is_pending());
+                        assert!(futures_util::poll!(&mut plain).is_pending());
+                        connection.rollback().await?;
+                        Ok::<_, laravel::Error>((unique, plain))
+                    })
+                    .await?;
 
-        // They finish as globex, which isn't given acme's run IDs.
-        let error = globex
-            .run(unique)
-            .await
-            .expect_err("a unique start moved to globex");
-        assert!(error.to_string().contains("other work than"), "{error}");
-        let error = globex
-            .run(plain)
-            .await
-            .expect_err("a start moved to globex");
-        assert!(error.to_string().contains("other work than"), "{error}");
+                // They finish as globex, which isn't given acme's run IDs.
+                let error = unique.await.expect_err("a unique start moved to globex");
+                assert!(error.to_string().contains("other work than"), "{error}");
+                let error = plain.await.expect_err("a start moved to globex");
+                assert!(error.to_string().contains("other work than"), "{error}");
+                Ok::<_, laravel::Error>(())
+            })
+            .await?;
         Ok(())
     })
     .await
