@@ -3,9 +3,11 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+consumer=$(mktemp -d)
 postgres=
 redis=
 cleanup() {
+    rm -rf "$consumer"
     if [[ -n "$redis" ]]; then docker rm -f "$redis" >/dev/null; fi
     if [[ -n "$postgres" ]]; then docker rm -f "$postgres" >/dev/null; fi
 }
@@ -28,3 +30,11 @@ export TENANCY_TEST_SERVER="postgres://postgres:postgres@$(docker port "$postgre
 export TENANCY_TEST_ISOLATION=schema
 export TENANCY_TEST_REDIS="redis://$(docker port "$redis" 6379/tcp)"
 cargo test --features redis --test worker "$@"
+
+# Exercise Cargo resolution in a separate workspace, including the stock tests
+# with the component installed but no store selected.
+mkdir "$consumer/tests"
+cp -R tests/{common,database,worker.rs} tests/worker/controls.rs "$consumer/tests/"
+echo 'mod controls;' >> "$consumer/tests/worker.rs"
+sed "s#@ROOT@#$PWD#g" tests/worker/Cargo.toml.in > "$consumer/Cargo.toml"
+cargo test --target-dir "$PWD/target" --manifest-path "$consumer/Cargo.toml" --test worker "$@"

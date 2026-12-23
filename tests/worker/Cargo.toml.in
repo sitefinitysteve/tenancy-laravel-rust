@@ -1,0 +1,20 @@
+[package]
+name = "worker-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+default = ["redis"]
+redis = ["tenancy/redis"]
+
+[dependencies]
+laravel-rust = { version = "=0.5.0", default-features = false, features = ["database-postgres", "database-sqlite", "search"] }
+tenancy = { package = "tenancy-laravel-rust", path = "@ROOT@" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+tempfile = "3"
+tracing = "0.1"
+tracing-subscriber = "0.3"
+
+[patch.crates-io]
+laravel-rust-queue = { path = "@ROOT@/compat/laravel-rust-queue" }

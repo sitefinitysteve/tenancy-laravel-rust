@@ -109,6 +109,7 @@ impl Tenancy {
             &laravel::config().cache,
             isolation,
             self.config.strict,
+            crate::framework::check_worker_cache().await,
         ));
         // Without them no tenant can be entered, so the rest of the report would only repeat it.
         if let Err(error) =
@@ -1031,6 +1032,7 @@ fn cache_findings(
     cache: &laravel::config::cache::Cache,
     isolation: Isolation,
     strict: bool,
+    worker_cache: Option<laravel::Result<()>>,
 ) -> Vec<Finding> {
     use laravel::config::cache::StoreConfig;
 
@@ -1042,6 +1044,18 @@ fn cache_findings(
         apart_before: false,
     };
     walk.store(&cache.default, None, true);
+
+    if let Some(checked) = worker_cache {
+        if checked.is_err() {
+            walk.findings.push(Finding::warn(
+                "cache-queue-signals",
+                None,
+                "the queue cache could not be read. Check its Redis value and lock connections. \
+                 Stop workers with your supervisor until you can verify pause and continue",
+            ));
+        }
+        return walk.findings;
+    }
 
     let leaves = cache_leaves(cache, &cache.default);
     // Workers read signals before they have a job. These are values, so a named lock

@@ -1,8 +1,8 @@
 //! The things this package needs that Laravel doesn't export to packages yet.
 //!
-//! Everything here reaches into `laravel-rust-database`, a crate Laravel marks as internal. That is
+//! The database helpers here reach into `laravel-rust-database`, a crate Laravel marks as internal. That is
 //! why `Cargo.toml` accepts only the framework versions the tests have passed on. Nothing outside this module touches
-//! the internal crate, so a framework upgrade means rechecking this file and nothing else.
+//! the internal crate, so recheck this file and the optional queue component on framework upgrades.
 
 use laravel::Result;
 use laravel::context::Context;
@@ -426,4 +426,18 @@ pub(crate) async fn seed(seeder: &'static Seeder) -> Result<()> {
     laravel_internals::db::seeders::run((seeder.run)(), std::collections::BTreeSet::new(), None)
         .await
         .map(drop)
+}
+
+/// Stock 0.5 has no independent worker cache. When the queue component provides the
+/// inherent method, Rust selects it ahead of this trait, even in a downstream build.
+pub(crate) async fn check_worker_cache() -> Option<Result<()>> {
+    #[allow(dead_code, reason = "only stock Laravel needs the fallback")]
+    trait StockQueue {
+        async fn check_worker_cache(&self) -> Option<Result<()>> {
+            None
+        }
+    }
+    impl StockQueue for laravel::queue::QueueManager {}
+
+    laravel::queue::manager().check_worker_cache().await
 }

@@ -38,7 +38,10 @@ fn worker(queue: &str) -> Option<laravel::foundation::ApplicationBuilder> {
             ])
             .with_env("REDIS_QUEUE", queue)
             .with_env("REDIS_URL", redis)
-            .with_env("CACHE_PREFIX", format!("worker_{queue}_")),
+            .with_env(
+                "CACHE_PREFIX",
+                format!("worker_{}_{queue}_", std::process::id()),
+            ),
     )
 }
 
@@ -50,6 +53,12 @@ async fn the_worker_can_poll_redis_even_when_its_signals_are_unreadable() -> lar
     let app = common::create_from(builder);
     app.scope(async || {
         app.command(MIGRATE).await.assert_successful();
+        assert!(
+            app.command("tenants:check --json")
+                .await
+                .output()
+                .contains("cache-queue-signals")
+        );
         let warnings = tempfile::NamedTempFile::new()?;
         let subscriber = tracing_subscriber::fmt()
             .without_time()
@@ -124,6 +133,13 @@ async fn a_failed_job_leaves_no_tenant_for_the_next_job() -> laravel::Result<()>
     let Some(builder) = worker("failures") else {
         return Ok(());
     };
+    failed_job(builder, 3).await
+}
+
+async fn failed_job(
+    builder: laravel::foundation::ApplicationBuilder,
+    attempts: i64,
+) -> laravel::Result<()> {
     let app = common::create_from(builder);
     app.scope(async || {
         app.command(MIGRATE).await.assert_successful();
@@ -153,8 +169,10 @@ async fn a_failed_job_leaves_no_tenant_for_the_next_job() -> laravel::Result<()>
                 .any(|error| error.contains("failed on purpose")),
             "{errors:?}"
         );
-        // Without the error counter only tries stops this job.
-        assert_eq!(acme.run(cache::get::<i64>("attempts")).await?, Some(3));
+        assert_eq!(
+            acme.run(cache::get::<i64>("attempts")).await?,
+            Some(attempts)
+        );
         assert_eq!(
             acme.run(cache::get::<String>("report")).await?.as_deref(),
             Some("acme")
@@ -175,7 +193,11 @@ async fn concurrent_unique_chains_release_each_link_on_the_named_lock_connection
     let Some(builder) = worker("chains") else {
         return Ok(());
     };
-    let app = common::create_from(builder.with_env("DB_CACHE_LOCK_CONNECTION", "central"));
+    unique_chains(builder.with_env("DB_CACHE_LOCK_CONNECTION", "central")).await
+}
+
+async fn unique_chains(builder: laravel::foundation::ApplicationBuilder) -> laravel::Result<()> {
+    let app = common::create_from(builder);
     app.scope(async || {
         app.command(MIGRATE).await.assert_successful();
         let acme = tenant("acme").await?;
@@ -219,12 +241,19 @@ async fn concurrent_unique_chains_release_each_link_on_the_named_lock_connection
 #[laravel::test]
 async fn overlapping_schedulers_share_locks_without_sharing_application_cache()
 -> laravel::Result<()> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use tokio::sync::Notify;
-
     let Some(builder) = worker("schedule") else {
         return Ok(());
     };
+    schedulers(builder, "redis").await
+}
+
+async fn schedulers(
+    builder: laravel::foundation::ApplicationBuilder,
+    store: &'static str,
+) -> laravel::Result<()> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
     let runs = Arc::new(AtomicUsize::new(0));
     let elected = Arc::new(AtomicUsize::new(0));
     let entered = Arc::new(Notify::new());
@@ -233,7 +262,7 @@ async fn overlapping_schedulers_share_locks_without_sharing_application_cache()
         let (runs, elected) = (runs.clone(), elected.clone());
         let (entered, release) = (entered.clone(), release.clone());
         move |schedule, _| {
-            schedule.use_cache("redis");
+            schedule.use_cache(store);
             schedule
                 .call(move || {
                     let (entered, release) = (entered.clone(), release.clone());
