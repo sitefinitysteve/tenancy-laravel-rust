@@ -596,10 +596,13 @@ async fn a_burst_on_a_tenant_whose_check_is_due_checks_it_once() -> laravel::Res
 /// The connections open to the test's databases right now, on PostgreSQL: the central database,
 /// which the tenants share with `schema` and `rows` isolation, and each of `databases`.
 async fn backends(databases: &[String]) -> laravel::Result<i64> {
+    // PostgreSQL also lists autovacuum workers against these databases. Only client
+    // connections count against the application's pool budget.
     let rows = db::manager()
         .default_connection()?
         .query(db::AssertSqlSafe(format!(
-            "select count(*) from pg_stat_activity where datname = current_database() or datname in ({})",
+            "select count(*) from pg_stat_activity where backend_type = 'client backend' \
+             and (datname = current_database() or datname in ({}))",
             databases
                 .iter()
                 .map(|database| format!("'{database}'"))
