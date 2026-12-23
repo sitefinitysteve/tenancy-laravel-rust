@@ -32,6 +32,8 @@ async fn tenants_only_see_their_own_projects(app: Application) -> laravel::Resul
 
 Requests without `for_tenant` hit your central domain as usual.
 
+For a [mixed PostgreSQL app](/guide/isolation-modes#mixing-schemas-and-databases), give `acme` the field `isolation: "schema"` and `globex` the field `isolation: "database"` in the example above. Run the test on PostgreSQL. Create a different project in each tenant and check both responses. Run `tenants:migrate` again and check that each tenant still sees only its own project.
+
 ## Code as a tenant
 
 Tests start in the central context. Use `run` to seed tenant data, run database assertions against a tenant's database, or test tenant-scoped code directly:

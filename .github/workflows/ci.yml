@@ -95,7 +95,7 @@ jobs:
           TENANCY_TEST_CACHE: tenant-database
 
   rows:
-    name: Tests (PostgreSQL, shared tables, Laravel Rust ${{ matrix.laravel }})
+    name: Tests (PostgreSQL, shared tables and mixed isolation, Laravel Rust ${{ matrix.laravel }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -107,6 +107,13 @@ jobs:
         env:
           POSTGRES_PASSWORD: postgres
         ports: ['5432:5432']
+        options: >-
+          --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
+      remote:
+        image: postgres:18
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['5433:5432']
         options: >-
           --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 20
     env:
@@ -124,6 +131,16 @@ jobs:
         if: matrix.laravel != 'latest'
         run: cargo update -p laravel-rust --precise ${{ matrix.laravel }}
       - run: cargo test --test rows
+      - name: Mixed isolation as a non-superuser across two servers
+        env:
+          TENANCY_TEST_ISOLATION: schema
+          TENANCY_TEST_SERVER: postgres://mixed_admin:password@127.0.0.1:5432
+          TENANCY_TEST_REMOTE_SERVER: postgres://mixed_admin:password@127.0.0.1:5433
+        run: |
+          for port in 5432 5433; do
+            psql "postgres://postgres:postgres@127.0.0.1:$port/postgres" -c "create role mixed_admin login password 'password' createdb createrole"
+          done
+          cargo test --test mixed
 
   mysql:
     name: Tests (MySQL, Laravel Rust ${{ matrix.laravel }})

@@ -26,7 +26,7 @@ Use these searches as starting points. Follow imports, aliases, wrappers, macros
 ### Models and migrations
 
 ```sh
-rg -n 'TenancyServiceProvider|Tenantable|route_key|connection\s*=|Database::column|database_server|migrations!|belongs_to_tenant|rows::|search_path' -g '*.rs' .
+rg -n 'TenancyServiceProvider|Tenantable|route_key|connection\s*=|Database::column|isolation_column|database_server|migrations!|belongs_to_tenant|rows::|search_path' -g '*.rs' .
 ```
 
 Read `installation.md`, `tenants.md`, `migrations.md` and `isolation-modes.md`.
@@ -34,6 +34,7 @@ Read `installation.md`, `tenants.md`, `migrations.md` and `isolation-modes.md`.
 - Verify provider registration, central model pins to `DB_CONNECTION` and unpinned tenant models. Check exact valid, nonreserved keys, unique key and a unique index on any stored database name, stable nonreused primary keys safe for names, ULID casing and case-sensitive storage assumptions.
 - Check tenant database and schema names, prefixes, system and central exclusions, database URL overrides, remote credential separation, app-defined connections, `tenancy_identity` ownership, restore and adoption procedures. No tenants table in tenant migrations. Check schema dumps contain no app data. Review `TENANCY_CHECK_INTERVAL`, stale lookups and pool limits across processes.
 - Check PostgreSQL or MySQL database users, grants and role ownership against the selected mode. For schema check search paths, `TENANCY_SCHEMA_ROLES` and `TENANCY_SCHEMA_USERS`. A search path alone doesn't restrict privileges. Require direct connections or session-mode pooling for `schema`, `rows` and PostgreSQL database/role administration (never transaction-mode pooling, which can drop advisory locks and `SET ROLE`).
+- For mixed PostgreSQL apps, check that the central migration uses `add_isolation_column`, the model names that column and all workers use the same model. Check `tenants:check --require-migrated` on test data with both a schema and a database. Confirm names are unique across both kinds and that only dedicated databases select their own server.
 - For rows verify ordinary roles without `BYPASSRLS`, central migrations only, `belongs_to_tenant` on every tenant table, scoped `rows::unique` and `rows::foreign`, safe views and no tenant truncation or arbitrary SQL. Check unprotected central tables separately. For SQLite verify the app uses package connections to tenant files.
 
 ### Requests, scopes and sessions

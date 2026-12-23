@@ -92,6 +92,8 @@ Entering another tenant or calling `tenancy::central(..)` from a tenant copies t
 
 ## The tenant's database
 
+On PostgreSQL, [choose a schema or a database at signup](/guide/isolation-modes#mixing-schemas-and-databases) with `Tenantable::isolation_column()`. The optional `database()` column names the target in either case. Changing your plan or the application's default leaves the tenant's stored choice alone.
+
 By default, each tenant's database is named `<prefix><key>` (for example, `tenant_acme`). You can change the prefix with `TENANCY_DATABASE_PREFIX`.
 
 To give a tenant a database name of its own, keep it in a column of your tenants table and point `database` at that column:
@@ -323,6 +325,8 @@ TenancyServiceProvider::<Tenant>::new()
 Pending tenants return `404` to HTTP requests, just as if they did not exist. `tenants:migrate` still runs on them so their databases stay up to date while waiting.
 
 Implement `claim_pending` with a single conditional update that only clears the pending column if the row is still pending, and returns whether it updated a row. That ensures two concurrent sign-ups never claim the same tenant. Make it on the model's own connection, with nothing else: `pull_pending()` and `tenants:pending-clear` call it inside a central transaction with the tenant's row locked, so an update through another connection would wait for that lock for good.
+
+If you [mix schemas and databases](/guide/isolation-modes#mixing-schemas-and-databases), build the pool in the mode set by `TENANCY_ISOLATION`. A signup skips a pending tenant if its mode differs or its server setting is invalid for that mode. Use `tenants:check` to find those configuration errors.
 
 During sign-up, claim a ready tenant with `Tenant::pull_pending()` (brought into scope by `use tenancy::prelude::*;`), falling back to creating one on the spot if the pool is empty:
 

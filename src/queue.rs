@@ -95,10 +95,7 @@ async fn bound_carried(tenancy: &Tenancy, tenant: &Entry) -> laravel::Result<(Bo
             tenant.key
         ))
     })?;
-    let same = scope::same_id(&tenant.id, &latest.id, latest.ulid)
-        && latest.key == tenant.key
-        && latest.database == tenant.database
-        && latest.server == tenant.server;
+    let same = tenant.same_target(&latest);
     if !same {
         return Err(laravel::Error::msg(format!(
             "the tenant `{}` that dispatched this job changed while the job waited to start, so \

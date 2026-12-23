@@ -14,6 +14,7 @@ It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl
 | `src/scope.rs` | Binding a context to a tenant (`enter`, `bind`, `central`, `key`). The heart of the isolation guarantees. |
 | `src/tenancy.rs` | `Tenancy`: per-tenant connections and pools, name validation, the pool budget, isolation modes. |
 | `src/database.rs` | Creating, migrating and dropping tenant databases and schemas. |
+| `src/mixed.rs` | Per-tenant PostgreSQL schemas and databases, the guarded central column and target locks. Tests in `tests/mixed.rs`. |
 | `src/rows.rs` | Shared-table isolation with PostgreSQL row-level security (`belongs_to_tenant`). |
 | `src/http.rs` | Tenant identification middleware (domain, subdomain, path, header) and session scoping. |
 | `src/queue.rs` | `TenantAware` jobs. |
@@ -72,7 +73,7 @@ To work on the docs, run `npm install && npm run dev` inside `docs/`. Toolchain:
 6. **Identification is not authorization.** The header identifies a tenant only on `api` routes. Don't widen that.
 7. **`src/framework.rs` is the only file that may use `laravel_internals` (the `laravel-rust-database` crate) or Laravel's `__`-prefixed items.** Keeping it to one file is what lets `Cargo.toml` accept every `0.5` release (`>=0.5.0, <0.6`), so a Laravel Rust patch release needs no release here. CI runs every job on `0.5.0` and on the newest release, and runs daily so a new release is tested even when nothing here changed. If a new patch release fails CI, fix `src/framework.rs` (or lower the upper bound) and release promptly. Supporting `0.6` is a deliberate change: check that file, read the framework's `docs/upgrade.md`, run the full matrix, and move the range. Every minor release before 1.0 can break the public API, so never widen the range past the next minor.
 
-`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/sync.rs` for synced resources, `tests/provisioning.rs` for provisioning, `tests/deprovisioning.rs` for teardowns). If you add, change or remove a guarantee, update both.
+`docs/guide/isolation.md` lists every guarantee and what's left to the application, and `tests/isolation.rs` has a test for each (`tests/mixed.rs` for mixed PostgreSQL isolation, `tests/sync.rs` for synced resources, `tests/provisioning.rs` for provisioning, `tests/deprovisioning.rs` for teardowns). If you add, change or remove a guarantee, update both.
 
 ## Writing tests
 

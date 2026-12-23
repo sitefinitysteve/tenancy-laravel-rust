@@ -505,10 +505,10 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .migrations
             .validate()
             .map_err(|error| laravel::Error::msg(format!("tenant {error}")))?;
-        tenancy.isolation()?;
+        tenancy.validate_isolation()?;
         tenancy.search_path()?;
         tenancy.central_url()?;
-        check_tenant_stores(tenancy.isolation()?, tenancy.config.strict)?;
+        check_tenant_stores(tenancy.cache_isolation(), tenancy.config.strict)?;
         tenancy.central_schema()?;
         // A reserved key that isn't a key would never match one, and reserve nothing.
         if let Some(entry) = tenancy
@@ -522,19 +522,19 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
                      such as `www`, made of letters, digits, `-`, and `_`, not hosts"
             )));
         }
-        if !tenancy.synced.is_empty() && tenancy.isolation()? == Isolation::Rows {
+        if !tenancy.synced.is_empty() && tenancy.config.isolation == Isolation::Rows {
             return Err(laravel::Error::msg(
                 "synced models aren't supported with `TENANCY_ISOLATION=rows` yet: a copy's link column \
                  would need to be unique within each tenant. Use `database` or `schema` isolation",
             ));
         }
-        if tenancy.catalog.deprovisioning && tenancy.isolation()? == Isolation::Rows {
+        if tenancy.catalog.deprovisioning && tenancy.config.isolation == Isolation::Rows {
             return Err(laravel::Error::msg(
                 "deprovisioning isn't supported with `TENANCY_ISOLATION=rows` yet: a torn-down tenant's \
                  rows in the shared tables can't be checked gone. Use `database` or `schema` isolation",
             ));
         }
-        if tenancy.catalog.closing.is_some() && tenancy.isolation()? == Isolation::Rows {
+        if tenancy.catalog.closing.is_some() && tenancy.config.isolation == Isolation::Rows {
             return Err(laravel::Error::msg(
                 "closing tenants isn't supported with `TENANCY_ISOLATION=rows` yet: a closed tenant's key \
                  would be free for a new tenant before its rows in the shared tables were deleted. Use \
@@ -543,7 +543,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         }
         if let Some(recipe) = tenancy.provisioning {
             recipe.check()?;
-            if tenancy.isolation()? == Isolation::Rows {
+            if tenancy.config.isolation == Isolation::Rows {
                 return Err(laravel::Error::msg(
                     "provisioning isn't supported with `TENANCY_ISOLATION=rows` yet: the package can't \
                      yet check that a tenant's shared tables are ready. Use `database` or `schema` isolation",
@@ -651,25 +651,25 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             ));
         }
         if tenancy.config.schema_users {
-            if !tenancy.config.schema_roles || tenancy.isolation()? != Isolation::Schema {
+            if !tenancy.config.schema_roles || !tenancy.uses_schemas() {
                 return Err(laravel::Error::msg(
                     "`TENANCY_SCHEMA_USERS` has each tenant's connection sign in as the tenant's own \
-                     PostgreSQL role, so it needs `TENANCY_ISOLATION=schema` and `TENANCY_SCHEMA_ROLES=true`",
+                     PostgreSQL role, so it needs `TENANCY_SCHEMA_ROLES=true` and either `TENANCY_ISOLATION=schema` or an isolation column",
                 ));
             }
             // Working out a password checks that there's an `APP_KEY` to work it out from.
             tenancy.schema_password("", "")?;
         }
-        if tenancy.config.schema_roles && tenancy.isolation()? == Isolation::Schema {
+        if tenancy.config.schema_roles && tenancy.uses_schemas() {
             // Each tenant's role is named after its schema, so the prefix is all that keeps the
             // package's roles apart from every other.
             tenancy.role_prefix()?;
         }
         if tenancy.config.database_users {
-            if tenancy.isolation()? != Isolation::Database {
+            if !tenancy.mixed() && tenancy.config.isolation != Isolation::Database {
                 return Err(laravel::Error::msg(
                     "`TENANCY_DATABASE_USERS` gives each tenant's database a user of its own, so it \
-                     needs `TENANCY_ISOLATION=database`",
+                     needs `TENANCY_ISOLATION=database` or an isolation column",
                 ));
             }
             // Working out a user for the central server checks that it's MySQL, MariaDB, or

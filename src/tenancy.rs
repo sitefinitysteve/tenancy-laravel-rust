@@ -17,7 +17,14 @@ pub(crate) use crate::config::Isolation;
 use crate::config::TenancyConfig;
 use crate::framework;
 use crate::scope::{Bound, Lease};
-use crate::tenant::{Catalog, Entry};
+use crate::tenant::{Catalog, Entry, Selection};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Destination {
+    isolation: Isolation,
+    name: String,
+    server: Option<String>,
+}
 
 /// A tenant's registered connection.
 struct Open {
@@ -29,7 +36,7 @@ struct Open {
     /// pool of its own.
     id: String,
     /// The database and server it points at.
-    place: (String, Option<String>),
+    place: Destination,
     /// How much work is bound to the tenant right now.
     leased: Arc<AtomicUsize>,
     /// When it was last used, as a count of uses.
@@ -89,6 +96,7 @@ pub struct Tenancy {
     /// The schemas on the central connection's search path, once it has been asked. They hold
     /// the central application's tables, so none of them can be a tenant's.
     central_schemas: OnceLock<Vec<String>>,
+    pub(crate) isolation_checked: OnceLock<()>,
     /// In tests, the database the central connection is really on, once it has been asked.
     test_database: OnceLock<String>,
     /// With `TENANCY_SCHEMA_USERS`, the central database's name as the server spells it, which
@@ -100,6 +108,7 @@ pub struct Tenancy {
     configured: Option<String>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
+    pub(crate) sweep_schemas: Mutex<Option<String>>,
     /// Set once the central connection's role is known to be one row-level security applies to.
     role_checked: OnceLock<()>,
     /// The central models whose records are copied into tenants, from `TenancyServiceProvider::sync`.
@@ -157,10 +166,12 @@ impl Tenancy {
             forgotten: AtomicU64::new(0),
             budget_checked: OnceLock::new(),
             central_schemas: OnceLock::new(),
+            isolation_checked: OnceLock::new(),
             test_database: OnceLock::new(),
             central_name: OnceLock::new(),
             testing,
             configured: sweep.clone(),
+            sweep_schemas: Mutex::new(sweep.clone()),
             sweep: Mutex::new(sweep),
             role_checked: OnceLock::new(),
             synced: Vec::new(),
@@ -326,7 +337,7 @@ impl Tenancy {
     /// found. Not when a tenant has been forgotten since: what it found may be gone.
     fn remember(&self, name: &str, tenant: &Entry, since: u64) {
         let lifetime = Duration::from(self.config.lookup_cache);
-        if lifetime.is_zero() {
+        if lifetime.is_zero() || self.isolation_of(tenant).is_err() {
             return;
         }
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
@@ -349,14 +360,17 @@ impl Tenancy {
     /// Returns an error when the key can't be a tenant's, or the name can't be a database's. Both
     /// become part of a connection's name and URL, so neither may hold anything but the characters
     /// that are safe there.
-    pub(crate) fn database(&self, key: &str, database: Option<&str>) -> Result<String> {
+    pub(crate) fn database(&self, tenant: &Entry) -> Result<String> {
+        let key = tenant.key.as_str();
+        let database = tenant.database.as_deref();
+        let isolation = self.isolation_of(tenant)?;
         if !is_key(key) {
             return Err(laravel::Error::msg(format!(
                 "`{key}` can't be a tenant key: a key is made of lowercase letters, digits, `-`, and `_`, \
                      and is at most 48 characters long"
             )));
         }
-        if self.isolation()? == Isolation::Rows {
+        if isolation == Isolation::Rows {
             // Tenants share the central database, so a tenant has no database to name.
             return Ok(key.to_owned());
         }
@@ -368,12 +382,12 @@ impl Tenancy {
             // keys give, so two tests never share a database and later runs clean both up. The
             // name is checked as it's stored first: what's refused outside tests is refused here.
             (Some(stored), Some(configured)) => {
-                self.check_database(key, stored, stored)?;
+                self.check_database(isolation, key, stored, stored)?;
                 crate::testing::databases::named(prefix, configured, stored)
             }
         };
-        self.check_database(key, &name, database.unwrap_or(&name))?;
-        if self.isolation()? == Isolation::Schema && self.config.schema_roles {
+        self.check_database(isolation, key, &name, database.unwrap_or(&name))?;
+        if isolation == Isolation::Schema && self.config.schema_roles {
             self.check_role_name(&name)?;
         }
 
@@ -383,7 +397,13 @@ impl Tenancy {
     /// Checks that `name` can name the database, or schema, of the tenant `key`, whose column
     /// holds `stored`: that it's safe in a connection's name and URL, and doesn't hold the
     /// central application's data.
-    fn check_database(&self, key: &str, name: &str, stored: &str) -> Result<()> {
+    fn check_database(
+        &self,
+        isolation: Isolation,
+        key: &str,
+        name: &str,
+        stored: &str,
+    ) -> Result<()> {
         if !is_database(name) {
             // In a test the name is longer than the one stored, by the test's own prefix.
             let stored = if name == stored {
@@ -398,7 +418,7 @@ impl Tenancy {
         }
         // Checked here, where creating, connecting to, and dropping a tenant's database all get
         // the name, so none of them can be pointed at the central application's own data.
-        let reserved = match self.isolation()? {
+        let reserved = match isolation {
             Isolation::Schema => {
                 name == "public"
                     || name == "information_schema"
@@ -459,7 +479,16 @@ impl Tenancy {
     ///
     /// Returns an error when the central database can't provide the kind `TENANCY_ISOLATION`
     /// names.
-    pub(crate) fn isolation(&self) -> Result<Isolation> {
+    pub(crate) fn validate_isolation(&self) -> Result<()> {
+        if self.mixed()
+            && (self.config.isolation == Isolation::Rows
+                || crate::database::driver_of(self.central_url()?)?
+                    != laravel::db::Driver::Postgres)
+        {
+            return Err(laravel::Error::msg(
+                "an isolation column needs PostgreSQL and cannot be used with `TENANCY_ISOLATION=rows`",
+            ));
+        }
         let isolation = self.config.isolation;
         if isolation != Isolation::Database && !self.central_url()?.starts_with("postgres") {
             return Err(laravel::Error::msg(format!(
@@ -468,7 +497,59 @@ impl Tenancy {
             )));
         }
 
-        Ok(isolation)
+        Ok(())
+    }
+
+    pub(crate) fn mixed(&self) -> bool {
+        self.catalog.isolation_column.is_some()
+    }
+
+    pub(crate) fn uses_schemas(&self) -> bool {
+        self.mixed() || self.config.isolation == Isolation::Schema
+    }
+
+    /// A schema-qualified cache table is shared as soon as one tenant uses a schema.
+    pub(crate) fn cache_isolation(&self) -> Isolation {
+        if self.mixed() {
+            Isolation::Schema
+        } else {
+            self.config.isolation
+        }
+    }
+
+    /// The pending pool hands out only usable tenants in the application's default mode.
+    pub(crate) fn uses_default_isolation(&self, tenant: &Entry) -> bool {
+        self.isolation_of(tenant)
+            .is_ok_and(|mode| mode == self.config.isolation)
+    }
+
+    pub(crate) fn isolation_of(&self, tenant: &Entry) -> Result<Isolation> {
+        match (self.mixed(), tenant.isolation) {
+            (false, Selection::Configured) => Ok(self.config.isolation),
+            (true, Selection::Stored(Isolation::Schema)) if tenant.server.is_none() => {
+                Ok(Isolation::Schema)
+            }
+            (true, Selection::Stored(Isolation::Schema)) => Err(laravel::Error::msg(
+                "a schema tenant cannot have its own database server",
+            )),
+            (true, Selection::Stored(Isolation::Database)) => {
+                if let Some(server) = &tenant.server
+                    && !matches!(
+                        crate::database::driver_of(server),
+                        Ok(laravel::db::Driver::Postgres)
+                    )
+                {
+                    return Err(laravel::Error::msg(
+                        "a tenant with an isolation column needs a PostgreSQL server",
+                    ));
+                }
+                Ok(Isolation::Database)
+            }
+            _ => Err(laravel::Error::msg(format!(
+                "the tenant `{}` needs an isolation of `schema` or `database`",
+                tenant.key
+            ))),
+        }
     }
 
     /// With `TENANCY_SCHEMA_ROLES`, what each tenant's PostgreSQL role starts with.
@@ -690,12 +771,19 @@ impl Tenancy {
     ///
     /// A test that uses `refresh_database` runs on a numbered copy of the central database, and
     /// tenants that share the central database have to share that copy.
-    pub(crate) async fn prepare(&self) -> Result<()> {
-        if self.isolation()? == Isolation::Database {
+    pub(crate) async fn prepare(&self, tenant: &Entry) -> Result<()> {
+        let isolation = self.isolation_of(tenant)?;
+        if self.mixed() && self.isolation_checked.get().is_none() {
+            self.check_isolation_column().await?;
+        }
+        // Mixed administration also locks database names on central. In a refreshed test
+        // that must be the test's copy, even if the first tenant has a dedicated database.
+        let need_test_database = self.testing && self.test_database.get().is_none();
+        if isolation == Isolation::Database && !(self.mixed() && need_test_database) {
             return Ok(());
         }
         let central = db::connection(&self.central.0)?;
-        if self.isolation()? == Isolation::Schema && self.central_schemas.get().is_none() {
+        if isolation == Isolation::Schema && self.central_schemas.get().is_none() {
             // The central connection's own search path: `public`, unless your central tables
             // live in a schema of their own.
             let rows = central
@@ -708,7 +796,7 @@ impl Tenancy {
             }
             let _ = self.central_schemas.set(schemas);
         }
-        if self.testing && self.test_database.get().is_none() {
+        if need_test_database {
             let rows = central.query("select current_database()").select().await?;
             if let Some(row) = rows.first() {
                 let _ = self.test_database.set(row.try_get(0)?);
@@ -718,7 +806,7 @@ impl Tenancy {
         // cases or encoded, and a tenant that signed in to another database would be in the
         // wrong place.
         let logins = self.config.schema_roles && self.config.schema_users;
-        if logins && self.isolation()? == Isolation::Schema && self.central_name.get().is_none() {
+        if logins && isolation == Isolation::Schema && self.central_name.get().is_none() {
             let rows = central
                 .query("select current_database()::text")
                 .select()
@@ -739,7 +827,7 @@ impl Tenancy {
         // What puts the central connection in its own schema isn't for a tenant's connection,
         // which is put in the tenant's. With `rows` isolation, tenants share the central tables,
         // so their connections stay in the central schema.
-        if self.isolation()? != Isolation::Rows {
+        if self.config.isolation != Isolation::Rows {
             let central = central_schema_statements(&self.config);
             config
                 .init_sql
@@ -769,7 +857,7 @@ impl Tenancy {
     /// The URL of the server the tenant's database is on: the tenant's own, or the central one.
     pub(crate) fn server_url<'a>(&'a self, tenant: &'a Entry) -> Result<&'a str> {
         match &tenant.server {
-            Some(server) if self.isolation()? == Isolation::Database => Ok(server),
+            Some(server) if self.isolation_of(tenant)? == Isolation::Database => Ok(server),
             _ => self.central_url(),
         }
     }
@@ -778,18 +866,27 @@ impl Tenancy {
     /// server it's on, the central one when it has none of its own. The digest leaves the server's
     /// password out, so a rotated password doesn't stop a provisioning, and the table never holds it.
     pub(crate) fn location(&self, tenant: &Entry) -> Result<String> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
 
-        self.location_on(&database, self.server_url(tenant)?)
+        self.location_on(
+            self.isolation_of(tenant)?,
+            &database,
+            self.server_url(tenant)?,
+        )
     }
 
     /// [`location`](Self::location) for the database or schema `database` on the server at
     /// `server`.
-    pub(crate) fn location_on(&self, database: &str, server: &str) -> Result<String> {
+    pub(crate) fn location_on(
+        &self,
+        isolation: Isolation,
+        database: &str,
+        server: &str,
+    ) -> Result<String> {
         use sha2::Digest as _;
 
         let mut digest = Sha256::new();
-        digest.update(format!("{:?}", self.isolation()?).as_bytes());
+        digest.update(format!("{isolation:?}").as_bytes());
         digest.update([0]);
         digest.update(database.as_bytes());
         digest.update([0]);
@@ -902,8 +999,8 @@ impl Tenancy {
     /// The settings of the tenant's connection: the central connection's, pointed at the tenant's
     /// database or schema, with a pool of the tenant's own.
     pub(crate) fn connection_config(&self, tenant: &Entry) -> Result<ConnectionConfig> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        let isolation = self.isolation()?;
+        let database = self.database(tenant)?;
+        let isolation = self.isolation_of(tenant)?;
         let mut config = self.shared_database()?;
         config.max_connections = self.config.max_connections;
         // A tenant has one database, so the central connection's read replicas don't apply to it.
@@ -1040,8 +1137,8 @@ impl Tenancy {
     ) -> Result<Bound> {
         crate::tenant::refuse_mid_rename(tenant)?;
         let key = &tenant.key;
-        self.prepare().await?;
-        let database = self.database(key, tenant.database.as_deref())?;
+        self.prepare(tenant).await?;
+        let database = self.database(tenant)?;
         // The tables lifecycle events are kept in, checked before any work runs as a tenant, so
         // a missing migration is found on the first request rather than lost with an event.
         crate::lifecycle::require(self).await?;
@@ -1055,7 +1152,7 @@ impl Tenancy {
             )))
             .await??;
         }
-        if self.isolation()? == Isolation::Rows && self.role_checked.get().is_none() {
+        if self.isolation_of(tenant)? == Isolation::Rows && self.role_checked.get().is_none() {
             // Row-level security doesn't apply to every role. With one it doesn't apply to, every
             // tenant would see every row, so no tenant runs until the role has been checked.
             // Checked on the credentials tenants' connections use: the central connection's own,
@@ -1084,7 +1181,11 @@ impl Tenancy {
         if self.budget_checked.set(()).is_ok() {
             self.warn_when_over_budget().await;
         }
-        let place = (database, tenant.server.clone());
+        let place = Destination {
+            isolation: self.isolation_of(tenant)?,
+            name: database,
+            server: tenant.server.clone(),
+        };
         // With `TENANCY_OPEN_TENANT_WAIT`, a new pool only opens in room held for it. Work that
         // runs as a tenant already doesn't wait, since the room may be its own.
         let wait = Duration::from(self.config.open_tenant_wait);
@@ -1125,7 +1226,7 @@ impl Tenancy {
     async fn bind_at(
         &self,
         tenant: &Entry,
-        place: &(String, Option<String>),
+        place: &Destination,
         waits: bool,
         dropping: bool,
         checked_after: Option<Instant>,
@@ -1210,7 +1311,7 @@ impl Tenancy {
             }
             attempts += 1;
             started = Instant::now();
-            if let Err(error) = self.verify(tenant, &place.0, pool).await {
+            if let Err(error) = self.verify(tenant, &place.name, pool).await {
                 self.distrust(key);
                 return Err(error);
             }
@@ -1256,7 +1357,7 @@ impl Tenancy {
             .get(key.as_str())
             .is_none_or(|open| open.place != place || open.id != tenant.id)
         {
-            let config = self.pool_config(tenant, &place.0)?;
+            let config = self.pool_config(tenant, &place.name)?;
             // The same tenant under the key it had before, as after a pending tenant is claimed
             // and renamed, keeps the pool that already reaches its database. In a test that uses
             // `refresh_database`, each pool is one transaction that never commits, so a new pool
@@ -1342,7 +1443,7 @@ impl Tenancy {
     async fn wait_for_room(
         &self,
         tenant: &Entry,
-        place: &(String, Option<String>),
+        place: &Destination,
         deadline: tokio::time::Instant,
     ) -> Result<()> {
         let key = tenant.key.as_str();
@@ -1436,13 +1537,26 @@ impl Tenancy {
         // The database's own record of whose it is still refuses every tenant but its owner, and
         // locks would make sign-ups that check tenants and then claim one wait for each other.
         Box::pin(crate::scope::central_read(
-            self.refuse_shared_here(tenant, database),
+            self.refuse_shared_here(tenant, database, false),
+        ))
+        .await?
+    }
+
+    /// A pending tenant's row is intentionally deleted before its storage is removed.
+    pub(crate) async fn refuse_shared_on_drop(&self, tenant: &Entry, database: &str) -> Result<()> {
+        Box::pin(crate::scope::central_read(
+            self.refuse_shared_here(tenant, database, true),
         ))
         .await?
     }
 
     /// [`refuse_shared`](Self::refuse_shared), in the context it's called in.
-    async fn refuse_shared_here(&self, tenant: &Entry, database: &str) -> Result<()> {
+    async fn refuse_shared_here(
+        &self,
+        tenant: &Entry,
+        database: &str,
+        dropping: bool,
+    ) -> Result<()> {
         let (keyed, named) = (&self.catalog.keyed, self.catalog.named.as_ref());
         // Everything a tenant has is named after its key: its connection, and its database
         // unless a column names it. Two tenants with one key would be one tenant.
@@ -1456,10 +1570,26 @@ impl Tenancy {
                 tenant.key
             )));
         }
+        if self.mixed()
+            && (twins.iter().any(|current| !tenant.same_target(current))
+                || (twins.is_empty()
+                    && (!dropping
+                        || (self.catalog.fresh_by_id)(tenant.id.clone())
+                            .await?
+                            .is_some())))
+        {
+            self.distrust(&tenant.key);
+            // A change committed elsewhere doesn't reach this process's lookup cache.
+            // Refuse the stale request and read the row again on the next one.
+            self.forget_lookups_of(&tenant.id);
+            return Err(laravel::Error::msg(
+                "the tenant changed since it was loaded",
+            ));
+        }
         let Some(named) = named else {
             return Ok(());
         };
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             // Tenants share the central database by design, and have no database to name.
             return Ok(());
         }
@@ -1506,7 +1636,7 @@ impl Tenancy {
         database: &str,
         pool: Option<db::Connection>,
     ) -> Result<()> {
-        let isolation = self.isolation()?;
+        let isolation = self.isolation_of(tenant)?;
         // A pool the caller has a transaction open on may have no connection to spare: with
         // `TENANCY_MAX_CONNECTIONS=1` the transaction holds the only one, and a check waiting for
         // it would wait for the caller. The check makes a connection of its own instead.
@@ -1550,7 +1680,7 @@ impl Tenancy {
         database: &str,
         pool: Option<&db::Connection>,
     ) -> Result<()> {
-        let isolation = self.isolation()?;
+        let isolation = self.isolation_of(tenant)?;
         let found = if let Some(pool) = pool {
             // In a context of its own, so the check never joins a transaction the caller has
             // open on the tenant's connection.
@@ -1980,7 +2110,7 @@ fn grows(
     connected: &HashMap<String, Open>,
     key: &str,
     tenant: &Entry,
-    place: &(String, Option<String>),
+    place: &Destination,
 ) -> bool {
     !connected.contains_key(key)
         && !connected

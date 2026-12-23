@@ -23,17 +23,35 @@ pub async fn list(tenancy: Inject<Tenancy>, console: &mut Console) -> laravel::R
         return Ok(());
     }
 
-    console.table(
-        ["Tenant", "Database"],
-        tenants.iter().map(|tenant| {
-            [
-                tenant.key.clone(),
-                tenancy
-                    .database(&tenant.key, tenant.database.as_deref())
-                    .unwrap_or_else(|error| error.to_string()),
-            ]
-        }),
-    );
+    if tenancy.mixed() {
+        console.table(
+            ["Tenant", "Isolation", "Target"],
+            tenants.iter().map(|tenant| {
+                [
+                    tenant.key.clone(),
+                    tenancy
+                        .isolation_of(tenant)
+                        .map(|mode| mode.to_string())
+                        .unwrap_or_else(|_| "invalid".to_owned()),
+                    tenancy
+                        .database(tenant)
+                        .unwrap_or_else(|error| error.to_string()),
+                ]
+            }),
+        );
+    } else {
+        console.table(
+            ["Tenant", "Database"],
+            tenants.iter().map(|tenant| {
+                [
+                    tenant.key.clone(),
+                    tenancy
+                        .database(tenant)
+                        .unwrap_or_else(|error| error.to_string()),
+                ]
+            }),
+        );
+    }
     // A tenant given a key before it was reserved answers no request by that key, so it's
     // pointed out here rather than found by its customers.
     let reserved: Vec<&str> = tenants
@@ -143,6 +161,7 @@ pub async fn migrate(
     let (stages, canaries) = stages(tenants.entries(&tenancy).await?, &first, chunk)?;
     if plan {
         print_plan(
+            &tenancy,
             &stages,
             canaries,
             concurrency,
@@ -243,6 +262,7 @@ fn stages(
 
 /// Prints the stages `tenants:migrate --plan` found.
 fn print_plan(
+    tenancy: &Tenancy,
     stages: &[Vec<Entry>],
     canaries: usize,
     concurrency: usize,
@@ -254,7 +274,19 @@ fn print_plan(
         return;
     }
     for (index, stage) in stages.iter().enumerate() {
-        let keys: Vec<&str> = stage.iter().map(|tenant| tenant.key.as_str()).collect();
+        let keys: Vec<std::borrow::Cow<'_, str>> = stage
+            .iter()
+            .map(|tenant| {
+                if tenancy.mixed() {
+                    let mode = tenancy
+                        .isolation_of(tenant)
+                        .map_or("invalid", |mode| mode.as_str());
+                    format!("{} ({mode})", tenant.key).into()
+                } else {
+                    tenant.key.as_str().into()
+                }
+            })
+            .collect();
         let first = if index < canaries { " (first)" } else { "" };
         console.line(format!("Stage {}{first}: {}", index + 1, keys.join(", ")));
     }
@@ -557,7 +589,12 @@ pub async fn pending_create(
         .catalog
         .pending
         .ok_or_else(|| not_turned_on("pending_tenants", "tenants:pending-create"))?;
-    let pending = (pool.all)().await?.len();
+    let mut pending = 0;
+    for tenant in (pool.all)().await? {
+        if tenancy.uses_default_isolation(&tenant) {
+            pending += 1;
+        }
+    }
     if pending >= count {
         console.info(format!("There are {pending} pending tenants already."));
 
@@ -577,6 +614,11 @@ pub async fn pending_create(
         }
         let outcome = async {
             tenancy.refuse_reserved(&tenant.key)?;
+            if tenancy.isolation_of(&tenant)? != tenancy.config.isolation {
+                return Err(laravel::Error::msg(
+                    "a pending tenant must use the configured default isolation",
+                ));
+            }
             let ran = tenancy.build(&tenant).await?;
 
             Ok::<_, laravel::Error>(format!("created, {}", migrated(ran)))
@@ -1031,7 +1073,7 @@ pub async fn check(
 ) -> laravel::Result<u8> {
     let mut report = tenancy.check().await;
     if require_migrated {
-        report.require_migrated(tenancy.isolation().ok());
+        report.require_migrated(tenancy.config.isolation);
     }
     let failed = report
         .findings

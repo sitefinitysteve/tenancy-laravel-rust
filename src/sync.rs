@@ -1132,11 +1132,9 @@ async fn reconcile_at(
 ) -> Result<()> {
     let found = identify(tenancy, tenant_key, tenant_id).await?;
     if let Some(checked) = checked {
-        let same = found.as_ref().is_some_and(|tenant| {
-            tenant.key == checked.key
-                && tenant.database == checked.database
-                && tenant.server == checked.server
-        });
+        let same = found
+            .as_ref()
+            .is_some_and(|tenant| checked.same_target(tenant));
         if !same {
             return Err(moved_while_checked(checked));
         }

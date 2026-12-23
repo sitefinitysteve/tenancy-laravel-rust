@@ -287,7 +287,7 @@ async fn locked<T: Tenantable>(tenant: &Entry) -> Result<Option<T>> {
     };
     let found = scope::central(framework::find_locked::<T>(key)).await?;
 
-    Ok(found.filter(|found| matches(&Entry::of(found), tenant)))
+    Ok(found.filter(|found| tenant.same_target(&Entry::of(found))))
 }
 
 /// Whether `tenant` still closes at `at`, the time it was listed with, and that has come: one
@@ -328,15 +328,6 @@ async fn delete<T: Tenantable>(tenant: Entry) -> Result<bool> {
     scope::central(framework::delete(found)).await?;
 
     Ok(true)
-}
-
-/// Whether `found` is the very tenant `tenant` names: the same primary key, as text too, key,
-/// database and server.
-fn matches(found: &Entry, tenant: &Entry) -> bool {
-    scope::same_id(&tenant.id, &found.id, found.ulid)
-        && found.key == tenant.key
-        && found.database == tenant.database
-        && found.server == tenant.server
 }
 
 /// Whether teardown is turned on: by `.deprovisioning()` or `.closing_tenants(..)`.
@@ -674,8 +665,8 @@ pub(crate) async fn claim(
     // A provisioning whose run is gone is recorded as stopped first, outside the claim, so the
     // claim can see it's over.
     crate::provisioning::refuse_drop(tenancy, tenant).await?;
-    let database = tenancy.database(&tenant.key, tenant.database.as_deref())?;
-    let isolation = tenancy.isolation()?;
+    let database = tenancy.database(tenant)?;
+    let isolation = tenancy.isolation_of(tenant)?;
     let location = tenancy.location(tenant)?;
     let (account_mode, account) = account_of(tenancy, tenant, &database)?;
     let id = laravel::str::ulid().to_string();
@@ -694,7 +685,7 @@ pub(crate) async fn claim(
                 let Some(found) = (tenancy.catalog.locked_by_id)(tenant.id.clone()).await? else {
                     return Ok(Claimed::Gone);
                 };
-                if !matches(&found, tenant) {
+                if !tenant.same_target(&found) {
                     return Ok(Claimed::Gone);
                 }
                 if found.pending {
@@ -786,7 +777,7 @@ fn account_of(
     tenant: &Entry,
     database: &str,
 ) -> Result<(Option<&'static str>, Option<String>)> {
-    match tenancy.isolation()? {
+    match tenancy.isolation_of(tenant)? {
         Isolation::Schema if tenancy.config.schema_roles => {
             Ok((Some("schema-role"), Some(database.to_owned())))
         }
@@ -1069,9 +1060,9 @@ async fn subject(tenancy: &Tenancy, record: &Record) -> Result<Entry> {
             ))
         })?;
     let changed = found.key != record.tenant_key
-        || tenancy.database(&found.key, found.database.as_deref())? != record.target
+        || tenancy.database(&found)? != record.target
         || tenancy.location(&found)? != record.location
-        || tenancy.isolation()?.as_str() != record.isolation
+        || tenancy.isolation_of(&found)?.as_str() != record.isolation
         || account_of(tenancy, &found, &record.target)?
             != (
                 record.account_mode.as_deref().and_then(mode),
@@ -1288,7 +1279,7 @@ async fn finalize(
                         tenant.key, held.id
                     )));
                 };
-                if !matches(&found, tenant) {
+                if !tenant.same_target(&found) {
                     return Err(laravel::Error::msg(format!(
                         "the tenant `{}` changed since its teardown `{}` was claimed",
                         tenant.key, held.id
@@ -1516,6 +1507,7 @@ pub(crate) async fn closed_ids() -> Result<Vec<Closed>> {
     .map(|row| {
         let record = Record::read(row)?;
         Ok(Closed {
+            isolation: record.isolation,
             completed: record.status == Status::Completed,
             tenant_id: record.tenant_id,
             tenant_key: record.tenant_key,
@@ -1528,6 +1520,7 @@ pub(crate) async fn closed_ids() -> Result<Vec<Closed>> {
 
 /// A tenant closed for good by its teardown, as `tenants:check` looks at it.
 pub(crate) struct Closed {
+    pub isolation: String,
     pub tenant_id: String,
     pub tenant_key: String,
     pub completed: bool,

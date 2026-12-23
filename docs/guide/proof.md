@@ -185,10 +185,27 @@ It works because every connection pool a tenant opens gets a name no pool had be
 - [`a_tenants_postgresql_role_granted_rights_elsewhere_still_goes_with_its_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`)
 - [`a_tenants_schema_is_dumped_with_postgresql_roles_on`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs) (PostgreSQL, with `TENANCY_DATABASE_USERS`), where a `pg_dump` as new as the server is installed
 
+## Mixing schemas and databases
+
+Run `cargo test --test mixed` with `TENANCY_TEST_SERVER` set to PostgreSQL. Set `TENANCY_TEST_REMOTE_SERVER` to a second PostgreSQL server to put one of the dedicated databases there. CI also runs this suite across two servers with a non-superuser role.
+
+- [`adding_an_isolation_column_preserves_existing_tenants_and_prevents_target_changes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`one_migration_run_builds_both_kinds_and_keeps_their_work_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`a_failed_canary_stops_both_kinds_and_a_retry_migrates_each_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`upgrading_a_schema_app_keeps_existing_data_and_queued_work_in_the_original_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`a_stored_mode_is_fixed_and_a_stale_model_cannot_create_a_second_target`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`a_name_cannot_be_claimed_in_both_modes_even_after_a_row_is_deleted`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`a_job_cannot_follow_a_reused_key_from_a_schema_to_a_database`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`a_stale_lookup_is_forgotten_when_the_central_record_changes_elsewhere`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`an_invalid_pending_tenant_does_not_block_building_or_claiming_the_next_one`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`concurrent_schema_logins_share_the_central_database_grants`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+- [`warm_requests_use_the_tenant_lookup_already_made_in_both_modes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/mixed.rs)
+
 ## Schemas and roles
 
 These run with `TENANCY_TEST_ISOLATION=schema` on PostgreSQL.
 
+- [`concurrent_schema_tenants_can_use_the_same_extension_schema`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_tenants_schema_is_all_its_connection_sees`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`the_public_schema_cant_be_on_a_tenants_search_path`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_schema_on_the_search_path_cant_be_a_tenants`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)

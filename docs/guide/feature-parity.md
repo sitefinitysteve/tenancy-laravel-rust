@@ -2,7 +2,7 @@
 
 Compare this package with [Tenancy for Laravel v4](https://v4.tenancyforlaravel.com) (`stancl/tenancy`), [jonobuilds/laravel-rust-tenancy](https://github.com/jonobuilds/laravel-rust-tenancy) and [Tenantry 0.12.0](https://github.com/redhaven-oss/tenantry/tree/v0.12.0/src). The Tenantry column is based on its source and [tests](https://github.com/redhaven-oss/tenantry/tree/v0.12.0/tests). For API equivalents and design differences, see [Coming from stancl/tenancy](/guide/coming-from-stancl).
 
-✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here
+✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here · — not compared
 
 | Feature | This package | [Stancl PHP v4](https://github.com/archtechx/tenancy) | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) | Notes |
 | --- | :---: | :---: | :---: | :---: | --- |
@@ -40,6 +40,7 @@ Compare this package with [Tenancy for Laravel v4](https://v4.tenancyforlaravel.
 | [**Keeping tenants apart**](/guide/isolation) | | | | | |
 | Database per tenant | ✅ | ✅ | ✅ | ✅ | Default mode; supports PostgreSQL, MySQL, and SQLite |
 | PostgreSQL schema per tenant | ✅ | ✅ | ❌ | ❌ | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
+| Mixed PostgreSQL schemas and databases | ✅ | — | — | — | [Choose per tenant](/guide/isolation-modes#mixing-schemas-and-databases) at signup and migrate both kinds with one command |
 | PostgreSQL role per tenant schema | ✅ | ✅ | ❌ | ❌ | `TENANCY_SCHEMA_ROLES=true`; with [`TENANCY_SCHEMA_USERS`](/guide/isolation-modes#a-user-for-each-tenant), each tenant's connection signs in as its role, so it can't reset its way out |
 | PostgreSQL row-level security | ✅ | ✅ | ❌ | ❌ | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) |
 | Single-DB tenancy (MySQL, SQLite) | ❌ | ✅ | 🟡 | ✅ | Laravel Rust has no global model scopes; jonobuilds has an experimental `for_tenant()` mode with best-effort write guards. Tenantry checks SQL on registered tables. See its [guard limits](https://github.com/redhaven-oss/tenantry/blob/v0.12.0/README.md#limits) for bound values |

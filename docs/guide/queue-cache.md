@@ -14,7 +14,7 @@ Keep your existing Laravel features and pin `laravel-rust` to `=0.5.0` while you
 
 ```toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.23", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.24", features = ["redis"] }
 ```
 
 Add the following to the **workspace root** Cargo.toml. In a single-package app this is the same file. Merge the line into an existing patch table if you have one. Cargo ignores patches declared by dependencies.

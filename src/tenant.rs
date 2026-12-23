@@ -108,6 +108,20 @@ pub trait Tenantable: Model {
         Database::by_key()
     }
 
+    /// Choose a PostgreSQL schema or a dedicated PostgreSQL database for each tenant.
+    /// Return the column added by [`crate::add_isolation_column`]. Its value is fixed at signup.
+    /// Without a column, every tenant uses `TENANCY_ISOLATION`.
+    ///
+    /// ```ignore
+    /// fn isolation_column() -> Option<Column<Self, String>> {
+    ///     Some(Tenant::isolation)
+    /// }
+    /// ```
+    #[must_use]
+    fn isolation_column() -> Option<Column<Self, String>> {
+        None
+    }
+
     /// The URL of the database server the tenant's database is on, for a tenant that isn't on your
     /// central database's server, or that connects with credentials of its own:
     ///
@@ -118,7 +132,7 @@ pub trait Tenantable: Model {
     /// ```
     ///
     /// The tenant's database is still named by [`database`](Self::database), or after the tenant's
-    /// key. This applies when each tenant has a database, which is `TENANCY_ISOLATION=database`.
+    /// key. Only a tenant with a dedicated database can have a server of its own.
     fn database_server(&self) -> Option<String> {
         None
     }
@@ -825,6 +839,7 @@ pub trait TenantOperations: Tenantable {
                     // hasn't ended, is passed over: its row is locked until then, and the work
                     // waiting for it may be the work holding it.
                     if !candidate.is_pending()
+                        || !tenancy.uses_default_isolation(&selected)
                         || crate::events::is_handing_out(&tenancy, &selected.id)
                     {
                         continue;
@@ -846,12 +861,7 @@ pub trait TenantOperations: Tenantable {
                     // meanwhile.
                     // Boxed, so a sign-up inside transactions of its own keeps a small future.
                     let claimed = Box::pin(laravel::db::transaction(async |tx| {
-                        let same = |found: &Entry| {
-                            scope::same_id(&selected.id, &found.id, found.ulid)
-                                && found.key == selected.key
-                                && found.database == selected.database
-                                && found.server == selected.server
-                        };
+                        let same = |found: &Entry| selected.same_target(found);
                         // A row another transaction holds a lock on is passed over rather than
                         // waited for: the work holding it may be the work waiting for this
                         // sign-up, as when an event of the caller's checked the tenant in a
@@ -1174,7 +1184,7 @@ async fn rename<T: TenantOperations>(tenant: &mut T, key: String) -> Result<()> 
                 return Err(cant_rename(&loaded.key, "it was deleted"));
             };
             let renamed = Entry::of(&saved);
-            tenancy.database(&renamed.key, renamed.database.as_deref())?;
+            tenancy.database(&renamed)?;
             if renamed.key != key && renamed.key != previous {
                 // The hook gave it another key, which is checked as the one asked for was.
                 if crate::tenancy::reserved(&tenancy.config, &renamed.key) {
@@ -1284,6 +1294,14 @@ fn url_on(app: &str, host: &str, path: &str) -> String {
 
 type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 
+/// A missing declaration and a bad stored value must never mean the same thing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Selection {
+    Configured,
+    Stored(crate::Isolation),
+    Invalid,
+}
+
 /// What the package knows about a tenant without knowing the application's model.
 #[derive(Debug, Clone)]
 pub(crate) struct Entry {
@@ -1294,6 +1312,7 @@ pub(crate) struct Entry {
     pub ulid: bool,
     pub database: Option<String>,
     pub server: Option<String>,
+    pub isolation: Selection,
     pub down: bool,
     pub pending: bool,
     /// What lets the package's own provisioning bind the tenant before it's ready. Only
@@ -1302,6 +1321,15 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    /// Whether work that waited for a lock or a connection still has its original tenant.
+    pub(crate) fn same_target(&self, current: &Self) -> bool {
+        scope::same_id(&self.id, &current.id, current.ulid)
+            && self.key == current.key
+            && self.isolation == current.isolation
+            && self.database == current.database
+            && self.server == current.server
+    }
+
     /// The tenant, when it takes requests: a pending tenant answers `404`, and one that's down
     /// for maintenance answers `503`.
     pub(crate) fn open(self) -> Result<Self> {
@@ -1325,6 +1353,14 @@ impl Entry {
                 .column_name()
                 .and_then(|column| text_of(tenant, column)),
             server: tenant.database_server(),
+            isolation: match T::isolation_column() {
+                None => Selection::Configured,
+                Some(column) => match framework::value_of(column, tenant).as_str() {
+                    "schema" => Selection::Stored(crate::Isolation::Schema),
+                    "database" => Selection::Stored(crate::Isolation::Database),
+                    _ => Selection::Invalid,
+                },
+            },
             down: false,
             pending: false,
             permit: None,
@@ -1353,6 +1389,7 @@ where
 /// The application's tenants, behind functions that don't name its model.
 #[derive(Clone)]
 pub(crate) struct Catalog {
+    pub isolation_column: Option<&'static str>,
     pub model: &'static str,
     /// The table the tenants are kept in, in the central database.
     pub table: &'static str,
@@ -1534,10 +1571,7 @@ impl Pending {
                             // where its database is, so a tenant whose stored database name isn't a
                             // valid one can still be removed.
                             let found = Entry::of(&tenant);
-                            if !scope::same_id(&selected.id, &found.id, found.ulid)
-                                || found.key != selected.key
-                                || found.database != selected.database
-                                || found.server != selected.server
+                            if !selected.same_target(&found)
                                 || !tenant.is_pending()
                                 || !tenant.claim_pending().await?
                             {
@@ -1682,6 +1716,7 @@ impl Catalog {
                     .downcast_ref::<T>()
                     .is_some_and(|tenant| pending.is_some_and(|pending| pending(tenant)))
             }),
+            isolation_column: T::isolation_column().map(|column| column.name()),
             model: T::META.name,
             table: T::META.table,
             primary_key: T::META.key.name(),

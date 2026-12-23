@@ -636,7 +636,9 @@ pub fn provisioning_provider() -> TenancyServiceProvider<Tenant> {
 }
 
 /// As [`configure`], with the package's provider set up another way.
-pub fn configure_providing(provider: TenancyServiceProvider<Tenant>) -> ApplicationBuilder {
+pub fn configure_providing<T: Tenantable>(
+    provider: TenancyServiceProvider<T>,
+) -> ApplicationBuilder {
     Application::configure()
         .for_testing(env!("CARGO_MANIFEST_DIR"))
         .with_envs([

@@ -16,6 +16,7 @@ pub mod http;
 mod identity;
 pub mod impersonation;
 pub mod lifecycle;
+mod mixed;
 mod provider;
 pub mod provisioning;
 pub mod queue;
@@ -35,6 +36,7 @@ pub mod validation;
 pub mod workflow;
 
 pub use self::config::{Isolation, TenancyConfig};
+pub use self::mixed::add_isolation_column;
 pub use self::provider::TenancyServiceProvider;
 pub use self::scope::{central, key};
 pub use self::settings::current as settings;

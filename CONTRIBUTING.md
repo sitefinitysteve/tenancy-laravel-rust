@@ -23,6 +23,9 @@ TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 cargo test
 
 # The same tests with a schema for each tenant instead of a database (PostgreSQL only)
 TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_ISOLATION=schema cargo test
+
+# Both PostgreSQL layouts together. Omit TENANCY_TEST_REMOTE_SERVER to use one server.
+TENANCY_TEST_SERVER=postgres://postgres@127.0.0.1:5432 TENANCY_TEST_REMOTE_SERVER=postgres://postgres@127.0.0.1:5433 cargo test --test mixed
 ```
 
 The shared-table tests in `tests/rows.rs` only run when `TENANCY_TEST_ROWS_SERVER` is set to a PostgreSQL URL. Use an ordinary role, not a superuser, because superusers skip row-level security:

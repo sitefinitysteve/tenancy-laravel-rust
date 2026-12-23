@@ -1,6 +1,6 @@
 # Choosing how tenants are kept apart
 
-The package supports three isolation modes, selected with `TENANCY_ISOLATION` (parsed case-insensitively into `tenancy::Isolation`; an unknown value stops the application at boot). Everything else (identification, `tenant.run(..)`, queues, sessions, and tests) works the same way across all three modes.
+Choose an isolation mode for the application with `TENANCY_ISOLATION`. On PostgreSQL you can also [mix schemas and databases](#mixing-schemas-and-databases). The environment setting is case-insensitive and an unknown value stops the application at boot. Identification, `tenant.run(..)`, queues and sessions work the same way across all three modes.
 
 | `TENANCY_ISOLATION` | Where each tenant's data lives | Supported databases | Best for |
 | --- | --- | --- | --- |
@@ -11,6 +11,67 @@ The package supports three isolation modes, selected with `TENANCY_ISOLATION` (p
 ```ini
 TENANCY_ISOLATION=rows
 ```
+
+## Mixing schemas and databases
+
+On PostgreSQL you can give most tenants a schema in the central database and give an enterprise tenant a database of its own. Both use the same model, routes, jobs, tenant migrations and connection budget. The choice lives on your central tenant row. Reading that row already tells the package where to connect.
+
+Keep `TENANCY_ISOLATION=schema` if your tenants have schemas today. If they have databases, keep `TENANCY_ISOLATION=database` and use `Isolation::Database` below. An app that uses shared tables (`rows`) can't mix in either kind. With no isolation column, the setting continues to apply to every tenant.
+
+### Add the column
+
+In a **central** migration, choose the default that matches every existing tenant's storage. This fills in existing rows and sets the default for new ones. It doesn't move data.
+
+```rust
+use laravel::db::Transaction;
+use tenancy::Isolation;
+
+pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
+    tenancy::add_isolation_column(tx, "tenants", "isolation", Isolation::Schema).await
+}
+```
+
+The migration adds a required string column and a PostgreSQL trigger. It accepts only `schema` and `database` and rejects a change after insert, including a direct SQL update. Keep the trigger with the table when you restore a backup. The package checks it on first use and with `tenants:check`.
+
+Add `pub isolation: String` to your tenant model and point the package at the column.
+
+```rust
+use laravel::model::Column;
+use tenancy::Tenantable;
+
+impl Tenantable for Tenant {
+    fn isolation_column() -> Option<Column<Self, String>> {
+        Some(Tenant::isolation)
+    }
+}
+```
+
+Run the central migration before deploying code that reads the column. In strict mode, pass your central connection name to `laravel migrate --database central`. Restart every web process, queue worker and scheduler with the new model **before creating the first tenant of the other kind**. An old process assumes every tenant uses the application's configured mode. Once you have both kinds, keep the column and model hook in place.
+
+### Choose at signup
+
+Make the choice in your signup code. A tenant's plan can change later without changing where its data lives. Moving an existing tenant between a schema and a database requires a separate data migration. The package doesn't automate that move.
+
+```rust
+use laravel::model::create;
+use tenancy::TenantOperations;
+
+let acme = create!(Tenant { slug: "acme", name: "Acme", isolation: "schema" }).await?;
+let globex = create!(Tenant { slug: "globex", name: "Globex", isolation: "database" }).await?;
+
+acme.create_database().await?;
+globex.create_database().await?;
+```
+
+Only a database tenant can return a server from [`database_server()`](/guide/tenants#the-tenant-s-database), and it must be PostgreSQL. Give every tenant a distinct target name across both kinds. PostgreSQL roles share a namespace across the server. The package also refuses to create a database when a schema of that name remains in central, or a schema when the database remains on that server.
+
+Use `tenants:list` to see the choice for each tenant. [Run one migration command](/guide/migrations#running-tenant-migrations) for both kinds. If you use [pending tenants](/guide/tenants#pending-tenants), keep that supply in the configured default mode. Create tenants of the other kind directly or through [provisioning](/guide/provisioning).
+
+### Permissions and connections
+
+You can enable both [schema logins](#a-user-for-each-tenant) and [database logins](#a-role-for-each-tenant-on-postgresql) in the same app. Each setting applies to its own tenants. Before revoking `CONNECT` from `PUBLIC` on central, grant it to your application and any existing schema logins that need it. In a mixed app, creating or migrating a schema grants its login `CONNECT` on central if missing. The application must be able to grant it. Database logins get no such grant.
+
+Both kinds share `TENANCY_MAX_OPEN_TENANTS`. Allow an extra central session for each concurrent create, adoption or drop. It holds a lock on the target name while the package checks and changes its storage. Requests using a warm pool need no extra query to choose a mode.
 
 ## Shared tables
 
@@ -149,9 +210,12 @@ TENANCY_SCHEMA_ROLES=true
 
 With this enabled, `tenant.create_database()` creates a role named after the schema, assigns it ownership of the schema, and grants usage on `TENANCY_SEARCH_PATH`. Tenant connections run under that role, blocking access to other tenants' schemas and central tables. `tenant.drop_database()` drops the role along with the schema.
 
+When several tenants need access to the same database or extension schema, PostgreSQL updates one shared list of permissions. The package takes turns changing that list. Tenant migrations and requests can still run in parallel. Dropping a tenant removes its grants even if you changed `TENANCY_SEARCH_PATH` since you created it.
+
 A few requirements and limits to know:
 
 - Your application's database role needs `CREATEROLE` and must own the schemas listed in `TENANCY_SEARCH_PATH` so it can grant tenants access to them.
+- The application writes `tenancy_identity` as itself in each tenant schema. With the default PostgreSQL `INHERIT` setting, membership in the tenant role gives it the access it needs. With `NOINHERIT` and no other grants, provisioning stops with a permission error before tenant migrations run.
 - By default, PostgreSQL lets all roles use `public` and call its functions. Run `REVOKE ALL ON SCHEMA public FROM PUBLIC` if you want to lock that down too.
 - Enable `TENANCY_SCHEMA_ROLES` before creating tenants; existing schemas stay owned by your application's role.
 - Because a tenant's connection switches to its role and dropping the tenant drops everything that role owns, the package strictly scopes which role names it touches: `TENANCY_DATABASE_PREFIX` cannot be empty, every tenant's schema must start with that prefix, and the schema name cannot match the role your application signs in as. When creating, connecting to, or dropping a tenant, any existing role of that name that can sign in, has privileges of its own (such as `SUPERUSER` or `CREATEROLE`), or belongs to another role is refused. Choose a prefix that does not collide with any other PostgreSQL role on the server.
@@ -175,7 +239,7 @@ Details to keep in mind:
 - The package marks each role it makes with a comment naming the tenant's primary key. A role in your prefix without the tenant's mark is refused unless it looks like one the package made before 0.16: it can't sign in, owns the tenant's schema, and was granted nothing on a table or sequence outside it. So a role a DBA made, or one marked as another tenant's, such as one a deleted tenant left behind, is refused: the package never sets its password or drops it.
 - `tenant.drop_database()` stops the role signing in, ends its connections in every process, and waits until PostgreSQL shows none left, before it drops the schema and the role. Every process takes a lock on the role while it makes, checks, or drops it, so two processes never work on one role at once.
 - Your server's `pg_hba.conf` must let the tenants' roles sign in with a password (`scram-sha-256`) from where your application runs.
-- Requires `TENANCY_ISOLATION=schema` and `TENANCY_SCHEMA_ROLES=true`. The application refuses to start without them, or without `APP_KEY`.
+- Requires schema tenants (including a mixed app) and `TENANCY_SCHEMA_ROLES=true`. The application refuses to start without them, or without `APP_KEY`.
 - By default PostgreSQL lets every role use `public` and run the functions in it. Your central tables there aren't granted to tenants' roles, but run `REVOKE ALL ON SCHEMA public FROM PUBLIC` if you want to lock that down too.
 
 ## A database for each tenant

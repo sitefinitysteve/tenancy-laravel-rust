@@ -777,7 +777,7 @@ pub(crate) async fn for_sync(tenancy: &Tenancy, tenant: Entry) -> Result<Option<
         _ => {}
     }
     // Connecting to a SQLite file that isn't there would make it, before the provisioning has.
-    let database = tenancy.database(&tenant.key, tenant.database.as_deref())?;
+    let database = tenancy.database(&tenant)?;
     if tenancy.sqlite_file_missing(&tenant, &database)? {
         return Ok(None);
     }
@@ -2435,10 +2435,7 @@ async fn notify(operation: &str) -> Result<()> {
                 // Deleted since, as above.
                 return Ok(());
             };
-            if latest.key != tenant.key
-                || latest.database != tenant.database
-                || latest.server != tenant.server
-            {
+            if !tenant.same_target(&latest) {
                 return Err(laravel::Error::msg(format!(
                     "the tenant `{}` changed while its `on_ready` waited to start, so it will be \
                      tried again as the tenant is now",
@@ -2607,7 +2604,7 @@ pub(crate) async fn adopt(tenancy: &Tenancy, tenant: &Entry) -> Result<bool> {
         _ => Permit::Adopt,
     });
     // Connecting to a SQLite file that isn't there would make it.
-    let database = tenancy.database(&tenant.key, tenant.database.as_deref())?;
+    let database = tenancy.database(tenant)?;
     if tenancy.sqlite_file_missing(tenant, &database)? || !tenancy.is_built(&checked).await? {
         return Err(laravel::Error::msg(match opening {
             None => format!(
@@ -2685,11 +2682,9 @@ async fn record_adopted(tenancy: &Tenancy, tenant: &Entry) -> Result<Option<Stri
             let current = (tenancy.catalog.locked_by_id)(tenant.id.clone())
                 .await?
                 .filter(|current| scope::same_id(&tenant.id, &current.id, current.ulid));
-            let unchanged = current.as_ref().is_some_and(|current| {
-                current.key == tenant.key
-                    && current.database == tenant.database
-                    && current.server == tenant.server
-            });
+            let unchanged = current
+                .as_ref()
+                .is_some_and(|current| tenant.same_target(current));
             if !unchanged {
                 return Err(laravel::Error::msg(format!(
                     "the tenant `{}` was renamed, moved or deleted while it was checked, so it \

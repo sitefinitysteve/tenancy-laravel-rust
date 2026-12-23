@@ -4,7 +4,7 @@ The package registers the following commands automatically. Any command that mod
 
 ## `tenants:list`
 
-Lists all tenants and the database name each one uses. If any tenant has a [reserved key](/guide/identification#reserved-keys), the command prints a warning naming those tenants.
+Lists all tenants and the database name each one uses. In a [mixed PostgreSQL app](/guide/isolation-modes#mixing-schemas-and-databases), the columns are `Tenant`, `Isolation` and `Target`. The migration plan also shows the mode beside each key. If any tenant has a [reserved key](/guide/identification#reserved-keys), the command prints a warning naming those tenants.
 
 ```shell
 laravel tenants:list
@@ -103,6 +103,8 @@ laravel tenants:up --tenant acme
 ```
 
 ## `tenants:pending-create` and `tenants:pending-clear`
+
+With an isolation column, `tenants:pending-create` counts and builds tenants in the mode set by `TENANCY_ISOLATION`. Have `create_pending` use that mode. The count and `pull_pending()` skip tenants in the other mode and tenants with invalid isolation settings. Run `tenants:check` to find invalid entries. A new tenant returned by `create_pending` with the wrong settings still fails the command. `tenants:pending-clear` covers both modes.
 
 Pre-provision a pool of [pending tenants](/guide/tenants#pending-tenants) or clean up unused ones. Requires [`HasPending`](/guide/tenants#pending-tenants) and `.pending_tenants()` on `TenancyServiceProvider`:
 

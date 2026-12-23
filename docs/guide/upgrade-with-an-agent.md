@@ -6,6 +6,12 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.24 from 0.23
+
+```text
+Upgrade tenancy-laravel-rust to 0.24 with existing features and isolation settings. Keep the tenant model unchanged unless I ask for mixed PostgreSQL isolation. If requested, check the existing storage for every tenant before choosing the default for the central migration. Follow the upgrade guide and plan to restart all processes before creating a tenant in the second mode. Test one schema and one database with the same tenant migrations on disposable PostgreSQL servers.
+```
+
 ## To 0.23 from 0.22
 
 ```text

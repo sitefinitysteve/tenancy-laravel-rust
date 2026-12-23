@@ -2,6 +2,18 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.24 from 0.23
+
+Update `tenancy-laravel-rust` to `0.24` with your existing features. Laravel Rust `0.5` is still supported. You can keep your current isolation mode without changing your model or running a migration.
+
+### Opting into mixed PostgreSQL isolation
+
+To [mix schemas and databases](/guide/isolation-modes#mixing-schemas-and-databases), add the guarded column using the mode your tenants have today. Run the central migration first. Deploy the model change to every process, including queue workers, before creating tenants in the other mode. After that, only roll back to a build that understands both modes.
+
+Back up central before adding the column. Check each assignment with `laravel tenants:list` before migrating tenants. Run `laravel tenants:check --require-migrated` to verify the migration histories. Leave shared-table apps on `rows`.
+
+If you used the wrong default, stop the rollout and pause writes. Changing `TENANCY_ISOLATION` won't correct existing rows. If nothing has been written since the backup, restore central, correct the migration and run it again. Otherwise reconcile intervening writes and verify each tenant's original location before restoring. Keep the guard in place and leave tenant data untouched.
+
 ## To 0.23 from 0.22
 
 Change `tenancy-laravel-rust` to `0.23`, keeping your features. No migration or queue change is required. Ordinary installations still support Laravel Rust `>=0.5.0, <0.6`.

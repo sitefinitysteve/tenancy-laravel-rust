@@ -4359,3 +4359,82 @@ async fn losing_the_session_that_locked_a_role_stops_the_drop() -> laravel::Resu
     })
     .await
 }
+
+#[laravel::test(app = common::create)]
+async fn adding_an_isolation_column_preserves_existing_tenants_and_prevents_target_changes(
+    app: Application,
+) -> laravel::Result<()> {
+    if !std::env::var("TENANCY_TEST_SERVER").is_ok_and(|url| url.starts_with("postgres")) {
+        return Ok(());
+    }
+    app.command("migrate --force").await.assert_successful();
+    create!(Tenant {
+        slug: "existing",
+        name: "Existing"
+    })
+    .await?;
+    let default = if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
+        tenancy::Isolation::Schema
+    } else {
+        tenancy::Isolation::Database
+    };
+    db::transaction(async |tx| {
+        tenancy::add_isolation_column(tx, "tenants", "layout", default).await
+    })
+    .await?;
+    let central = db::manager().default_connection()?;
+    let stored = || {
+        central
+            .query("SELECT layout FROM tenants WHERE slug='existing'")
+            .scalar::<String>()
+    };
+    assert_eq!(stored().await?, Some(default.to_string()));
+    let change = central.query("UPDATE tenants SET layout = CASE layout WHEN 'schema' THEN 'database' ELSE 'schema' END").statement().await;
+    assert!(change.is_err());
+    assert_eq!(stored().await?, Some(default.to_string()));
+    Ok(())
+}
+
+#[laravel::test]
+async fn concurrent_schema_tenants_can_use_the_same_extension_schema() -> laravel::Result<()> {
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() != Ok("schema") {
+        return Ok(());
+    }
+    let app = common::configure_with([
+        ("TENANCY_SCHEMA_ROLES", "true"),
+        ("TENANCY_SCHEMA_USERS", "true"),
+        ("TENANCY_SEARCH_PATH", "extensions"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        execute("CREATE SCHEMA extensions").await?;
+        execute(
+            "CREATE FUNCTION extensions.shout(text) RETURNS text LANGUAGE sql AS 'SELECT upper($1)'",
+        )
+        .await?;
+        let mut tenants = Vec::new();
+        for i in 0..12 {
+            tenants.push(
+                create!(Tenant {
+                    slug: format!("shop{i}"),
+                    name: "Shop"
+                })
+                .await?,
+            );
+        }
+        app.command("tenants:migrate --concurrency 12")
+            .await
+            .assert_successful();
+        for t in &tenants {
+            let result = t.run(value("SELECT shout('rocket')".to_owned())).await?;
+            assert_eq!(result, "ROCKET");
+        }
+        for result in futures_util::future::join_all(tenants.iter().map(|t| t.drop_database())).await {
+            result?;
+        }
+        let result = value("SELECT extensions.shout('ready')".to_owned()).await?;
+        assert_eq!(result, "READY");
+        Ok(())
+    })
+    .await
+}

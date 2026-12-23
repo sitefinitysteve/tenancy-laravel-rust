@@ -42,6 +42,18 @@ fn main() {
 
 ## Running tenant migrations
 
+In a [mixed PostgreSQL app](/guide/isolation-modes#mixing-schemas-and-databases), use the same tenant migrations for schemas and databases. Leave table names unqualified. Each schema or database has its own `migrations` table. Try one tenant of each kind before rolling out to everyone.
+
+```shell
+laravel tenants:migrate --first acme --first globex --chunk 50 --plan
+laravel tenants:migrate --first acme --first globex --chunk 50
+laravel tenants:check --require-migrated
+```
+
+Use `--concurrency` to migrate different tenants in parallel. Run only one migration at a time for a given tenant, including the automatic migration in `create_database()`. Two deployments targeting the same tenant can both try to apply the same migration.
+
+A failed stage stops later stages. Fix the failure and rerun the command. Each tenant resumes from its own migration history. A successful migration on one tenant stays applied if another tenant fails.
+
 New tenant databases are migrated automatically when you call `create_database()`. To migrate existing tenants (for example, during a deployment), run:
 
 ```shell
@@ -100,6 +112,8 @@ With [shared tables](/guide/isolation-modes), tenants have no database of their 
 
 ## Schema dumps
 
+In a mixed app, choose a database tenant for `tenants:dump`. Only new dedicated databases can load a whole database dump. Keep the migrations needed to build new schemas from scratch.
+
 Once your app accumulates many tenant migrations, provisioning a new tenant from scratch can get slow. You can dump one tenant's schema and build future tenants from that dump instead:
 
 ```shell
@@ -110,7 +124,7 @@ This writes `database/schema/tenant-schema.sql` containing the schema and `migra
 
 A few things to keep in mind:
 
-- Schema dumps require `TENANCY_ISOLATION=database` and the database CLI tools (`sqlite3`, `mysqldump`/`mysql`, or `pg_dump`/`psql`). Loading a dump also uses those CLI tools, so install them wherever tenants are provisioned, not only where you run `tenants:dump`.
+- Schema dumps require a tenant with a dedicated database and the database CLI tools (`sqlite3`, `mysqldump`/`mysql`, or `pg_dump`/`psql`). Loading a dump also uses those CLI tools, so install them wherever tenants are provisioned, not only where you run `tenants:dump`.
 - Loading a dump does not run inside a single transaction. If loading fails partway through, drop the tenant database and recreate it instead of retrying `create_database()`. If the process was stopped while the dump loaded, the database may hold tables with no record of whose it is, and `drop_database()` refuses it: run [`tenants:adopt`](/guide/commands#tenants-adopt) for the tenant first.
 - The dump includes the `tenancy_identity` table that [records whose a database is](/guide/tenants#whose-database-it-is), with no rows. When a dump is loaded, the package takes that table away, loads the dump, and writes the new tenant's record again. Work that starts as the tenant while the dump loads is refused. With PostgreSQL roles on, `tenants:dump` runs `pg_dump` as your application's role, since the tenant's role can't lock the record.
 - Dumps exclude all table rows except `migrations`. If a tenant migration seeds rows, those inserts will not run for tenants built from a dump that includes that migration; put seed data in a seeder instead.

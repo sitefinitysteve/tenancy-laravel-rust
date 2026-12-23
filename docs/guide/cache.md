@@ -61,7 +61,7 @@ Names are stored so you can read them: acme's `report` is `acme_production_:tena
 `tenant-redis` needs the package's `redis` feature, which turns on Laravel's Redis support too:
 
 ```toml
-tenancy = { package = "tenancy-laravel-rust", version = "0.23", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.24", features = ["redis"] }
 ```
 
 It uses the value and lock connections of your `redis` cache store, so its entries go wherever your Redis cache settings send them. The application refuses to boot when `tenant-redis` is in use without the feature, without a `redis` cache store, or with a connection your Redis settings don't define.

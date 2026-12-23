@@ -15,6 +15,8 @@ use laravel::time::ExactDuration;
 pub struct TenancyConfig {
     /// How tenants' data is kept apart: a database each, a schema each inside your central
     /// PostgreSQL database, or shared tables with PostgreSQL's row-level security.
+    /// With [`Tenantable::isolation_column`](crate::Tenantable::isolation_column), each row
+    /// chooses its own mode and this setting selects the supply of pending tenants.
     #[env("TENANCY_ISOLATION", default = Isolation::Database)]
     pub isolation: Isolation,
 

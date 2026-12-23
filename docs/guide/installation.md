@@ -1,9 +1,9 @@
 # Installation
 
-This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
+This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. For shared tables, a PostgreSQL schema per tenant, or a [mix of schemas and databases](/guide/isolation-modes#mixing-schemas-and-databases), read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-Tenancy `0.23` supports Laravel Rust `0.5` (`>=0.5.0, <0.6`). If your application is on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`) until you [upgrade both together](/guide/upgrade#to-0-21-from-0-20). On tenancy `0.21`, [check your failover cache](/guide/upgrade#to-0-22-from-0-21) before upgrading. Running tenant migrations uses internal framework APIs, so CI tests the oldest and newest supported releases every day, and a release that breaks the package gets a fix here quickly.
+Tenancy `0.24` supports Laravel Rust `0.5` (`>=0.5.0, <0.6`). If your application is on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`) until you [upgrade both together](/guide/upgrade#to-0-21-from-0-20). On tenancy `0.21`, [check your failover cache](/guide/upgrade#to-0-22-from-0-21) before upgrading. Running tenant migrations uses internal framework APIs, so CI tests the oldest and newest supported releases every day, and a release that breaks the package gets a fix here quickly.
 :::
 
 If you run strict queue workers on Laravel Rust 0.5.0, check [Queue cache](/guide/queue-cache) before deploying. It covers an optional community component. Skip it for an ordinary install.
@@ -21,7 +21,7 @@ Add multi-tenancy to this Laravel Rust application with the tenancy-laravel-rust
    Read https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation, https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation (what the package guarantees, and the list under "What's yours to do"), and the pages they link to for each step you take. Check the laravel-rust version in Cargo.toml: the package needs the Laravel Rust minor version named at the top of the installation guide. If the app is on another one, stop and tell the human. Use only APIs those pages and the installed crates' docs show; don't guess from Laravel PHP or stancl/tenancy.
 
 1. Ask the human, before changing anything:
-   - How tenants are kept apart: a database for each tenant (the default, and the only choice on SQLite or MySQL), a PostgreSQL schema for each tenant, or shared tables with row-level security (PostgreSQL). Link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes.
+   - How tenants are kept apart: a database for each tenant (the default, and the only choice on SQLite or MySQL), a PostgreSQL schema for each tenant, a mix of PostgreSQL schemas and databases, or shared tables with row-level security (PostgreSQL). Link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation-modes.
    - How a request finds its tenant: subdomain (acme.example.com), path (/acme/...), or both. Link https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification.
    - Which existing tables belong to each tenant and which stay central (users, billing, and so on). Suggest a split from the models and migrations you find, and wait for their answer.
 

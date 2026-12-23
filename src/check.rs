@@ -58,13 +58,13 @@ impl Report {
     /// Makes pending or unreadable tenant migrations a problem rather than a warning, for
     /// `--require-migrated`. Rows mode keeps no tenant migrations of its own to check, so it's
     /// refused there rather than passed.
-    pub(crate) fn require_migrated(&mut self, isolation: Option<Isolation>) {
+    pub(crate) fn require_migrated(&mut self, isolation: Isolation) {
         for finding in &mut self.findings {
             if matches!(finding.code, "migrations-pending" | "migrations-unverified") {
                 finding.level = Level::Fail;
             }
         }
-        if isolation == Some(Isolation::Rows) {
+        if isolation == Isolation::Rows {
             self.findings.push(Finding::fail(
                 "migrations-unsupported",
                 None,
@@ -95,19 +95,17 @@ impl Tenancy {
                  `TenantAware`, runs on your central database instead of failing: turn it on",
             ));
         }
-        let isolation = match self.isolation() {
-            Ok(isolation) => isolation,
-            Err(error) => {
-                findings.push(Finding::fail("isolation", None, error.to_string()));
-                return Report {
-                    tenants: 0,
-                    findings,
-                };
-            }
-        };
+        let isolation = self.config.isolation;
+        if let Err(error) = self.check_isolation_column().await {
+            findings.push(Finding::fail("isolation", None, scrub(&error.to_string())));
+            return Report {
+                tenants: 0,
+                findings,
+            };
+        }
         findings.extend(cache_findings(
             &laravel::config().cache,
-            isolation,
+            self.cache_isolation(),
             self.config.strict,
             crate::framework::check_worker_cache().await,
         ));
@@ -241,6 +239,13 @@ impl Tenancy {
             if isolation == Isolation::Rows {
                 continue;
             }
+            let isolation = match self.isolation_of(tenant) {
+                Ok(mode) => mode,
+                Err(error) => {
+                    findings.push(Finding::fail("isolation", Some(key), error.to_string()));
+                    continue;
+                }
+            };
             // A torn-down tenant is closed for good, and isn't checked like an open one. A
             // finished teardown's database is checked to be gone, where the tenant still names
             // the database it dropped.
@@ -248,8 +253,11 @@ impl Tenancy {
                 .iter()
                 .find(|closed| crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid))
             {
-                let named = self.database(key, tenant.database.as_deref()).ok();
-                if teardown.completed && named.as_deref() == Some(teardown.target.as_str()) {
+                let named = self.database(tenant).ok();
+                if teardown.completed
+                    && teardown.isolation == isolation.as_str()
+                    && named.as_deref() == Some(teardown.target.as_str())
+                {
                     match self.target_exists(tenant).await {
                         Ok(false) => {}
                         Ok(true) => findings.push(Finding::fail(
@@ -275,7 +283,7 @@ impl Tenancy {
                 }
                 continue;
             }
-            let database = match self.database(key, tenant.database.as_deref()) {
+            let database = match self.database(tenant) {
                 Ok(database) => database,
                 Err(error) => {
                     findings.push(Finding::fail("database-name", Some(key), error.to_string()));
@@ -306,28 +314,41 @@ impl Tenancy {
             self.check_tenant(tenant, &database, &mut findings).await;
         }
 
+        // The same name can also appear under a different server URL, or as a schema.
+        let mut by_name: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
         for databases in claimed.values() {
             for (database, keys) in databases {
-                if keys.len() > 1 {
-                    findings.push(Finding::fail(
-                        "database-shared",
-                        None,
-                        format!(
-                            "the tenants {} all have the database `{database}`, so they'd see each other's data: \
-                             the package refuses them until each has one of its own",
-                            keys.iter().map(|key| format!("`{key}`")).collect::<Vec<_>>().join(", ")
-                        ),
-                    ));
-                }
+                by_name.entry(database).or_default().extend(keys);
             }
         }
-        if isolation != Isolation::Rows {
+        for (database, keys) in by_name {
+            if keys.len() > 1 {
+                let keys = keys
+                    .iter()
+                    .map(|key| format!("`{key}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                findings.push(Finding::fail(
+                    "database-shared",
+                    None,
+                    format!(
+                        "the tenants {keys} all have the database `{database}`, so the package refuses \
+                         them until each has a name of its own"
+                    ),
+                ));
+            }
+        }
+        for isolation in [Isolation::Schema, Isolation::Database] {
+            if !self.mixed() && isolation != self.config.isolation {
+                continue;
+            }
             // What finished teardowns dropped for tenants whose rows are gone since: found again,
             // it's reported as a leftover, not as a database no tenant has.
             let deleted: Vec<&crate::lifecycle::Closed> = closed
                 .iter()
                 .filter(|closed| {
                     closed.completed
+                        && closed.isolation == isolation.as_str()
                         && !tenants.iter().any(|tenant| {
                             crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid)
                         })
@@ -435,7 +456,7 @@ impl Tenancy {
     /// With `TENANCY_DATABASE_USERS` on PostgreSQL, an error when the tenant's role may connect to
     /// the central database, as every role may unless `CONNECT` is revoked from `PUBLIC` there.
     async fn check_role_reach(&self, tenant: &Entry, database: &str) -> laravel::Result<()> {
-        if self.isolation()? != Isolation::Database {
+        if self.isolation_of(tenant)? != Isolation::Database {
             return Ok(());
         }
         let url = self.server_url(tenant)?;
@@ -463,7 +484,7 @@ impl Tenancy {
             return Err(laravel::Error::msg(format!(
                 "the tenant's PostgreSQL role `{role}` may connect to your central database. It can't read \
                  your tables there, but it can list your databases and roles: run `REVOKE CONNECT ON DATABASE \
-                 ... FROM PUBLIC` there, and grant `CONNECT` to your application's role"
+                 ... FROM PUBLIC` there after granting `CONNECT` to your application's role and any schema logins"
             )));
         }
 
@@ -483,7 +504,11 @@ impl Tenancy {
         if prefix.is_empty() {
             return;
         }
-        let mut servers: BTreeSet<String> = claimed.keys().cloned().collect();
+        let mut servers: BTreeSet<String> = claimed
+            .keys()
+            .filter(|server| server.is_empty() == (isolation == Isolation::Schema))
+            .cloned()
+            .collect();
         if isolation == Isolation::Schema {
             servers.insert(String::new());
         } else if let Ok(central) = self.central_url() {
@@ -514,7 +539,12 @@ impl Tenancy {
                 }
             };
             for (closed, checked) in deleted.iter().zip(checked.iter_mut()) {
-                if self.location_on(&closed.target, &at).ok().as_deref() == Some(&closed.location) {
+                if self
+                    .location_on(isolation, &closed.target, &at)
+                    .ok()
+                    .as_deref()
+                    == Some(&closed.location)
+                {
                     *checked = true;
                 }
             }
@@ -528,7 +558,7 @@ impl Tenancy {
                     } else {
                         "database"
                     };
-                    let location = self.location_on(&name, &at).ok();
+                    let location = self.location_on(isolation, &name, &at).ok();
                     if let Some(closed) = deleted.iter().find(|closed| {
                         closed.target == name && location.as_deref() == Some(&closed.location)
                     }) {

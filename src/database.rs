@@ -123,8 +123,8 @@ impl Tenancy {
     /// Creates the tenant's database, or its schema. One that already exists is left as it is.
     pub(crate) async fn create_database(&self, tenant: &Entry) -> Result<bool> {
         crate::tenant::refuse_mid_rename(tenant)?;
-        self.prepare().await?;
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        self.prepare(tenant).await?;
+        let database = self.database(tenant)?;
         // A tenant with a teardown never gets a database again: its teardown may have dropped it.
         crate::lifecycle::refuse_retired(self, tenant, "have its database created").await?;
         // With provisioning, a tenant's database is built by its provisioning, and by nothing
@@ -134,13 +134,14 @@ impl Tenancy {
             self, tenant,
         )))
         .await??;
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             // There's nothing to create. What must be true is that row-level security applies
             // to the role the application connects as.
             return self.bound(tenant).await.map(|_| false);
         }
+        let _destination = self.lock_destination(tenant, &database).await?;
         self.refuse_shared(tenant, &database).await?;
-        if self.isolation()? == Isolation::Schema {
+        if self.isolation_of(tenant)? == Isolation::Schema {
             // Keep password changes on the session that holds the role lock. Its private
             // manager keeps the verifier out of application query logs.
             let central = if self.config.schema_roles && self.config.schema_users {
@@ -149,7 +150,7 @@ impl Tenancy {
                 self.schemas()?
             };
             let swept = self
-                .sweep
+                .sweep_schemas
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .take();
@@ -190,9 +191,7 @@ impl Tenancy {
                 if self.config.schema_roles {
                     for extra in self.search_path()? {
                         let sql = format!("GRANT USAGE ON SCHEMA {} TO {schema}", quote(extra, '"'));
-                        central
-                            .query(AssertSqlSafe(sql))
-                            .statement()
+                        change_schema_grant(&central, &sql)
                             .await
                             .map_err(|error| {
                                 error.context(format!(
@@ -203,6 +202,9 @@ impl Tenancy {
                     }
                 }
                 if self.config.schema_roles && self.config.schema_users {
+                    if self.mixed() {
+                        crate::mixed::allow_schema_login(&central, &database).await?;
+                    }
                     self.let_role_sign_in(&central, tenant, &database).await?;
                 }
 
@@ -321,7 +323,7 @@ impl Tenancy {
         // central transaction, or from work that can't see the tenant's row, such as another
         // tenant's inside the transaction that creates it, only a database that's already the
         // tenant's own is migrated.
-        let new = if self.on_sqlite()?
+        let new = if self.on_sqlite(tenant)?
             && (subject.is_none() || db::connection(&scope::central_connection())?.in_transaction())
         {
             self.confirm_owned_on_sqlite(tenant).await?;
@@ -531,7 +533,7 @@ impl Tenancy {
     /// `rows` isolation, where there's no database of the tenant's own, and for a tenant whose row
     /// is gone.
     pub(crate) async fn database_subject(&self, tenant: &Entry) -> Result<Option<Subject>> {
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             return Ok(None);
         }
 
@@ -567,7 +569,7 @@ impl Tenancy {
     ///
     /// Returns an error when the database is there after all, or its absence can't be shown.
     pub(crate) async fn confirm_absent(&self, tenant: &Entry) -> Result<()> {
-        if self.isolation()? != Isolation::Database {
+        if self.isolation_of(tenant)? != Isolation::Database {
             return Ok(());
         }
         let server = self.server_url(tenant)?;
@@ -575,7 +577,7 @@ impl Tenancy {
         if !matches!(driver, Driver::MySql | Driver::MariaDb) {
             return Ok(());
         }
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
         let connection = self.server(server, driver)?;
         let asked = connection
             .query(AssertSqlSafe(format!(
@@ -610,8 +612,8 @@ impl Tenancy {
     /// write-ahead file, or a PostgreSQL role or MySQL user named for it. A teardown that never
     /// saw the database to be the tenant's doesn't take these for the tenant's own.
     pub(crate) async fn has_residue(&self, tenant: &Entry) -> Result<bool> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        match self.isolation()? {
+        let database = self.database(tenant)?;
+        match self.isolation_of(tenant)? {
             Isolation::Rows => Ok(false),
             Isolation::Schema => {
                 if !self.config.schema_roles {
@@ -664,8 +666,8 @@ impl Tenancy {
         tenant: &Entry,
         effects: Effects<'_>,
     ) -> Result<()> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        let role = match self.isolation()? {
+        let database = self.database(tenant)?;
+        let role = match self.isolation_of(tenant)? {
             Isolation::Schema if self.config.schema_roles => {
                 Some((self.schemas()?, database.clone()))
             }
@@ -717,7 +719,7 @@ impl Tenancy {
             .as_ref()
             .is_some_and(|effects| effects.accounts_only);
         crate::tenant::refuse_mid_rename(tenant)?;
-        self.prepare().await?;
+        self.prepare(tenant).await?;
         // A tenant with a teardown is the teardown's to drop: an ordinary drop would leave it
         // without the record of how far it got.
         if !teardown {
@@ -731,8 +733,8 @@ impl Tenancy {
                 })?;
         }
         crate::provisioning::refuse_drop(self, tenant).await?;
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        let isolation = self.isolation()?;
+        let database = self.database(tenant)?;
+        let isolation = self.isolation_of(tenant)?;
         // The drop waits for every piece of bound work, including one between attempts of
         // a query. Work asking for its own drop would be waiting for itself.
         if scope::runs_as(&tenant.key) {
@@ -759,12 +761,13 @@ impl Tenancy {
         }
         // An edited row mustn't get another tenant's database dropped, or your central one, or
         // a copy of it.
-        self.refuse_shared(tenant, &database).await?;
+        let _destination = self.lock_destination(tenant, &database).await?;
+        self.refuse_shared_on_drop(tenant, &database).await?;
         self.refuse_dropping_central(tenant, &database).await?;
         // A connection still in use would otherwise outlive the drop, and could reach a database
         // or schema made later under the same name.
         self.release(&tenant.key).await?;
-        if self.isolation()? == Isolation::Schema {
+        if self.isolation_of(tenant)? == Isolation::Schema {
             let central = self.schemas()?;
             let schema = quote(&database, '"');
             let has_role = if self.config.schema_roles {
@@ -817,7 +820,7 @@ impl Tenancy {
             }
             let dropped = async {
                 for sql in statements {
-                    let ending = sql.contains("pg_terminate_backend");
+                    let ending = sql.starts_with("SELECT count(pg_terminate_backend(");
                     let switching = sql.starts_with("SET ROLE") || sql == "RESET ROLE";
                     if sql.starts_with("DROP OWNED") && teardown {
                         // Only what the teardown made goes: a role that owns anything else is
@@ -836,6 +839,12 @@ impl Tenancy {
                     }
                     if ending {
                         sessions_ended(&central, &database).await?;
+                        // Still signed in as the application. DROP OWNED as the tenant can't
+                        // revoke the grants we made on central and the extension schemas.
+                        for revoke in schema_revocations(&central, &database).await? {
+                            before().await?;
+                            change_schema_grant(&central, &revoke).await?;
+                        }
                     }
                 }
 
@@ -967,7 +976,7 @@ impl Tenancy {
     /// central database, or a copy of it. One that doesn't exist has nothing to drop, and one that
     /// exists but can't be looked at isn't dropped.
     async fn refuse_dropping_central(&self, tenant: &Entry, database: &str) -> Result<()> {
-        if self.isolation()? == Isolation::Schema {
+        if self.isolation_of(tenant)? == Isolation::Schema {
             // Only the tenant's own schema is looked at, so the central tables beside it don't
             // count.
             let central = self.schemas()?;
@@ -1040,8 +1049,8 @@ impl Tenancy {
     }
 
     /// Whether the central database is SQLite, with tenants that have databases of their own.
-    fn on_sqlite(&self) -> Result<bool> {
-        if self.isolation()? == Isolation::Rows {
+    fn on_sqlite(&self, tenant: &Entry) -> Result<bool> {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             return Ok(false);
         }
 
@@ -1054,7 +1063,7 @@ impl Tenancy {
     /// primary key to the next row, so the next tenant would be given this database and whatever
     /// was written to it.
     async fn confirm_owned_on_sqlite(&self, tenant: &Entry) -> Result<()> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
         // Looked for before it's opened, which would make an empty file.
         let owned = self.database_exists(tenant).await?
             && self.confirm(tenant, &database, None).await.is_ok();
@@ -1095,7 +1104,7 @@ impl Tenancy {
         tenant: &Entry,
         starting: impl FnMut(&str) + Send,
     ) -> Result<usize> {
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(0);
         }
@@ -1113,7 +1122,7 @@ impl Tenancy {
 
         // A new database is built from the tenant schema dump, when there is one. Only a database
         // of the tenant's own: a dump is of a whole database, which a schema can't hold.
-        let dump = match self.isolation()? {
+        let dump = match self.isolation_of(tenant)? {
             Isolation::Database => framework::tenant_dump().await?,
             _ => None,
         };
@@ -1124,7 +1133,7 @@ impl Tenancy {
                 self.load_dump(tenant, &pool, dump.as_ref()).await?;
                 return framework::migrate(pool, &self.migrations, starting).await;
             }
-            let database = self.database(&tenant.key, tenant.database.as_deref())?;
+            let database = self.database(tenant)?;
             let mut config = self.pool_config(tenant, &database)?;
             config.max_connections = 1;
             let own = db::manager().connect(config)?;
@@ -1158,7 +1167,7 @@ impl Tenancy {
         if framework::has_run(connection.clone(), &self.migrations).await? {
             return Ok(());
         }
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
         let (own, place) = self.identity_connection(tenant, &database)?;
         let loaded = async {
             identity::remove(&own, place).await?;
@@ -1178,16 +1187,16 @@ impl Tenancy {
     /// Writes the schema of the tenant's database to `path`, for new tenants' databases to be
     /// built from.
     pub(crate) async fn dump(&self, tenant: &Entry, path: &std::path::Path) -> Result<()> {
-        if self.isolation()? != Isolation::Database {
+        if self.isolation_of(tenant)? != Isolation::Database {
             return Err(laravel::Error::msg(
-                "a tenant schema dump is of a whole database, so it needs `TENANCY_ISOLATION=database`",
+                "a tenant schema dump is of a whole database, so choose a tenant with its own database (`TENANCY_ISOLATION=database`)",
             ));
         }
         let bound = self.bound(tenant).await?;
         if self.config.database_users && driver_of(self.server_url(tenant)?)? == Driver::Postgres {
             // `pg_dump` locks every table it dumps, and the tenant's own role may not lock the
             // record of whose the database is, so it's dumped as your application's role.
-            let database = self.database(&tenant.key, tenant.database.as_deref())?;
+            let database = self.database(tenant)?;
             // The dump tool opens its own connections and asks for each password. It
             // doesn't hold a role lock or change the database.
             let connection = db::manager().connect(self.identity_config(tenant, &database)?)?;
@@ -1216,7 +1225,7 @@ impl Tenancy {
     }
 
     async fn is_built_with(&self, tenant: &Entry, fresh: bool) -> Result<bool> {
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             // Tenants share the central database's tables, which your own migrations build.
             return Ok(true);
         }
@@ -1239,8 +1248,8 @@ impl Tenancy {
     /// Whether the tenant's database or schema is there, asked of its server rather than by
     /// connecting to it, which for SQLite would make it.
     async fn database_exists(&self, tenant: &Entry) -> Result<bool> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
-        if self.isolation()? == Isolation::Schema {
+        let database = self.database(tenant)?;
+        if self.isolation_of(tenant)? == Isolation::Schema {
             let central = self.schemas()?;
             let found = schema_exists(&central, &database).await;
             central.close().await;
@@ -1323,6 +1332,55 @@ async fn open_to_everyone(connection: &Connection) -> Result<bool> {
         .await?;
 
     Ok(open.as_deref() == Some("true"))
+}
+
+/// Different roles' grants rewrite the same PostgreSQL catalog row. Take turns only for
+/// the statement that changes it, on the dedicated session that already holds the role lock.
+/// The two-key lock is separate from both the role and destination locks.
+pub(crate) async fn change_schema_grant(central: &Connection, sql: &str) -> Result<()> {
+    central
+        .transaction(async |tx| {
+            tx.query("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext('tenancy: schema grants'), 0)::text")
+                .select()
+                .await?;
+            tx.query(AssertSqlSafe(sql)).statement().await?;
+            Ok(())
+        })
+        .await
+}
+
+/// The grants we can take back, even if the search path and login settings have changed.
+/// Leave other owners' grants alone. PostgreSQL will refuse to drop a role that still has any.
+async fn schema_revocations(central: &Connection, role: &str) -> Result<Vec<String>> {
+    let grants = central
+        .query(
+            "WITH tenant AS (SELECT oid FROM pg_catalog.pg_roles WHERE rolname = $1)
+             SELECT true, d.datname::text FROM pg_catalog.pg_database d
+             CROSS JOIN LATERAL pg_catalog.aclexplode(d.datacl) a
+             WHERE d.datname = current_database() AND a.grantee = (SELECT oid FROM tenant)
+                 AND a.privilege_type = 'CONNECT' AND pg_catalog.pg_has_role(a.grantor, 'USAGE')
+             UNION ALL
+             SELECT false, n.nspname::text FROM pg_catalog.pg_namespace n
+             CROSS JOIN LATERAL pg_catalog.aclexplode(n.nspacl) a
+             WHERE n.nspowner <> (SELECT oid FROM tenant) AND a.grantee = (SELECT oid FROM tenant)
+                 AND a.privilege_type = 'USAGE' AND pg_catalog.pg_has_role(a.grantor, 'USAGE')",
+        )
+        .bind(role.to_owned())
+        .select()
+        .await?;
+    let role = quote(role, '"');
+    grants
+        .iter()
+        .map(|row| {
+            let privilege = if row.try_get::<bool>(0)? {
+                "CONNECT ON DATABASE"
+            } else {
+                "USAGE ON SCHEMA"
+            };
+            let name = quote(&row.try_get::<String>(1)?, '"');
+            Ok(format!("REVOKE {privilege} {name} FROM {role}"))
+        })
+        .collect()
 }
 
 /// Takes the lock every process takes before it makes, checks, changes, or drops the PostgreSQL
@@ -1559,7 +1617,7 @@ impl Tenancy {
     /// Whether the tenant's database is a SQLite file that isn't there. Connecting to it would
     /// make it, so what only looks first asks this.
     pub(crate) fn sqlite_file_missing(&self, tenant: &Entry, database: &str) -> Result<bool> {
-        if self.isolation()? == Isolation::Schema {
+        if self.isolation_of(tenant)? == Isolation::Schema {
             return Ok(false);
         }
         let server = self.server_url(tenant)?;

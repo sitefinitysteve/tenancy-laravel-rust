@@ -263,7 +263,7 @@ impl Tenancy {
                 )))
                 .initialize("DROP TABLE temp.tenancy_owner"));
         }
-        let isolation = self.isolation()?;
+        let isolation = self.isolation_of(tenant)?;
         let valid = match isolation {
             Isolation::Rows => {
                 let table = quote(self.catalog.table, '"');
@@ -335,7 +335,7 @@ impl Tenancy {
         tenant: &Entry,
         database: &'a str,
     ) -> Result<(Connection, Place<'a>)> {
-        if self.isolation()? == Isolation::Schema {
+        if self.isolation_of(tenant)? == Isolation::Schema {
             return Ok((self.schemas()?, Place::Schema(database)));
         }
         let config = self.identity_config(tenant, database)?;
@@ -417,15 +417,16 @@ impl Tenancy {
     ///
     /// Returns an error for a database that belongs to another tenant.
     pub(crate) async fn adopt(&self, tenant: &Entry) -> Result<bool> {
-        self.prepare().await?;
+        self.prepare(tenant).await?;
         // A torn-down tenant's database is never marked as its own: its teardown drops only a
         // marked one, and refused this one.
         crate::lifecycle::refuse_retired(self, tenant, "have its database adopted").await?;
-        if self.isolation()? == Isolation::Rows {
+        if self.isolation_of(tenant)? == Isolation::Rows {
             return Ok(false);
         }
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
         // An edited row mustn't get another tenant's database, or the central one, adopted.
+        let _destination = self.lock_destination(tenant, &database).await?;
         self.refuse_shared(tenant, &database).await?;
         self.refuse_central(tenant, &database, None).await?;
         let (connection, place) = self.identity_connection(tenant, &database)?;
@@ -466,7 +467,7 @@ impl Tenancy {
             // A PostgreSQL role of the tenant's own can't read the record, which belongs to your
             // application's role, so it's read as that role.
             Some(pool)
-                if self.isolation()? == Isolation::Database
+                if self.isolation_of(tenant)? == Isolation::Database
                     && !(self.config.database_users && pool.driver() == Driver::Postgres) =>
             {
                 let check = crate::scope::inspecting(pool.name(), read(pool, Place::Current));
@@ -496,7 +497,7 @@ impl Tenancy {
 
     /// Whether the tenant's database, or schema, holds no table but the record of whose it is.
     pub(crate) async fn holds_only_its_identity(&self, tenant: &Entry) -> Result<bool> {
-        let database = self.database(&tenant.key, tenant.database.as_deref())?;
+        let database = self.database(tenant)?;
         let (connection, place) = self.identity_connection(tenant, &database)?;
         let held = count(&connection, place, false).await;
         connection.close().await;

@@ -27,7 +27,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | Multi-database tenancy | `TENANCY_ISOLATION=database` (default) |
 | Single-database tenancy with PostgreSQL RLS, `BelongsToTenant` | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) and `tenancy::rows::belongs_to_tenant` |
 | `PermissionControlledPostgreSQLSchemaManager` | `TENANCY_SCHEMA_ROLES=true` with [`TENANCY_SCHEMA_USERS=true`](/guide/isolation-modes#a-user-for-each-tenant) |
-| `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
+| `PostgreSQLSchemaManager` | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) for every tenant, or [`Tenantable::isolation_column()`](/guide/isolation-modes#mixing-schemas-and-databases) for schemas and databases in one app |
 | `tenancy_db_host`, `tenancy_db_username`, `tenancy_db_password` | [`Tenantable::database_server`](/guide/tenants#a-database-server-of-the-tenant-s-own) |
 | Maintenance mode | [`impl MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()` on `TenancyServiceProvider` |
 | Pending tenants | [`impl HasPending`](/guide/tenants#pending-tenants) + `.pending_tenants()` on `TenancyServiceProvider` |
