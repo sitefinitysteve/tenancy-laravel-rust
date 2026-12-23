@@ -89,7 +89,14 @@ async fn workers_read_signals_outside_jobs() -> laravel::Result<()> {
             .assert_error_output_contains("paused");
         assert!(acme.run(names()).await?.is_empty());
         assert_waiting("rs-probe").await?;
+        app.command("queue:pause --all").await.assert_successful();
         app.command("queue:continue rs-probe")
+            .await
+            .assert_successful()
+            .assert_error_output_contains("still paused");
+        app.command(WORK).await.assert_successful();
+        assert_waiting("rs-probe").await?;
+        app.command("queue:continue --all")
             .await
             .assert_successful();
         app.command(WORK).await.assert_successful();
@@ -219,12 +226,11 @@ async fn a_control_outage_leaves_the_job_for_a_healthy_worker() -> laravel::Resu
             .assert_failed()
             .assert_error_output_contains("restart signal");
         assert_waiting("outage").await?;
-        assert!(
-            app.command("tenants:check --json")
-                .await
-                .output()
-                .contains("cache-queue-signals")
-        );
+        app.command("tenants:check --json")
+            .await
+            .assert_failed()
+            .assert_output_contains("cache-queue-signals")
+            .assert_output_contains("restart signal");
         assert!(acme.run(names()).await?.is_empty());
         assert!(acme.run(async { Report.dispatch().await }).await.is_err());
         assert!(names().await.is_err());
@@ -241,6 +247,7 @@ async fn an_unknown_or_unshared_store_stops_boot() -> laravel::Result<()> {
         "memory",
         "database",
         "tenant-database",
+        "tenant-redis",
         "failover",
     ] {
         let result = worker("invalid")
@@ -249,12 +256,32 @@ async fn an_unknown_or_unshared_store_stops_boot() -> laravel::Result<()> {
                 app.queue().use_cache(name);
             })
             .try_create();
-        let error = result.err().expect("invalid queue cache");
+        let error = result.expect_err("invalid queue cache");
         assert!(
             format!("{error:#}").contains(&format!("queue cache store `{name}`")),
             "{error:#}"
         );
     }
+    for (key, value) in [
+        ("REDIS_CACHE_CONNECTION", "missing"),
+        ("REDIS_CACHE_LOCK_CONNECTION", "missing"),
+        ("CACHE_PREFIX", " "),
+    ] {
+        let error = configured("invalid")
+            .with_env(key, value)
+            .try_create()
+            .expect_err("invalid queue cache");
+        assert!(
+            format!("{error:#}").contains("queue cache store `redis`"),
+            "{error:#}"
+        );
+    }
+    let app = common::create_from(configured("mixed").with_env("CACHE_STORE", "failover"));
+    let error = app.boot().await.expect_err("mixed cache failover");
+    assert!(
+        format!("{error:#}").contains("shared fallback"),
+        "{error:#}"
+    );
     Ok(())
 }
 
@@ -498,6 +525,324 @@ async fn a_previous_workers_running_marker_counts_as_an_error() -> laravel::Resu
                 .await?;
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("max_errors"), "{errors:?}");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_burst_only_runs_the_last_revision() -> laravel::Result<()> {
+    let app = common::create_from(configured("burst"));
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async {
+            let jobs: Vec<_> = (0..32)
+                .map(|revision| {
+                    laravel::task::spawn(async move {
+                        Digest {
+                            record: 7,
+                            revision,
+                        }
+                        .dispatch()
+                        .await
+                    })
+                })
+                .collect();
+            for handle in jobs {
+                handle.await??;
+            }
+            Digest {
+                record: 7,
+                revision: 32,
+            }
+            .dispatch()
+            .await
+        })
+        .await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        app.command("queue:work --stop-when-empty --concurrency=2")
+            .await
+            .assert_successful();
+        assert_eq!(acme.run(names()).await?, ["acme:7:32"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_failed_push_rolls_back_its_debounce_claim_in_a_named_store() -> laravel::Result<()> {
+    use laravel::config::cache::RedisStore;
+    use laravel::queue::Job;
+
+    let builder = worker("rollback")
+        .unwrap()
+        .with_config(|config, _| {
+            let controls = config.redis.connections["cache"].clone().database(2);
+            config.redis.add_connection("controls", controls);
+            config.cache.add_store(
+                "workers",
+                RedisStore::new()
+                    .connection("controls")
+                    .lock_connection("controls"),
+            );
+        })
+        .with_services(|app| {
+            app.queue().use_cache("workers");
+        });
+    let app = common::create_from(builder);
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        let connection = laravel::config().redis.connections["default"].clone();
+        let push = |revision| async move {
+            Digest {
+                record: 7,
+                revision,
+            }
+            .dispatch()
+            .await
+        };
+        let id = acme.run(push(1)).await?.unwrap();
+        let key = acme
+            .run(async {
+                format!(
+                    "laravel:debounce:{}:{}",
+                    Digest::NAME,
+                    tenancy::cache::key("7")
+                )
+            })
+            .await;
+        let store = cache::store("workers")?;
+        assert_eq!(store.get::<laravel::queue::JobId>(&key).await?, Some(id));
+        assert!(!cache::store("redis")?.has(&key).await?);
+
+        laravel::redis::manager().add_connection("default", connection.clone().database(99));
+        assert!(acme.run(push(2)).await.is_err());
+        assert!(!store.has(&key).await?);
+        laravel::redis::manager().add_connection("default", connection);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        app.command(WORK).await.assert_successful();
+        assert_eq!(acme.run(names()).await?, ["acme:7:1"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_broken_lock_connection_fails_the_check_even_when_signals_work() -> laravel::Result<()> {
+    let builder = configured("lock-outage")
+        .with_config(|config, _| {
+            let broken = config.redis.connections["cache"].clone().database(99);
+            config.redis.add_connection("broken", broken);
+        })
+        .with_env("REDIS_CACHE_LOCK_CONNECTION", "broken");
+    let app = common::create_from(builder);
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        app.command("queue:pause lock-outage")
+            .await
+            .assert_successful();
+        app.command("tenants:check --json")
+            .await
+            .assert_failed()
+            .assert_output_contains("cache-queue-signals")
+            .assert_output_contains("queue locks");
+        assert!(acme.run(async { Report.dispatch().await }).await.is_err());
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn moving_queue_locks_keeps_application_lock_warnings_accurate() -> laravel::Result<()> {
+    let builder = configured("app-locks").with_env("DB_CACHE_LOCK_CONNECTION", "central");
+    let app = common::create_from(builder);
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        app.command("tenants:check --json")
+            .await
+            .assert_successful()
+            .assert_output_contains("cache-locks-pinned")
+            .assert_output_missing("unique job")
+            .assert_output_missing("cache-queue-signals");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_debounce_read_error_leaves_the_reservation_unsettled() -> laravel::Result<()> {
+    use laravel::queue::Job;
+    let app = common::create_from(configured("bad-claim"));
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        let key = acme
+            .run(async {
+                Digest {
+                    record: 7,
+                    revision: 1,
+                }
+                .dispatch()
+                .await?;
+                Ok::<_, laravel::Error>(format!(
+                    "laravel:debounce:{}:{}",
+                    Digest::NAME,
+                    tenancy::cache::key("7")
+                ))
+            })
+            .await?;
+        cache::store("redis")?
+            .put(&key, false, 60.seconds())
+            .await?;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_unsettled(&app, "bad-claim").await?;
+        assert!(acme.run(names()).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Queueable)]
+struct LostCache;
+
+#[job(tries = 3, max_errors = 1)]
+impl LostCache {
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project { name: "attempt" }).await?;
+        let connection = laravel::config().redis.connections["cache"].clone();
+        laravel::redis::manager().add_connection("cache", connection.database(99));
+        Err(laravel::abort_with(500, "failed on purpose"))
+    }
+}
+
+#[laravel::test]
+async fn a_failed_error_count_preserves_the_interrupted_attempt() -> laravel::Result<()> {
+    let app = common::create_from(configured("lost-count"));
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        let id = acme
+            .run(async { LostCache.dispatch().await })
+            .await?
+            .unwrap();
+        assert_unsettled(&app, "lost-count").await?;
+        let connection = laravel::config().redis.connections["cache"].clone();
+        laravel::redis::manager().add_connection("cache", connection);
+        assert!(
+            cache::store("redis")?
+                .has(&format!("laravel:job-running:{id}"))
+                .await?
+        );
+        assert_eq!(acme.run(names()).await?, ["attempt"]);
+        Ok(())
+    })
+    .await
+}
+
+async fn assert_unsettled(app: &laravel::Application, queue: &str) -> laravel::Result<()> {
+    app.command(WORK)
+        .await
+        .assert_failed()
+        .assert_error_output_contains("queue cache");
+    let sizes = laravel::queue::manager()
+        .sizes("redis", queue)
+        .await?
+        .unwrap();
+    assert_eq!((sizes.pending, sizes.reserved), (0, 1));
+    assert_eq!(
+        tenancy::central(async { db::table("failed_jobs").count().await }).await?,
+        0
+    );
+    assert!(names().await.is_err());
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_expired_debounce_window_runs_now_and_starts_a_new_wait() -> laravel::Result<()> {
+    use laravel::queue::Job;
+    let app = common::create_from(configured("wait"));
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        let key = acme
+            .run(async {
+                format!(
+                    "laravel:debounce-wait:{}:{}",
+                    Digest::NAME,
+                    tenancy::cache::key("7")
+                )
+            })
+            .await;
+        let store = cache::store("redis")?;
+        store.put(&key, 1_i64, 60.seconds()).await?;
+        acme.run(async {
+            Digest {
+                record: 7,
+                revision: 1,
+            }
+            .dispatch()
+            .await
+        })
+        .await?;
+        assert!(!store.has(&key).await?);
+        assert_waiting("wait").await?;
+        acme.run(async {
+            Digest {
+                record: 7,
+                revision: 2,
+            }
+            .dispatch()
+            .await
+        })
+        .await?;
+        assert!(store.has(&key).await?);
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        app.command(WORK).await.assert_successful();
+        assert_eq!(acme.run(names()).await?, ["acme:7:1", "acme:7:2"]);
+        assert!(!store.has(&key).await?);
+        Ok(())
+    })
+    .await
+}
+
+#[derive(Queueable)]
+struct BreakLockConnection;
+
+#[job(unique_for = 60.seconds())]
+impl BreakLockConnection {
+    fn unique_id(&self) -> String {
+        tenancy::cache::key("chain")
+    }
+
+    fn middleware(&self) -> TenantAware {
+        TenantAware
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project { name: "first" }).await?;
+        let connection = laravel::config().redis.connections["cache"].clone();
+        laravel::redis::manager().add_connection("cache", connection.database(99));
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn an_unreleased_chain_lock_stops_the_worker_before_the_next_link() -> laravel::Result<()> {
+    let app = common::create_from(configured("lost-lock"));
+    app.scope(async || {
+        app.command(MIGRATE).await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { laravel::queue::chain((BreakLockConnection, Report)).await })
+            .await?;
+        assert_unsettled(&app, "lost-lock").await?;
+        assert_eq!(acme.run(names()).await?, ["first"]);
         Ok(())
     })
     .await

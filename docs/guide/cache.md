@@ -15,7 +15,7 @@ let report: Option<Report> = cache::get("report").await?;
 ```
 
 ::: warning Check your unique and debounced jobs first
-With a tenant store as your default, a queued job marked `unique` that a tenant dispatches stays locked for good once it has run, so later dispatches of it are dropped. One marked `unique_for` stays locked until the lock expires, and `debounce_for` may not hold any job back. Read [Queued jobs](#queued-jobs) before you switch.
+On stock Laravel with a tenant store as your default, a queued job marked `unique` that a tenant dispatches stays locked for good once it has run, so later dispatches of it are dropped. One marked `unique_for` stays locked until the lock expires, and `debounce_for` may not hold any job back. Read [Queued jobs](#queued-jobs) before you switch.
 :::
 
 ## Tenant stores
@@ -61,7 +61,7 @@ Names are stored so you can read them: acme's `report` is `acme_production_:tena
 `tenant-redis` needs the package's `redis` feature, which turns on Laravel's Redis support too:
 
 ```toml
-tenancy = { package = "tenancy-laravel-rust", version = "0.22", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.23", features = ["redis"] }
 ```
 
 It uses the value and lock connections of your `redis` cache store, so its entries go wherever your Redis cache settings send them. The application refuses to boot when `tenant-redis` is in use without the feature, without a `redis` cache store, or with a connection your Redis settings don't define.
@@ -122,6 +122,8 @@ Keep password resets, login throttles and rate limits on one persistent store ra
 
 ### Queued jobs
 
+With the [optional queue component](/guide/queue-cache), you can keep a tenant default and use a separate Redis store for queue locks, markers, counters and signals. Include the tenant in `unique_id` and `debounce_id`. The limitations below apply **without** that selection.
+
 Laravel takes a [unique job's](/guide/queues#unique-jobs) lock, and a [debounced job's](/guide/queues#debounced-jobs) marker, in your default cache store. On a tenant store, a tenant's dispatch takes them as the tenant, but a queue worker checks and releases them before and after the job, where it isn't running as the tenant. This applies to jobs on a queue, not to the `sync` connection, which releases the lock as the tenant, or to jobs in a batch, which Laravel never makes unique:
 
 - A job marked `unique` stays locked for good once it has run, whether it succeeded or failed, and every later dispatch of it by that tenant is dropped.
@@ -167,9 +169,9 @@ Create the two tables in a central migration, with the same columns as Laravel's
 
 #### Strict mode
 
-Laravel Rust 0.5.0 reads queue signals from the default cache before it takes a job. Even with `QUEUE_CONNECTION=redis`, a worker can exit successfully after logging that it couldn't read the restart signal and paused queues. It can still take jobs from a queue you meant to pause.
+Stock Laravel Rust 0.5.0 reads queue signals from the default cache before it takes a job. Even with `QUEUE_CONNECTION=redis`, a worker can exit successfully after logging that it couldn't read the restart signal and paused queues. It can still take jobs from a queue you meant to pause.
 
-The [upstream proposal](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md) describes the missing queue setting and how to reproduce the problem.
+For working controls under strict mode, see [Queue cache](/guide/queue-cache). The following table and lock workaround describe stock Laravel. The [upstream proposal](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md) describes the missing queue setting and how to reproduce the problem.
 
 With [strict mode](/guide/central#strict-mode), a tenant store and Laravel's `database` store without a named value connection both refuse those reads. Run `tenants:check` before deploying workers. The warning `cache-queue-signals` covers both setups, including a failover store where every choice refuses the read.
 
@@ -328,10 +330,10 @@ With a failover store, `flush()` and `forget()` reach only the first store that'
 
 - `cache-shared`: a store every tenant shares, such as memory, Redis, the database store in `rows` mode, or a store whose driver it doesn't know. For a store it knows, it names the tenant store to use instead. For a driver of your own, it says it couldn't check it: review that your driver keeps tenants apart, as [Your own store](#your-own-store) describes.
 - `cache-pinned`: a database store that keeps every tenant's entries in one place: with `DB_CACHE_CONNECTION` set, or in `schema` isolation with a `DB_CACHE_TABLE` that names its schema, such as `shared.cache`. If you unset `DB_CACHE_CONNECTION`, the store's locks move with it, so set `DB_CACHE_LOCK_CONNECTION` to your central connection to keep [unique jobs](/guide/queues#unique-jobs) working. Or use `tenant-database`.
-- `cache-locks-pinned`: a database store that keeps every tenant's locks under one set of names: with `DB_CACHE_LOCK_CONNECTION` set, or in `schema` isolation with a `DB_CACHE_LOCK_TABLE` that names its schema. Unique jobs need their locks on your central connection, so keep `DB_CACHE_LOCK_CONNECTION` set to it, and name your locks with `tenancy::cache::key`. Naming the lock table's schema alone doesn't pick a connection: with strict mode on, a worker can't release a unique job's lock outside the tenant's work, and the job isn't dispatched again until the lock expires.
+- `cache-locks-pinned`: a database store that keeps every tenant's locks under one set of names: with `DB_CACHE_LOCK_CONNECTION` set, or in `schema` isolation with a `DB_CACHE_LOCK_TABLE` that names its schema. Without a queue store, unique jobs need their locks on your central connection, so keep `DB_CACHE_LOCK_CONNECTION` set to it, and name your locks with `tenancy::cache::key`. Naming the lock table's schema alone doesn't pick a connection: with strict mode on, a worker can't release a unique job's lock outside the tenant's work, and the job isn't dispatched again until the lock expires.
 - `cache-failover-shared`: a failover store that falls back from a tenant's own database store to a shared one, so values written while the database is down are shared.
-- `cache-queue-signals` warns when [strict mode](#strict-mode) prevents queue workers from reading the default store outside a tenant.
-- `cache-tenant-queue-locks`: your default store is a tenant store, even through a failover store, so unique and debounced jobs behave as [Queued jobs](#queued-jobs) describes. A tenant store you use only by name doesn't get this warning.
+- `cache-queue-signals` fails the check if the [selected queue store](/guide/queue-cache) cannot be read. Without a selection, it warns when [strict mode](#strict-mode) prevents queue workers from reading the default store outside a tenant.
+- `cache-tenant-queue-locks`: queues still use the default and your default store is a tenant store, even through a failover store, so unique and debounced jobs behave as [Queued jobs](#queued-jobs) describes. A tenant store you use only by name doesn't get this warning.
 
 Laravel keeps a failover store's locks in its first store only, so the lock warnings, and the mention of unique-job locks, are about that store.
 

@@ -35,7 +35,7 @@ use crate::container::ContainerInternals as _;
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use crate::Result;
@@ -325,6 +325,7 @@ pub struct QueueManager {
     config: QueueConfig,
     fakes: Arc<fake::Fakes>,
     drivers: Factories,
+    worker_cache: OnceLock<crate::cache::Repository>,
     created: Mutex<HashMap<String, Arc<LazyConnection>>>,
     services: Container,
     /// Whether the application runs in the `testing` environment, where every job goes to the
@@ -368,6 +369,7 @@ impl QueueManagerInternals for QueueManager {
             testing,
             fakes: Arc::default(),
             drivers,
+            worker_cache: OnceLock::new(),
             created: Mutex::default(),
             services,
         }
@@ -397,6 +399,19 @@ impl QueueManagerInternals for QueueManager {
 }
 
 impl QueueManager {
+    // Only the explicitly shared store lives on the manager. Never retain a
+    // repository selected from a job's application context.
+    fn selected_cache(&self) -> Result<Option<crate::cache::Repository>> {
+        let Some(name) = &self.drivers.cache else {
+            return Ok(None);
+        };
+        if let Some(store) = self.worker_cache.get() {
+            return Ok(Some(store.clone()));
+        }
+        let store = crate::cache::store(name)?;
+        Ok(Some(self.worker_cache.get_or_init(|| store).clone()))
+    }
+
     /// The default connection's name, from `config.queue.default`.
     #[must_use]
     pub fn default_connection(&self) -> &str {
@@ -825,8 +840,8 @@ pub fn dispatch_sync<J: Job>(job: J) -> impl Future<Output = Result<()>> + Send 
 }
 
 fn cache_store() -> Result<crate::cache::Repository> {
-    match manager().drivers.cache.as_deref() {
-        Some(name) => crate::cache::store(name),
+    match manager().selected_cache()? {
+        Some(store) => Ok(store),
         None => crate::cache::manager().default_store(),
     }
 }

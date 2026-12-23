@@ -179,7 +179,7 @@ impl Payload {
             match super::debounce::superseded(self).await {
                 Ok(true) => return Ran::ended(Outcome::Debounced),
                 Ok(false) => {}
-                Err(error) => return Ran::ended(Outcome::Failed { error, retry: true }),
+                Err(error) => return Ran::failed(super::worker::unavailable(error)),
             }
             let attempt = Arc::new(Attempt::new(self, registered.name(), place));
             let handle = match panic::catch(registered.run(self.data.clone(), Arc::clone(&attempt))).await {
@@ -252,7 +252,13 @@ impl Payload {
         }
 
         // The next link may need the same lock. If the cache is down, retry rather than lose the chain...
-        self.release_unique().await?;
+        if let Err(error) = self.release_unique().await {
+            return Err(if super::manager().drivers.cache.is_some() {
+                super::worker::unavailable(error)
+            } else {
+                error
+            });
+        }
         self.unique = None;
 
         self.in_context_with(context, async {

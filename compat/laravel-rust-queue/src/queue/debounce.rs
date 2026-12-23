@@ -26,17 +26,77 @@ impl Keys {
     }
 }
 
-// Serialize updates with a failed push's check-and-delete. Never hold a lock
-// across a queue push, which can itself run a job inline.
-async fn update<T>(store: &Repository, key: &str, change: impl Future<Output = crate::Result<T>>) -> crate::Result<T> {
-    if super::manager().drivers.cache.is_none() {
-        return change.await;
-    }
-    store
-        .lock(&format!("laravel:debounce-update:{key}"), Duration::from_secs(60))
-        .block(Duration::from_secs(5))
-        .get(|| change)
-        .await
+// The Redis repository uses the configured prefix and JSON values. Resolve the
+// same value connection for operations that must be atomic across dispatchers.
+#[cfg(feature = "redis")]
+fn connection(store: &Repository) -> crate::Result<crate::redis::Connection> {
+    let cache = &crate::config().cache;
+    let Some(crate::config::cache::StoreConfig::Redis(redis)) = cache.stores.get(store.name()) else {
+        return Err(crate::error::fail("the queue cache must be a Redis store"));
+    };
+    crate::redis::connection(&redis.connection)
+}
+
+#[cfg(feature = "redis")]
+async fn forget_if_current(store: &Repository, key: &str, id: JobId) -> crate::Result<()> {
+    use crate::redis::client::Script;
+    use std::sync::LazyLock;
+
+    static FORGET: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r"if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) end
+            return 0",
+        )
+    });
+
+    FORGET
+        .key(format!("{}{key}", crate::config().cache.prefix))
+        .arg(serde_json::to_string(&id)?)
+        .invoke_async::<()>(&mut connection(store)?)
+        .await?;
+    Ok(())
+}
+
+// One dispatcher ends the wait. Record its ID in the same operation, so a
+// concurrent dispatch can't both win the wait and supersede a newer claim.
+#[cfg(feature = "redis")]
+async fn claim_window(
+    store: &Repository,
+    keys: &Keys,
+    id: JobId,
+    ttl: Duration,
+    max_wait: Duration,
+    window: Duration,
+) -> crate::Result<bool> {
+    use crate::redis::{client::Script, milliseconds};
+    use std::sync::LazyLock;
+
+    static CLAIM: LazyLock<Script> = LazyLock::new(|| {
+        Script::new(
+            r"local since = redis.call('get', KEYS[2])
+            local waited = 0
+            if not since then
+                redis.call('set', KEYS[2], ARGV[3], 'PX', ARGV[5])
+            elseif tonumber(ARGV[3]) - tonumber(since) >= tonumber(ARGV[4]) then
+                redis.call('del', KEYS[2])
+                waited = 1
+            end
+            redis.call('set', KEYS[1], ARGV[1], 'PX', ARGV[2])
+            return waited",
+        )
+    });
+
+    let prefix = &crate::config().cache.prefix;
+    Ok(CLAIM
+        .key(format!("{prefix}{}", keys.latest))
+        .key(format!("{prefix}{}", keys.waiting_since))
+        .arg(serde_json::to_string(&id)?)
+        .arg(milliseconds(ttl))
+        .arg(unix_now())
+        .arg(max_wait.as_secs())
+        .arg(milliseconds(window))
+        .invoke_async(&mut connection(store)?)
+        .await?)
 }
 
 pub(super) struct Claim {
@@ -48,13 +108,14 @@ impl Claim {
     pub(super) async fn release(self) {
         let released = async {
             let store = super::cache_store()?;
-            update(&store, &self.latest, async {
-                if store.get::<JobId>(&self.latest).await? == Some(self.id) {
-                    store.forget(&self.latest).await?;
-                }
-                Ok(())
-            })
-            .await
+            #[cfg(feature = "redis")]
+            if super::manager().drivers.cache.is_some() {
+                return forget_if_current(&store, &self.latest, self.id).await;
+            }
+            if store.get::<JobId>(&self.latest).await? == Some(self.id) {
+                store.forget(&self.latest).await?;
+            }
+            Ok::<_, Error>(())
         };
 
         if let Err(error) = released.await {
@@ -70,17 +131,29 @@ pub(super) async fn claim(payload: &mut Payload, delay: Option<Duration>) -> cra
     let (Some(keys), Some(debounce_for)) = (Keys::of(payload), options.debounce_for.map(Duration::from)) else {
         return Ok((delay.unwrap_or_default(), None));
     };
+    // The job macro already rejects this combination. A manual Job mustn't
+    // replace the latest dispatch before its unique lock refuses the push.
+    if payload.unique.is_some() && super::manager().drivers.cache.is_some() {
+        return Err(crate::error::fail("choose either a unique job or `debounce_for`"));
+    }
     let ttl = debounce_for.saturating_mul(10).max(MIN_TTL);
     let store = super::cache_store()?;
 
-    let waited = update(&store, &keys.latest, async {
-        store.put(&keys.latest, payload.id, ttl).await?;
-        match options.max_wait {
-            Some(max_wait) => waited(&store, &keys, *max_wait, ttl.max(max_wait.saturating_add(debounce_for))).await,
-            None => Ok(false),
+    let waited = match options.max_wait {
+        #[cfg(feature = "redis")]
+        Some(wait) if super::manager().drivers.cache.is_some() => {
+            let window = ttl.max(wait.saturating_add(debounce_for));
+            claim_window(&store, &keys, payload.id, ttl, *wait, window).await?
         }
-    })
-    .await?;
+        Some(wait) => {
+            store.put(&keys.latest, payload.id, ttl).await?;
+            waited(&store, &keys, *wait, ttl.max(wait.saturating_add(debounce_for))).await?
+        }
+        None => {
+            store.put(&keys.latest, payload.id, ttl).await?;
+            false
+        }
+    };
     if waited {
         payload.debounce_id = None;
     }

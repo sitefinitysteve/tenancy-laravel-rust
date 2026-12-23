@@ -35,7 +35,7 @@ Dispatch the job normally. When dispatched inside a tenant request or `tenant.ru
 
 With [strict mode](/guide/central#strict-mode) enabled, an unscoped query in a job without `TenantAware` fails. A job that never queries a database or uses a tenant store can still run.
 
-Before starting workers, run `tenants:check`. If it reports `cache-queue-signals`, [worker controls and error counts](/guide/cache#strict-mode) are unavailable, even on Redis. Laravel Rust 0.5.0 has no separate queue cache setting.
+Before starting workers, run `tenants:check`. If it reports `cache-queue-signals`, [worker controls and error counts](/guide/cache#strict-mode) are unavailable, even on Redis. On Laravel Rust 0.5.0 you can opt into our [community queue component](/guide/queue-cache) and choose Redis just for queue infrastructure. Keep `TenantAware` on each job.
 
 A job queued for a tenant that's [torn down](/guide/tenants#tearing-a-tenant-down-now) before it runs fails without running. So does a workflow step that runs as the tenant with `as_tenant`, and `tenancy::workflow::start` returns an error for a run that would belong to a torn-down tenant, even from a job that only carries the tenant.
 
@@ -201,7 +201,9 @@ Pass IDs, not models, and load models inside each handler.
 
 ## Debounced jobs
 
-Laravel tracks debounced jobs in your cache under keys that do not include the tenant:
+With the [optional queue cache](/guide/queue-cache), Laravel checks the same shared marker before middleware that it wrote at dispatch. Give every link a tenant-qualified `debounce_id` such as `tenancy::cache::key(&self.order_id.to_string())`.
+
+Without the component, Laravel tracks debounced jobs in your default cache under keys that do not include the tenant.
 
 - On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
 - On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked outside the tenant when the worker runs. In strict mode the read fails, so every dispatch can run.
@@ -232,7 +234,9 @@ impl Reindex {
 
 Laravel works out the ID when the job is dispatched, inside the tenant, including for jobs in a chain. In the central context the ID stays as it is.
 
-Where the lock is kept matters too:
+The [optional queue cache](/guide/queue-cache) keeps these locks in Redis, including for retries and chains. You can leave application locks with the tenant.
+
+Without a separate queue cache, the default store determines where locks live.
 
 - On a store every tenant shares, such as Redis, keying the ID is all you need.
 - On the database cache store in `database` or `schema` isolation, the lock is taken in the tenant's database when the tenant dispatches the job, but the worker tries to release it outside the tenant, so it stays locked. The tenant's next dispatch is dropped until `unique_for` runs out, or for good with plain `unique`. Keep the store's locks on your central connection with `DB_CACHE_LOCK_CONNECTION=central` (your central connection's name). This also works for consecutive unique links in a chain. Every tenant's locks then share one place, so name your own locks with `tenancy::cache::key` too.
@@ -299,7 +303,7 @@ Laravel's own helpers don't check which tenant a run belongs to:
 
 ## Where the jobs table lives
 
-Database queues keep tenant jobs in the central database. Redis workers poll Redis and still use the default cache for worker signals. The service provider automatically pins the database queue, failed jobs table, batch store, and `database` workflow stores to your central connection. Keep your queue and workflow migrations in `database/migrations`, not in `database/migrations/tenant`.
+Database queues keep tenant jobs in the central database. Redis workers use the default cache for signals unless you [select a queue cache](/guide/queue-cache). The service provider automatically pins the database queue, failed jobs table, batch store, and `database` workflow stores to your central connection. Keep your queue and workflow migrations in `database/migrations`, not in `database/migrations/tenant`.
 
 If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_WORKFLOW_CONNECTION`, or a custom batch store connection, the package respects your setting.
 

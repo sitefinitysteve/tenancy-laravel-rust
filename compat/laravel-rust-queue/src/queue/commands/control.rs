@@ -137,8 +137,8 @@ impl fmt::Display for Paused {
 }
 
 fn shared_store(console: &mut Console) -> Result<Repository> {
-    if let Some(name) = &crate::queue::manager().drivers.cache {
-        return crate::cache::store(name);
+    if let Some(store) = crate::queue::manager().selected_cache()? {
+        return Ok(store);
     }
 
     let cache = &crate::config().cache;
@@ -171,13 +171,19 @@ impl QueueManager {
     /// # Panics
     ///
     /// Panics outside an application context when a store was selected.
+    #[doc(hidden)]
     pub async fn check_worker_cache(&self) -> Option<Result<()>> {
-        let name = self.drivers.cache.as_deref()?;
+        let store = self.selected_cache().transpose()?;
         Some(
             async {
-                let store = crate::cache::store(name)?;
-                store.many::<Value>([RESTART, ALL_PAUSED]).await?;
-                store.lock("laravel:queue-check", KEPT_FOR).is_locked().await?;
+                let store = store?;
+                store.get::<Value>(RESTART).await.map_err(signal_error)?;
+                store.many::<Value>([RESTART, ALL_PAUSED]).await.map_err(signal_error)?;
+                store
+                    .lock("laravel:queue-check", KEPT_FOR)
+                    .is_locked()
+                    .await
+                    .map_err(|error| error.context("couldn't read queue locks"))?;
                 Ok(())
             }
             .await,
@@ -204,12 +210,7 @@ impl Signals {
             .into_iter()
             .chain(queues.iter().map(|queue| paused_key(connection, queue)))
             .collect();
-        let store = crate::queue::manager()
-            .drivers
-            .cache
-            .as_deref()
-            .map(crate::cache::store)
-            .transpose()?;
+        let store = crate::queue::manager().selected_cache()?;
         let started_with = match &store {
             Some(store) => store.get::<Value>(RESTART).await.map_err(signal_error)?,
             None => crate::cache::get::<Value>(RESTART).await.unwrap_or_else(|error| {

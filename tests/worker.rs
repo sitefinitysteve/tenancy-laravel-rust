@@ -14,7 +14,7 @@ use laravel::queue::{Queueable, job};
 use tenancy::queue::TenantAware;
 use tenancy::testing::prelude::*;
 
-const WORK: &str = "queue:work --queue=rs-probe --stop-when-empty";
+const WORK: &str = "queue:work --stop-when-empty";
 const MIGRATE: &str = "migrate --database central --force";
 
 fn worker(queue: &str) -> Option<laravel::foundation::ApplicationBuilder> {
@@ -47,7 +47,7 @@ fn worker(queue: &str) -> Option<laravel::foundation::ApplicationBuilder> {
 
 #[laravel::test]
 async fn the_worker_can_poll_redis_even_when_its_signals_are_unreadable() -> laravel::Result<()> {
-    let Some(builder) = worker("rs-probe") else {
+    let Some(builder) = worker("stock-probe") else {
         return Ok(());
     };
     let app = common::create_from(builder);
@@ -70,7 +70,7 @@ async fn the_worker_can_poll_redis_even_when_its_signals_are_unreadable() -> lar
         app.command(WORK)
             .await
             .assert_successful()
-            .assert_error_output_contains("redis:rs-probe");
+            .assert_error_output_contains("redis:stock-probe");
         let output = std::fs::read_to_string(warnings.path())?;
         assert!(
             output.contains("restart signal and paused queues"),
@@ -78,8 +78,8 @@ async fn the_worker_can_poll_redis_even_when_its_signals_are_unreadable() -> lar
         );
         assert!(output.contains("tenancy::central"), "{output}");
         for command in [
-            "queue:pause rs-probe",
-            "queue:continue rs-probe",
+            "queue:pause stock-probe",
+            "queue:continue stock-probe",
             "queue:restart",
         ] {
             app.command(command).await.assert_failed();

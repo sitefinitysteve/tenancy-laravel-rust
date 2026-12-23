@@ -167,8 +167,8 @@ It looks for:
 - settings or synced-record memberships under a primary key no tenant has, such as a deleted tenant's, or a ULID still in uppercase from before Laravel Rust 0.4 (a warning)
 - on MySQL or MariaDB, a synced-record membership table made before 0.19 that compares tenants' primary keys without regard to case, `attachments-ignore-case`. Change its collation as the [upgrade guide](/guide/upgrade) shows
 - a [cache store every tenant shares](/guide/cache#tenants-check-warns-about-shared-stores), as the default store or one it fails over to, or a database store pinned to one connection (warnings: `cache-shared`, `cache-failover-shared`, `cache-pinned`, `cache-locks-pinned`). A [tenant store](/guide/cache#tenant-stores) counts as isolated, whatever you name it, and a store whose driver it doesn't know is reported as one it couldn't check
-- a default cache that [strict workers cannot read](/guide/cache#strict-mode) for queue signals or `max_errors`, even when locks use a named connection (a warning, `cache-queue-signals`)
-- a tenant store as your default cache store, even through a failover store, where unique and debounced jobs [behave differently](/guide/cache#queued-jobs) (a warning, `cache-tenant-queue-locks`)
+- `cache-queue-signals` fails the check when the [selected queue store](/guide/queue-cache) cannot be read. Without a selection it warns when [strict workers cannot read](/guide/cache#strict-mode) the default cache for signals or `max_errors`, even when locks use a named connection
+- a tenant store as the default for queues, even through a failover store, where unique and debounced jobs [behave differently](/guide/cache#queued-jobs) (a warning, `cache-tenant-queue-locks`)
 - [strict mode](/guide/central#strict-mode) turned off, so work that loses its tenant runs on your central database (a warning, `strict-off`)
 - with [provisioning](/guide/provisioning), a tenant set up under another key or at another database, which needs `provisioning:adopt` (a warning, `needs-adoption`),
 - attachments of synced records made under another key than their tenant's, which reach no one (a warning, `attachments-under-another-key`),

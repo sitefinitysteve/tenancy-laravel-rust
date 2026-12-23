@@ -194,7 +194,7 @@ https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/RateLimiter.
 
 Laravel Rust 0.5.0 uses the application's default cache for worker signals, error counts, unique locks and debounce markers. A tenant's store needs a tenant. An idle worker has none. A shared default would also share password resets and login throttles.
 
-Let the application call `app.queue().use_cache("redis")` as it can already call `schedule.use_cache("redis")`. The queue method is proposed in `proposals/queue-cache.md`. Run `scripts/test-worker` to reproduce the problem.
+Let the application call `app.queue().use_cache("redis")` as it can already call `schedule.use_cache("redis")`. The queue method is proposed in `proposals/queue-cache.md`. Run `scripts/test-worker` to reproduce the problem and check the temporary community implementation in `compat/`. Amend it when Laravel covers part of this, then retire it with migration instructions when core passes the same tests.
 
 ---
 

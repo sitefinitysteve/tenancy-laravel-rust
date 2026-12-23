@@ -1042,16 +1042,20 @@ fn cache_findings(
         findings: Vec::new(),
         seen: BTreeSet::new(),
         apart_before: false,
+        queue_uses_default: worker_cache.is_none(),
     };
     walk.store(&cache.default, None, true);
 
     if let Some(checked) = worker_cache {
-        if checked.is_err() {
-            walk.findings.push(Finding::warn(
+        if let Err(error) = checked {
+            walk.findings.push(Finding::fail(
                 "cache-queue-signals",
                 None,
-                "the queue cache could not be read. Check its Redis value and lock connections. \
-                 Stop workers with your supervisor until you can verify pause and continue",
+                format!(
+                    "the selected queue cache could not be read ({error:#}). Check its Redis \
+                     value and lock connections. Stop workers with your supervisor until you \
+                     can verify pause and continue"
+                ),
             ));
         }
         return walk.findings;
@@ -1107,6 +1111,7 @@ struct CacheWalk<'a> {
     seen: BTreeSet<String>,
     /// Whether a store an earlier failover member tried first keeps each tenant apart.
     apart_before: bool,
+    queue_uses_default: bool,
 }
 
 impl CacheWalk<'_> {
@@ -1151,7 +1156,7 @@ impl CacheWalk<'_> {
         }
         // Laravel keeps unique-job locks in the store that holds locks, and its password reset
         // tokens and login throttles with the values.
-        let built_ins = if locks {
+        let built_ins = if locks && self.queue_uses_default {
             "Laravel's own password reset tokens, login throttles and unique-job locks are kept \
              there too, under keys that don't name the tenant"
         } else {
@@ -1241,21 +1246,23 @@ impl CacheWalk<'_> {
             });
         }
         if !pinned.is_empty() {
-            // Locks follow the store's connection unless they have one of their own, and unique
-            // jobs need theirs kept centrally, as the queues guide says.
+            // Only stock queues depend on the default store's lock connection.
+            let queue_locks = locks && self.queue_uses_default;
             let locks_follow = match &database.connection {
-                Some(connection) if locks && database.lock_connection.is_none() => format!(
-                    " Its locks are kept there too: once it's removed, keep unique jobs' locks \
+                Some(connection) if queue_locks && database.lock_connection.is_none() => {
+                    format!(
+                        " Its locks are kept there too: once it's removed, keep unique jobs' locks \
                      there with {}",
-                    if built_in {
-                        format!(
-                            "`DB_CACHE_LOCK_CONNECTION={connection}`, or \
+                        if built_in {
+                            format!(
+                                "`DB_CACHE_LOCK_CONNECTION={connection}`, or \
                              `.lock_connection(\"{connection}\")` in code"
-                        )
-                    } else {
-                        format!("`.lock_connection(\"{connection}\")`")
-                    }
-                ),
+                            )
+                        } else {
+                            format!("`.lock_connection(\"{connection}\")`")
+                        }
+                    )
+                }
                 _ => String::new(),
             };
             self.findings.push(Finding::warn(
@@ -1271,6 +1278,11 @@ impl CacheWalk<'_> {
             ));
         }
         if locks {
+            let unique = if self.queue_uses_default {
+                ", and put the tenant in each unique job's `unique_id` the same way"
+            } else {
+                ""
+            };
             if let Some(connection) = &database.lock_connection {
                 self.findings.push(Finding::warn(
                     "cache-locks-pinned",
@@ -1278,8 +1290,7 @@ impl CacheWalk<'_> {
                     format!(
                         "{which} keeps every tenant's cache locks on the connection \
                          `{connection}`, under one set of names: name your locks with \
-                         `tenancy::cache::key`, and put the tenant in each unique job's \
-                         `unique_id` the same way"
+                         `tenancy::cache::key`{unique}"
                     ),
                 ));
             } else if database.connection.is_none() && in_one_schema(&database.lock_table) {
@@ -1289,14 +1300,17 @@ impl CacheWalk<'_> {
                     format!(
                         "{which} keeps every tenant's cache locks in the table `{}`, which names \
                          its schema, under one set of names: name your locks with \
-                         `tenancy::cache::key`, and put the tenant in each unique job's \
-                         `unique_id` the same way. Naming the schema doesn't pick a connection, \
-                         so keep unique jobs' locks on your central connection with {}",
+                         `tenancy::cache::key`{unique}{}",
                         database.lock_table,
-                        if name == "database" {
-                            "`DB_CACHE_LOCK_CONNECTION`, or `.lock_connection(..)` in code"
+                        if self.queue_uses_default {
+                            let setting = if name == "database" {
+                                "`DB_CACHE_LOCK_CONNECTION`, or `.lock_connection(..)` in code"
+                            } else {
+                                "`.lock_connection(..)`"
+                            };
+                            format!(". Naming the schema doesn't pick a connection, so keep unique jobs' locks on your central connection with {setting}")
                         } else {
-                            "`.lock_connection(..)`"
+                            String::new()
                         }
                     ),
                 ));

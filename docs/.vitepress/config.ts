@@ -56,6 +56,7 @@ export default defineConfig({
         items: [
           { text: 'Migrations', link: '/guide/migrations' },
           { text: 'Queues', link: '/guide/queues' },
+          { text: 'Queue cache (optional)', link: '/guide/queue-cache' },
           { text: 'Cache', link: '/guide/cache' },
           { text: 'Broadcasting', link: '/guide/broadcasting' },
           { text: 'Search', link: '/guide/search' },

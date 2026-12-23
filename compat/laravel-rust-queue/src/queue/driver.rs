@@ -557,6 +557,9 @@ impl DriversInternals for Drivers {
             let crate::config::cache::StoreConfig::Redis(redis) = store else {
                 return Err(format!("queue cache store `{name}` must be a Redis store"));
             };
+            if config.cache.prefix.trim().is_empty() {
+                return Err(format!("queue cache store `{name}` needs a nonempty cache prefix"));
+            }
             if !cfg!(feature = "redis") {
                 return Err(format!("queue cache store `{name}` needs the `redis` feature"));
             }

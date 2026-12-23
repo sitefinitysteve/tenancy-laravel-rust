@@ -111,7 +111,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Early identification is not a setting.** PHP needed it because controller constructors can run before route middleware. Laravel Rust handlers are plain functions, and the provider already installs identification ahead of session startup.
 
-**Check worker controls before deploying.** Strict mode rejects a [mixed failover default](/guide/cache#failing-over) that can share tenant data after an idle poll. Laravel Rust 0.5.0 reads restart and pause signals from the default cache even for Redis queues. Run `tenants:check` and check for [`cache-queue-signals`](/guide/cache#strict-mode).
+**Check worker controls before deploying.** Strict mode rejects a [mixed failover default](/guide/cache#failing-over) that can share tenant data after an idle poll. Stock Laravel Rust 0.5.0 reads restart and pause signals from the default cache even for Redis queues. Run `tenants:check` and check for [`cache-queue-signals`](/guide/cache#strict-mode). Our optional [queue component](/guide/queue-cache) lets you keep application values isolated and use Redis for worker controls. Qualify unique and debounce IDs with `tenancy::cache::key`.
 
 **Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; start them with [`tenancy::workflow::start`](/guide/queues#workflows) and wrap tenant steps with `tenancy::queue::as_tenant`.
 

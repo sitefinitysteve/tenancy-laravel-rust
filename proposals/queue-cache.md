@@ -1,5 +1,11 @@
 # Let queues use a named cache store
 
+## Temporary community implementation
+
+Tenancy 0.23 offers a [Redis implementation](../compat/README.md) for applications pinned to Laravel Rust 0.5.0. See the [installation and rollback guide](../docs/guide/queue-cache.md). The proposal below is for Laravel itself. Keep it open until core covers the operations. Amend the component as core helps and retire it once the official API passes the regression suite.
+
+The component rejects stores other than Redis at registration. A failed signal read stops reservations, drains active work and fails the worker command. `tenants:check` fails if the selected manager cannot read signals or locks. The probe writes nothing. Cache failures during a start check, error count, debounce read or chain lock release stop the worker with the job still reserved. Keep stock and configured tests separate.
+
 ## Reproduce on Laravel Rust 0.5.0
 
 In the tenancy package, with Docker running, run `scripts/test-worker`. It starts PostgreSQL 18 and Redis on disposable ports, runs the real commands and removes both servers. The test application uses a PostgreSQL schema and login role per tenant, database sessions, strict tenancy, Redis queues and Laravel's database cache.
@@ -55,7 +61,7 @@ A queue driver owns transport. A cache driver sees the operation and key without
 
 ## Acceptance tests
 
-Start with [the stock tests](../tests/worker.rs). With the proposed selector set to Redis and the default cache left on the tenant database, change the assertions as follows.
+Run [the stock tests](../tests/worker.rs) and [the consumer tests](../tests/worker/controls.rs) with `scripts/test-worker`. Keep these checks for any official replacement.
 
 - Capture warnings for the idle worker and expect none. Pause a queue containing one job, run until empty and verify no write. Continue it, drain again and verify exactly one write.
 - Hold the first job in its handler, enqueue a second and issue `queue:restart`. Release the handler. The worker should report the restart, finish the first job and leave the second for the next worker.

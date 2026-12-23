@@ -2,6 +2,12 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.23 from 0.22
+
+Change `tenancy-laravel-rust` to `0.23`, keeping your features. No migration or queue change is required. Ordinary installations still support Laravel Rust `>=0.5.0, <0.6`.
+
+If you need worker controls with an isolated default, follow [Queue cache](/guide/queue-cache) for the optional 0.5.0 component. Drain old work before changing stores. A Cargo update alone leaves stock behavior in place.
+
 ## To 0.22 from 0.21
 
 Keep Laravel Rust `0.5` and change `tenancy-laravel-rust` to `0.22`, keeping your features. No migration is required.

@@ -24,16 +24,15 @@ archive=$(find "${CARGO_HOME:-$HOME/.cargo}/registry/cache" -name laravel-rust-q
     cd upstream
     git apply -p2 ../queue.patch
     diff -ru . ../community
-)
-echo "$tmp/queue.patch"
+) && echo "$tmp/queue.patch"
 ```
 
 The patch changes only the publish flag and these parts of the queue crate.
 
-- `queue/driver.rs` and `queue.rs` register the selected Redis store per application, validate it and resolve repositories through Laravel's cache manager.
+- `queue/driver.rs` and `queue.rs` register the selected Redis store per application, validate it and retain its repository on that application's queue manager. `queue/job.rs` describes the configured behavior.
 - `queue/commands/control.rs` and `queue/commands.rs` use it for commands, read-only diagnostics and signal polling. A failed read stops reservations and drains active jobs.
 - `queue/worker.rs` counts errors and interrupted attempts. A configured worker refuses another attempt when it can't establish the count.
-- `queue/payload.rs` takes and restores owner-checked locks and handles failed debounce reads. `queue/debounce.rs` uses the store for claims, max wait, checks and cleanup. A short per-ID lock serializes claims with failed-push rollback. It never spans the push.
+- `queue/payload.rs` takes and restores owner-checked locks and handles failed debounce reads. `queue/debounce.rs` uses the store for claims, max wait, checks and cleanup. Redis scripts compare the owner before failed-push rollback and update the latest ID and max-wait window atomically without a dispatch lock. Verify the prefix and JSON encoding against `Repository::key` and `Repository::encode` on every update.
 
 The prototype's SHA-256 was `c3ebe475a6f61d278a90a9acd1c197a98c597ae2d0b91295e0d065b8e2f7842b`. Review the generated diff for the actual release. SQS overflow, transports, middleware, payload format and scheduler are unchanged.
 

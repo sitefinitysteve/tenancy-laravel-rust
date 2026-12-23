@@ -19,6 +19,16 @@ use crate::foundation::telemetry::untraced;
 use crate::rate_limit::TooManyAttempts;
 use crate::{Error, Result};
 
+// A failed infrastructure check isn't a failed handler. Leave the reservation
+// to expire and stop the worker instead of settling the job or running its hooks.
+#[derive(Debug, thiserror::Error)]
+#[error("the queue cache could not be used: {0}")]
+pub(super) struct CacheUnavailable(Error);
+
+pub(super) fn unavailable(error: Error) -> Error {
+    Error::new(500, CacheUnavailable(error))
+}
+
 const DEFAULT_TRIES: u32 = 1;
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(60);
@@ -96,6 +106,11 @@ impl Worker {
 
         async {
             let (outcome, context) = run.attempt().await;
+            if let Outcome::Failed { error, .. } = &outcome
+                && error.is::<CacheUnavailable>()
+            {
+                return Err(error.clone());
+            }
             let settled = run.settle(outcome, context.as_ref()).await;
             if let Err(error) | Ok((JobOutcome::Failed | JobOutcome::Retrying, Some(error))) = &settled {
                 crate::foundation::telemetry::fail(&tracing::Span::current(), error);
@@ -248,8 +263,12 @@ impl Run<'_> {
             ),
         };
         drop(heartbeat);
-        if let Some(errors) = &self.errors {
-            errors.finished().instrument(untraced()).await;
+        // Keep the marker until the selected store has counted a failure. If
+        // counting fails, the next worker sees an interrupted attempt.
+        if let Some(errors) = &self.errors
+            && !errors.shared
+        {
+            errors.remove(&errors.running).instrument(untraced()).await;
         }
 
         ran
@@ -307,7 +326,7 @@ impl Run<'_> {
             ));
             return Ok((self.fail(&error, context).await?, error));
         }
-        if !retry || self.out_of_retries().instrument(untraced()).await {
+        if !retry || self.out_of_retries().instrument(untraced()).await? {
             return Ok((self.fail(&error, context).await?, error));
         }
 
@@ -349,24 +368,32 @@ impl Run<'_> {
     }
 
     async fn release(&self, delay: Duration, outcome: JobOutcome) -> Result<JobOutcome> {
+        if let Some(errors) = &self.errors
+            && errors.shared
+        {
+            super::cache_store()?
+                .forget(&errors.running)
+                .await
+                .map_err(unavailable)?;
+        }
         self.worker
             .finish(self.job.release(delay).instrument(untraced()).await?);
 
         Ok(outcome)
     }
 
-    async fn out_of_retries(&self) -> bool {
+    async fn out_of_retries(&self) -> Result<bool> {
         let out_of_tries = match self.options.retry_for {
             Some(_) => expired(&self.payload, &self.options),
             None => self.job.attempts() >= self.options.tries.unwrap_or(DEFAULT_TRIES),
         };
         if out_of_tries {
-            return true;
+            return Ok(true);
         }
 
         match &self.errors {
             Some(errors) => errors.exceeded().await,
-            None => false,
+            None => Ok(false),
         }
     }
 
@@ -454,14 +481,18 @@ async fn exhausted(job: &Reserved, payload: &Payload, options: &JobOptions, erro
     match errors.started().await {
         Ok(true) => return None,
         Ok(false) => {}
-        Err(error) => return Some(error.context("couldn't record the job's start in the queue cache")),
+        Err(error) => return Some(unavailable(error)),
     }
     tracing::warn!(
         target: "laravel::queue",
         job = %payload.job,
         "The worker running this job stopped before it finished, which counts as an error"
     );
-    errors.exceeded().await.then(|| {
+    let exceeded = match errors.exceeded().await {
+        Ok(exceeded) => exceeded,
+        Err(error) => return Some(error),
+    };
+    exceeded.then(|| {
         crate::error::fail(format!(
             "`{}` stopped its worker, and that was the last of its {} `max_errors`",
             payload.job, errors.max
@@ -487,6 +518,7 @@ struct Errors {
     max: u32,
     count: String,
     running: String,
+    shared: bool,
 }
 
 impl Errors {
@@ -495,13 +527,14 @@ impl Errors {
             max,
             count: format!("laravel:job-errors:{id}"),
             running: format!("laravel:job-running:{id}"),
+            shared: super::manager().drivers.cache.is_some(),
         }
     }
 
     async fn started(&self) -> Result<bool> {
         let started = async { super::cache_store()?.add(&self.running, true, ERRORS_TTL).await };
         match started.await {
-            Err(error) if super::manager().drivers.cache.is_none() => {
+            Err(error) if !self.shared => {
                 cache_failed(&error);
                 Ok(true)
             }
@@ -509,25 +542,21 @@ impl Errors {
         }
     }
 
-    async fn finished(&self) {
-        self.remove(&self.running).await;
-    }
-
-    async fn exceeded(&self) -> bool {
+    async fn exceeded(&self) -> Result<bool> {
         let increment = async { super::cache_store()?.increment_or_add(&self.count, 1, ERRORS_TTL).await };
         match increment.await {
-            Ok(count) => count >= i64::from(self.max),
+            Ok(count) => Ok(count >= i64::from(self.max)),
+            Err(error) if self.shared => Err(unavailable(error)),
             Err(error) => {
                 cache_failed(&error);
-                // A configured worker mustn't grant extra attempts when the count is unknown.
-                super::manager().drivers.cache.is_some()
+                Ok(false)
             }
         }
     }
 
     async fn forget(&self) {
         self.remove(&self.count).await;
-        self.finished().await;
+        self.remove(&self.running).await;
     }
 
     async fn remove(&self, key: &str) {

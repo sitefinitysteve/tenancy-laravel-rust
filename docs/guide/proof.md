@@ -253,6 +253,11 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 ## Cache, files, channels, search, and throttles
 
+- [`workers_read_signals_outside_jobs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
+- [`losing_signals_drains_running_jobs_and_stops_reservations`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
+- [`agencies_debounce_the_same_record_independently`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
+- [`a_late_completion_cannot_free_the_next_owners_lock`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
+- [`a_timeout_drops_the_scope_and_counts_once`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
 - [`a_worker_poll_never_moves_tenant_values_to_a_shared_fallback`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
 - [`strict_workers_cannot_trigger_shared_failover_through_a_nested_store`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
 - [`strict_workers_cannot_fail_over_to_shared_memory_in_rows_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)

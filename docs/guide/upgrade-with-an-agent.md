@@ -6,6 +6,12 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.23 from 0.22
+
+```text
+Upgrade tenancy-laravel-rust to 0.23 with existing features. Keep stock Laravel unless requested to enable the community queue cache. Read guide/queue-cache and check tenants:check, strict mode, isolation, dispatchers, unique and debounce IDs, Redis databases, scheduled locks and SQS overflow. For the optional component verify the workspace patch with cargo tree, test worker commands on disposable services and plan a coordinated drain and rollback.
+```
+
 ## To 0.22 from 0.21
 
 ```text

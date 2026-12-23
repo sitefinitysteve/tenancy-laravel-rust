@@ -204,12 +204,10 @@ async fn drain(running: &mut FuturesUnordered<JoinHandle<Result<Processed>>>, co
 
 fn stops_worker(error: &Error) -> bool {
     #[cfg(feature = "sqs")]
-    return error.is::<super::cloud::AgentUnreachable>();
-    #[cfg(not(feature = "sqs"))]
-    {
-        let _ = error;
-        false
+    if error.is::<super::cloud::AgentUnreachable>() {
+        return true;
     }
+    error.is::<super::worker::CacheUnavailable>()
 }
 
 #[must_use]
