@@ -38,4 +38,6 @@ TENANCY_TEST_CACHE=tenant-database cargo test --test cache
 TENANCY_TEST_CACHE=tenant-redis cargo test --features redis --test cache
 ```
 
+Run `scripts/test-worker` with Docker to exercise strict Redis workers and scheduler locks. It starts disposable PostgreSQL 18 and Redis servers on local ports and removes both on exit. The tests use schema isolation, login roles, database sessions and Laravel's database cache. They capture the worker warning on Laravel Rust 0.5.0 even when the command exits successfully.
+
 Run `cargo clippy --all-targets`, `cargo clippy --all-targets --features redis` and `cargo fmt` before you open a pull request.

@@ -188,6 +188,16 @@ https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/RateLimiter.
 
 ---
 
+### 19. A cache store for queue workers
+
+<!-- tier: blocker · status: open -->
+
+Laravel Rust 0.5.0 uses the application's default cache for worker signals, error counts, unique locks and debounce markers. A tenant's store needs a tenant. An idle worker has none. A shared default would also share password resets and login throttles.
+
+Let the application call `app.queue().use_cache("redis")` as it can already call `schedule.use_cache("redis")`. The queue method is proposed in `proposals/queue-cache.md`. Run `scripts/test-worker` to reproduce the problem.
+
+---
+
 ## Packages we'll need as crates
 
 These ship as separate Composer packages in PHP, so we expect them as crates outside the core framework.

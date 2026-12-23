@@ -892,6 +892,34 @@ fn check_tenant_stores(isolation: Isolation, strict: bool) -> laravel::Result<()
                  tenant shares: fail over only between tenant stores, or only between others"
             )));
         }
+
+        // A worker reads signals outside a tenant. In strict mode that read fails even
+        // on a healthy database. Laravel then skips it for every job during the cooldown.
+        // Only the default gets those reads. Laravel defines an unused failover by default.
+        if !strict || name != &cache.default {
+            continue;
+        }
+        let mut follows_work = false;
+        let mut shared = false;
+        for (_, store) in leaves {
+            match store {
+                CacheStore::Discard => {}
+                CacheStore::Database(database)
+                    if database.connection.is_none()
+                        && (isolation != Isolation::Schema || !database.table.contains('.')) =>
+                {
+                    follows_work = true;
+                }
+                _ => shared = true,
+            }
+        }
+        if follows_work && shared {
+            return Err(laravel::Error::msg(format!(
+                "with `TENANCY_STRICT`, the default cache store `{name}` can send tenant values \
+                 to a shared fallback after a queue worker checks its signals. Use `tenant-database` \
+                 or `tenant-redis`, or fail over only between tenant stores"
+            )));
+        }
     }
 
     // The persistent stores the application uses: the default and what it fails over to, and

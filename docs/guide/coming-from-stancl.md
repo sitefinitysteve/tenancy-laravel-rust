@@ -111,6 +111,8 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 **Early identification is not a setting.** PHP needed it because controller constructors can run before route middleware. Laravel Rust handlers are plain functions, and the provider already installs identification ahead of session startup.
 
+**Check worker controls before deploying.** Strict mode rejects a [mixed failover default](/guide/cache#failing-over) that can share tenant data after an idle poll. Laravel Rust 0.5.0 reads restart and pause signals from the default cache even for Redis queues. Run `tenants:check` and check for [`cache-queue-signals`](/guide/cache#strict-mode).
+
 **Queued jobs opt in explicitly.** `QueueTenancyBootstrapper` wraps every job automatically in PHP. Laravel Rust has no global job middleware hook for packages, so tenant jobs declare the [`TenantAware`](/guide/queues) middleware. Laravel Rust's workflows have no PHP counterpart; start them with [`tenancy::workflow::start`](/guide/queues#workflows) and wrap tenant steps with `tenancy::queue::as_tenant`.
 
 **Common platform keys are reserved by default.** Tenancy for Laravel has no built-in reserved subdomain list. Here, keys such as `www`, `api`, and `admin` (plus the first label of any nested central domain) are [reserved out of the box](/guide/identification#reserved-keys): requests naming them return `404`, `create_database()` refuses them, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) checks them at sign-up. Add your own with `TENANCY_RESERVED_KEYS` or free built-in keys in `with_config`.

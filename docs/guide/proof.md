@@ -253,6 +253,13 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 ## Cache, files, channels, search, and throttles
 
+- [`a_worker_poll_never_moves_tenant_values_to_a_shared_fallback`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
+- [`strict_workers_cannot_trigger_shared_failover_through_a_nested_store`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
+- [`strict_workers_cannot_fail_over_to_shared_memory_in_rows_mode`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
+- [`the_worker_can_poll_redis_even_when_its_signals_are_unreadable`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
+- [`a_failed_job_leaves_no_tenant_for_the_next_job`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
+- [`concurrent_unique_chains_release_each_link_on_the_named_lock_connection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
+- [`overlapping_schedulers_share_locks_without_sharing_application_cache`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker.rs)
 - [`one_repository_keeps_concurrent_tenants_and_central_apart`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
 - [`a_reused_key_inherits_neither_entries_nor_locks`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs)
 - [`case_distinct_text_ids_have_distinct_cache_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs): on a store that ignores case

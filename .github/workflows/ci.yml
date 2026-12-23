@@ -187,3 +187,5 @@ jobs:
         run: cargo test --features redis --test cache
         env:
           REDIS_CACHE_LOCK_CONNECTION: cache
+      - name: Strict Redis workers with PostgreSQL schemas
+        run: scripts/test-worker

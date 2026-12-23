@@ -3065,3 +3065,62 @@ async fn a_scoped_cache_and_a_ready_chain_work_together_in_strict_mode() -> lara
     })
     .await
 }
+
+#[laravel::test]
+async fn strict_workers_cannot_trigger_shared_failover_through_a_nested_store()
+-> laravel::Result<()> {
+    use laravel::config::cache::DatabaseStore;
+
+    let mut fallbacks = vec!["memory", "pinned", "custom"];
+    if std::env::var("TENANCY_TEST_ISOLATION").as_deref() == Ok("schema") {
+        fallbacks.push("qualified");
+    }
+    for shared in fallbacks {
+        let error = boot_error(
+            configure()
+                .with_envs([("TENANCY_STRICT", "true"), ("CACHE_STORE", "outer")])
+                .with_config(move |config, _| {
+                    config
+                        .cache
+                        .add_store("qualified", DatabaseStore::new().table("public.cache"));
+                    config
+                        .cache
+                        .add_store("pinned", DatabaseStore::new().connection("central"));
+                    config
+                        .cache
+                        .add_store("custom", StoreConfig::custom("custom"));
+                    config
+                        .cache
+                        .add_store("inner", StoreConfig::failover(["database"]));
+                    config
+                        .cache
+                        .add_store("outer", StoreConfig::failover(["inner", shared]));
+                })
+                .with_services(|app| {
+                    app.cache()
+                        .extend("custom", |_, _| async { Ok(MemoryStore::default()) });
+                }),
+        )
+        .await;
+        assert!(
+            error.contains("shared fallback") && error.contains("outer"),
+            "{error}"
+        );
+    }
+
+    // The built-in mixed failover still exists by name, but no worker polls it.
+    let app = common::create_from(
+        configure()
+            .with_envs([("TENANCY_STRICT", "true"), ("CACHE_STORE", "both")])
+            .with_config(|config, _| {
+                config
+                    .cache
+                    .add_store("second", DatabaseStore::new().table("other_cache"));
+                config
+                    .cache
+                    .add_store("both", StoreConfig::failover(["database", "second"]));
+            }),
+    );
+    app.boot().await?;
+    Ok(())
+}

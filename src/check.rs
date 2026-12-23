@@ -105,7 +105,11 @@ impl Tenancy {
                 };
             }
         };
-        findings.extend(cache_findings(&laravel::config().cache, isolation));
+        findings.extend(cache_findings(
+            &laravel::config().cache,
+            isolation,
+            self.config.strict,
+        ));
         // Without them no tenant can be entered, so the rest of the report would only repeat it.
         if let Err(error) =
             crate::lifecycle::require_now(self, crate::lifecycle::Needs::of(self)).await
@@ -1023,10 +1027,13 @@ pub(crate) fn cache_leaves<'a>(
 /// keys, as a Redis, memory or custom store does, and a database store does in rows isolation or
 /// when it's pinned to one connection or schema. A failover store is looked at through each store
 /// it uses, and its locks through its first store, the only one Laravel keeps locks in.
-pub(crate) fn cache_findings(
+fn cache_findings(
     cache: &laravel::config::cache::Cache,
     isolation: Isolation,
+    strict: bool,
 ) -> Vec<Finding> {
+    use laravel::config::cache::StoreConfig;
+
     let mut walk = CacheWalk {
         cache,
         isolation,
@@ -1036,9 +1043,31 @@ pub(crate) fn cache_findings(
     };
     walk.store(&cache.default, None, true);
 
-    // Laravel's queue takes a unique job's lock in the default store when a tenant dispatches it,
-    // and releases it outside the tenant once the job is done, where a tenant store can't find it.
     let leaves = cache_leaves(cache, &cache.default);
+    // Workers read signals before they have a job. These are values, so a named lock
+    // connection makes no difference, even when it lets unique jobs release their locks.
+    if strict
+        && !leaves.is_empty()
+        && leaves.iter().all(|(_, store)| {
+            is_tenant_store(store)
+                || matches!(store, StoreConfig::Database(database) if database.connection.is_none())
+        })
+    {
+        walk.findings.push(Finding::warn(
+            "cache-queue-signals",
+            None,
+            format!(
+                "with `TENANCY_STRICT`, queue workers can't read `{}` outside a tenant. \
+                 `queue:restart`, `queue:pause`, `queue:continue` and `max_errors` won't work, \
+                 even on Redis queues. Keep the tenant cache isolated. Use your process \
+                 supervisor to stop workers and set `tries` or `retry_for`. \
+                 https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#strict-mode",
+                cache.default
+            ),
+        ));
+    }
+
+    // Laravel takes a unique job's lock as the tenant and releases it outside the tenant.
     if !leaves.is_empty() && leaves.iter().all(|(_, store)| is_tenant_store(store)) {
         walk.findings.push(Finding::warn(
             "cache-tenant-queue-locks",
@@ -1046,8 +1075,7 @@ pub(crate) fn cache_findings(
             format!(
                 "a `unique` job a tenant queues outside a batch stays locked for good once it \
                  has run, since the default cache store `{}` is a tenant store: `unique_for` \
-                 stays locked until it expires, and `debounce_for` holds nothing back. If you \
-                 rely on them, keep a store every tenant shares as the default: \
+                 stays locked until it expires, and `debounce_for` holds nothing back. See \
                  https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache#queued-jobs",
                 cache.default
             ),

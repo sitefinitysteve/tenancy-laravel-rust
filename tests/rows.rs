@@ -1276,3 +1276,19 @@ async fn a_reconnecting_pool_never_reads_or_writes_the_next_owners_rows() -> lar
     })
     .await
 }
+
+#[laravel::test]
+async fn strict_workers_cannot_fail_over_to_shared_memory_in_rows_mode() -> laravel::Result<()> {
+    let Ok(server) = std::env::var("TENANCY_TEST_ROWS_SERVER") else {
+        return Ok(());
+    };
+    let app = configure(&server, "database")
+        .with_envs([("TENANCY_STRICT", "true"), ("CACHE_STORE", "failover")])
+        .create();
+    let error = app.boot().await.expect_err("a shared fallback");
+    assert!(
+        format!("{error:#}").contains("shared fallback"),
+        "{error:#}"
+    );
+    Ok(())
+}

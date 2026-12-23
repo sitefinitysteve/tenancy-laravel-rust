@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run the worker tests on their own PostgreSQL and Redis servers.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+postgres=
+redis=
+cleanup() {
+    if [[ -n "$redis" ]]; then docker rm -f "$redis" >/dev/null; fi
+    if [[ -n "$postgres" ]]; then docker rm -f "$postgres" >/dev/null; fi
+}
+trap cleanup EXIT
+postgres=$(docker run -d --rm --name "tenancy-worker-postgres-$$" -p 127.0.0.1::5432 -e POSTGRES_PASSWORD=postgres postgres:18)
+redis=$(docker run -d --rm --name "tenancy-worker-redis-$$" -p 127.0.0.1::6379 redis:7.4-alpine)
+for attempt in {1..60}; do
+    if docker exec "$postgres" pg_isready -h 127.0.0.1 -U postgres >/dev/null &&
+        docker exec "$redis" redis-cli ping | grep -q PONG; then
+        break
+    fi
+    if [[ "$attempt" == 60 ]]; then
+        echo "PostgreSQL or Redis did not start in time." >&2
+        exit 1
+    fi
+    sleep 1
+done
+
+export TENANCY_TEST_SERVER="postgres://postgres:postgres@$(docker port "$postgres" 5432/tcp)"
+export TENANCY_TEST_ISOLATION=schema
+export TENANCY_TEST_REDIS="redis://$(docker port "$redis" 6379/tcp)"
+cargo test --features redis --test worker "$@"

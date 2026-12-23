@@ -6,6 +6,12 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.22 from 0.21
+
+```text
+Upgrade tenancy-laravel-rust to 0.22, keeping Laravel Rust 0.5 and the application's features. Read the package upgrade guide. Check CACHE_STORE, cache.default and nested StoreConfig::failover calls. Keep strict mode enabled. Replace a mixed default with an isolated store for the configured mode. Check unique IDs and lock connections, login throttles, password resets and debounce behavior before changing stores. Run tenants:check and report cache-queue-signals. Test two tenants with identical keys and a failed job followed by another tenant's job. Plan a coordinated worker restart and retirement of any shared fallback entries. Don't flush shared infrastructure.
+```
+
 ## To 0.21 from 0.20
 
 This prompt upgrades your application from tenancy `0.20` to `0.21` and from Laravel Rust `0.4` to `0.5` together, applies both upgrade guides, checks retry safety and optional AI features, and produces a deploy and worker-restart plan.

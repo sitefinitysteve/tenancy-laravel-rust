@@ -3,7 +3,7 @@
 This guide adds tenancy to a new application created with `laravel new example-app --rust`. Each tenant gets its own database, and requests to `acme.example.com` automatically run against the `acme` tenant's database. If you want shared tables or a PostgreSQL schema per tenant instead, read [Shared tables, schemas, or databases](/guide/isolation-modes) first.
 
 ::: warning Before you start
-Tenancy `0.21` supports Laravel Rust `0.5` (`>=0.5.0, <0.6`). If your application is on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`) until you [upgrade both together](/guide/upgrade#to-0-21-from-0-20). Running tenant migrations uses internal framework APIs, so CI tests the oldest and newest supported releases every day, and a release that breaks the package gets a fix here quickly.
+Tenancy `0.22` supports Laravel Rust `0.5` (`>=0.5.0, <0.6`). If your application is on Laravel Rust `0.4`, stay on tenancy `0.20` (`0.20.x`) until you [upgrade both together](/guide/upgrade#to-0-21-from-0-20). On tenancy `0.21`, [check your failover cache](/guide/upgrade#to-0-22-from-0-21) before upgrading. Running tenant migrations uses internal framework APIs, so CI tests the oldest and newest supported releases every day, and a release that breaks the package gets a fix here quickly.
 :::
 
 ## Set up with a coding agent

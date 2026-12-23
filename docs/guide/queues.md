@@ -4,7 +4,7 @@ A job dispatched from a tenant request should run as that tenant. Laravel automa
 
 ## Making a job tenant-aware
 
-Laravel attaches the request's context (including the tenant's key) to every dispatched job, but queue workers still start on the central database connection. Add the `TenantAware` middleware to switch the job onto its tenant's connection:
+Laravel carries the tenant's key and primary key with the job. A worker starts outside the tenant. Add `TenantAware` to check the tenant and run the handler on its connection.
 
 ```rust
 use laravel::queue::{Queueable, job};
@@ -33,14 +33,16 @@ impl ExportProjects {
 
 Dispatch the job normally. When dispatched inside a tenant request or `tenant.run(..)`, it runs as that tenant; when dispatched from the central context, it runs centrally.
 
-With [strict mode](/guide/central#strict-mode) enabled, any job without `TenantAware` fails instead of silently running against the central database.
+With [strict mode](/guide/central#strict-mode) enabled, an unscoped query in a job without `TenantAware` fails. A job that never queries a database or uses a tenant store can still run.
+
+Before starting workers, run `tenants:check`. If it reports `cache-queue-signals`, [worker controls and error counts](/guide/cache#strict-mode) are unavailable, even on Redis. Laravel Rust 0.5.0 has no separate queue cache setting.
 
 A job queued for a tenant that's [torn down](/guide/tenants#tearing-a-tenant-down-now) before it runs fails without running. So does a workflow step that runs as the tenant with `as_tenant`, and `tenancy::workflow::start` returns an error for a run that would belong to a torn-down tenant, even from a job that only carries the tenant.
 
 The worker reloads the tenant from the central database on every attempt. If the tenant has been deleted, the job fails rather than running without a tenant. The job also stores the tenant's primary key alongside its tenant key, so if a deleted tenant's key is later reused by a new tenant, the old job still fails instead of running under the wrong tenant. A job that names a tenant's key without its primary key, as a forged or damaged payload would, doesn't run at all.
 
-::: danger A job without `TenantAware` runs on your central database
-Laravel Rust does not yet let packages register global job middleware, so you must add `TenantAware` yourself. Without it, a job that touches tenant data queries the central database instead, silently succeeding if a table with the same name exists there.
+::: danger Without strict mode, a job missing `TenantAware` can reach central data
+Laravel Rust does not yet let packages register global job middleware, so you must add `TenantAware` yourself. With strict mode off, a worker can silently read central data if the table exists there.
 
 Workers log a warning whenever a tenant-dispatched job runs without `TenantAware`, naming both the job and the tenant. Note that the `sync` queue runs inline without a worker, so tests using `sync` will not emit this warning.
 :::
@@ -78,11 +80,11 @@ The tenant is checked first, as `TenantAware` checks it: a job whose tenant was 
 
 ## Notifications and mail
 
-Laravel queues each email, text message, and notification delivery as a job of its own. A tenant can't add `TenantAware` to them, so they run in the central context.
+Laravel queues each email, text message, and notification delivery as a job of its own. A tenant can't add `TenantAware` to them, so they run outside the tenant.
 
 Laravel's mail and SMS deliveries send what was rendered when the tenant queued them, so running centrally is what you want. Workers don't warn about them. An attachment added with `from_storage` or `from_storage_disk` is read when the email is sent, from the path it was given when queued, so build that path with [`tenancy::storage::path`](/guide/files-and-urls) and keep the file until the email has gone. A mail transport of your own also runs centrally: give it everything it needs in the email itself.
 
-A [notification channel](https://laravel.com/rust/docs/notifications#writing-a-channel) of your own runs its `send` in the central context too. If it touches tenant data, as an in-app inbox that inserts into the tenant's `notifications` table does, wrap that work in `tenancy::queue::as_tenant`, which finds the tenant from the delivery job:
+A [notification channel](https://laravel.com/rust/docs/notifications#writing-a-channel) of your own runs its `send` outside the tenant too. If it touches tenant data, as an in-app inbox that inserts into the tenant's `notifications` table does, wrap that work in `tenancy::queue::as_tenant`, which finds the tenant from the delivery job:
 
 ```rust
 use laravel::model::create;
@@ -119,7 +121,7 @@ TENANCY_CENTRAL_JOBS=inbox
 
 ## Give jobs IDs, not models
 
-Laravel allows jobs to store model instances and automatically reloads them before running `handle`. However, that reload happens *before* job middleware runs, meaning it runs before `TenantAware` switches to the tenant's database. Any tenant model stored directly on a job struct is therefore loaded from the central database.
+Laravel allows jobs to store model instances and automatically reloads them before running `handle`. However, that reload happens *before* job middleware runs, meaning it runs before `TenantAware` switches to the tenant's database. In strict mode an unscoped reload fails. With strict mode off it queries the central database.
 
 Pass the record's ID instead, and load the model inside `handle`:
 
@@ -146,12 +148,12 @@ impl ArchiveProject {
 ```
 
 ::: danger A model in a tenant's job loads the central row with that ID
-If your central database has a table with the same name (such as `users`), the job silently receives the central row. Laravel Rust does not yet provide a hook to change middleware ordering, so always pass IDs to tenant jobs.
+With strict mode off, if your central database has a table with the same name (such as `users`), the job silently receives the central row. Laravel Rust does not yet provide a hook to change middleware ordering, so always pass IDs to tenant jobs.
 :::
 
 ## The `failed` hook
 
-Laravel runs a job's `failed` hook without running its middleware, so `failed` starts in the central context. Wrap any tenant queries inside `tenancy::queue::as_tenant`:
+Laravel runs a job's `failed` hook without running its middleware, so `failed` starts outside the tenant. Wrap any tenant queries inside `tenancy::queue::as_tenant`:
 
 ```rust
 async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
@@ -164,7 +166,7 @@ async fn failed(self, _error: &laravel::Error) -> laravel::Result<()> {
 
 ## Chains and batches
 
-Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run without job middleware, starting in the central context. Wrap any tenant work inside them with `tenancy::queue::as_tenant`.
+Chain `catch` callbacks and batch `then`, `catch`, and `finally` callbacks also run outside the tenant without job middleware. Wrap any tenant work inside them with `tenancy::queue::as_tenant`.
 
 A [queued event listener](/guide/tenants#events) starts as a job with no tenant, whoever dispatched the event. Run its tenant work with the event's `run`, which checks the tenant is still the one the event is about.
 
@@ -202,8 +204,8 @@ Pass IDs, not models, and load models inside each handler.
 Laravel tracks debounced jobs in your cache under keys that do not include the tenant:
 
 - On a shared cache store (such as Redis), two tenants debouncing the same job with the same `debounce_id` will cancel each other's jobs. Prefix the ID with `tenancy::cache::key(&self.order_id)`.
-- On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked against the central database when the worker runs, so debouncing does not work. Use a shared cache store for debounced jobs.
-- On a [tenant store](/guide/cache#tenant-stores), the claim is the tenant's, and the worker's check, which runs before `TenantAware`, can't read it, so every dispatch runs. The check never reads central's claim for a tenant's job, or another tenant's. Keep a shared default for debounced jobs, as [Queued jobs](/guide/cache#queued-jobs) shows.
+- On the database cache store, the debounce claim is written to the tenant's database on dispatch, but checked outside the tenant when the worker runs. In strict mode the read fails, so every dispatch can run.
+- On a [tenant store](/guide/cache#tenant-stores), the claim is the tenant's, and the worker's check, which runs before `TenantAware`, can't read it, so every dispatch runs. The check never reads central's claim for a tenant's job, or another tenant's. See [Queued jobs](/guide/cache#queued-jobs) before changing stores.
 
 ## Unique jobs
 
@@ -233,8 +235,8 @@ Laravel works out the ID when the job is dispatched, inside the tenant, includin
 Where the lock is kept matters too:
 
 - On a store every tenant shares, such as Redis, keying the ID is all you need.
-- On the database cache store in `database` or `schema` isolation, the lock is taken in the tenant's database when the tenant dispatches the job, but the worker lets go of it from the central context, so it's never released. The tenant's next dispatch is dropped until `unique_for` runs out, or for good with plain `unique`. Keep the store's locks on your central connection with `DB_CACHE_LOCK_CONNECTION=central` (your central connection's name), or use a shared store for the cache. Either way, every tenant's locks then share one place, so name your own locks with `tenancy::cache::key` too.
-- On a [tenant store](/guide/cache#tenant-stores) as your default, the lock is the tenant's, and the worker lets go of it outside the tenant, where it can't name it. A plain `unique` job then stays locked for good once it has run, whether it succeeded or failed, and later dispatches of it are dropped. A `unique_for` job stays locked until `unique_for` runs out, however soon it finishes. In a chain, a unique link after the first stops the chain, and with [strict mode](/guide/central#strict-mode) any unique link that has another after it does, after running again. See [Queued jobs](/guide/cache#queued-jobs). Keep a shared store as your default for unique jobs, with the tenant in the ID as above, and use a tenant store by name for your own values. [`tenants:check`](/guide/commands#tenants-check) warns about this (`cache-tenant-queue-locks`).
+- On the database cache store in `database` or `schema` isolation, the lock is taken in the tenant's database when the tenant dispatches the job, but the worker tries to release it outside the tenant, so it stays locked. The tenant's next dispatch is dropped until `unique_for` runs out, or for good with plain `unique`. Keep the store's locks on your central connection with `DB_CACHE_LOCK_CONNECTION=central` (your central connection's name). This also works for consecutive unique links in a chain. Every tenant's locks then share one place, so name your own locks with `tenancy::cache::key` too.
+- On a [tenant store](/guide/cache#tenant-stores) as your default, the lock is the tenant's, and the worker lets go of it outside the tenant, where it can't name it. A plain `unique` job then stays locked for good once it has run, whether it succeeded or failed, and later dispatches of it are dropped. A `unique_for` job stays locked until `unique_for` runs out, however soon it finishes. In a chain, a unique link after the first stops the chain, and with [strict mode](/guide/central#strict-mode) any unique link that has another after it does, after running again. See [Queued jobs](/guide/cache#queued-jobs). [`tenants:check`](/guide/commands#tenants-check) warns about this (`cache-tenant-queue-locks`).
 
 To keep a job from running twice at once, rather than from being dispatched twice, take a lock in its handler instead: inside `TenantAware`, a tenant store's lock is the tenant's, and the worker never sees it.
 
@@ -242,7 +244,7 @@ To keep a job from running twice at once, rather than from being dispatched twic
 
 Laravel Rust's [workflows](https://github.com/laravel/rust-framework/blob/0.x/docs/workflows.md) advance on your queue workers, so their runs are kept where the workers look: the provider pins every `database` workflow store to your central connection, as it does the jobs table. Keep the `laravel::workflow::tables!()` migration in `database/migrations`, not in `database/migrations/tenant`.
 
-A run started inside a tenant remembers the tenant, but a workflow takes no middleware, so its steps start in the central context. Wrap each step that touches tenant data in `tenancy::queue::as_tenant`:
+A run started inside a tenant remembers the tenant, but a workflow takes no middleware, so its steps start outside the tenant. Wrap each step that touches tenant data in `tenancy::queue::as_tenant`:
 
 ```rust
 run.step("count projects", tenancy::queue::as_tenant(async {
@@ -255,7 +257,7 @@ run.step("count projects", tenancy::queue::as_tenant(async {
 
 As with jobs, store record IDs rather than model instances on the workflow struct, since Laravel reloads model fields before `handle` runs, outside the tenant. Wrap any tenant work in the workflow's `failed` hook with `tenancy::queue::as_tenant` too.
 
-::: danger A step without `tenancy::queue::as_tenant` runs on your central database
+::: danger Without strict mode, a step can reach central data
 Workers cannot tell whether a workflow's steps ran as their tenant, so they do not log a warning. If you use workflows, turn on [strict mode](/guide/central#strict-mode), so a step that forgets `tenancy::queue::as_tenant` fails instead of reading central data.
 :::
 
@@ -297,7 +299,7 @@ Laravel's own helpers don't check which tenant a run belongs to:
 
 ## Where the jobs table lives
 
-Queue workers poll your central database, so all tenant jobs are queued there. The service provider automatically pins the database queue, failed jobs table, batch store, and `database` workflow stores to your central connection. Keep your queue and workflow migrations in `database/migrations`, not in `database/migrations/tenant`.
+Database queues keep tenant jobs in the central database. Redis workers poll Redis and still use the default cache for worker signals. The service provider automatically pins the database queue, failed jobs table, batch store, and `database` workflow stores to your central connection. Keep your queue and workflow migrations in `database/migrations`, not in `database/migrations/tenant`.
 
 If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_WORKFLOW_CONNECTION`, or a custom batch store connection, the package respects your setting.
 

@@ -2,6 +2,19 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.22 from 0.21
+
+Keep Laravel Rust `0.5` and change `tenancy-laravel-rust` to `0.22`, keeping your features. No migration is required.
+
+### Check the default cache before deploying
+
+**High impact if you use strict mode and a failover cache.** Search for `CACHE_STORE=failover`, `cache.default` and `StoreConfig::failover`. An idle worker can send subsequent tenant cache calls to a shared fallback, even with a healthy database. In strict mode, boot now fails if the default combines a database store on the current connection with a shared or unknown store. This includes nested stores.
+
+- In database or schema mode, replace the built-in `CACHE_STORE=failover` with `CACHE_STORE=database`. Leave `DB_CACHE_CONNECTION` unset. Check [unique jobs and chains](/guide/cache#strict-mode) before moving locks.
+- In any mode you can use `CACHE_STORE=tenant-database` with your own `CACHE_PREFIX` and central cache tables. If you need failover, use only [tenant stores](/guide/cache#failing-over). Review unique and debounced jobs first.
+
+Stop old workers before restarting on the new configuration. Treat values written to a shared fallback as potentially visible to other tenants. Retire the old cache namespace, including outstanding password reset tokens, without flushing unrelated data. Run `tenants:check` and review `cache-queue-signals`. Laravel Rust 0.5.0 still needs a separate queue cache setting for worker controls and error counts.
+
 ## To 0.21 from 0.20
 
 Tenancy `0.21` moves the package to Laravel Rust `0.5` (`>=0.5.0, <0.6`), verifies tenant ownership on every fresh database connection, stops database and role administration when its session is lost, and carries the caller's language through tenant scopes and queued jobs.

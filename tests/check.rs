@@ -880,3 +880,62 @@ async fn the_check_reads_its_records_from_the_writer_when_a_replica_is_behind()
     })
     .await
 }
+
+#[laravel::test]
+async fn strict_workers_need_cache_values_outside_the_tenant_even_with_named_locks()
+-> laravel::Result<()> {
+    for store in ["database", "tenant-memory", "tenant-database"] {
+        let found = cache_findings(common::configure().with_envs([
+            ("TENANCY_STRICT", "true"),
+            ("CACHE_STORE", store),
+            ("DB_CACHE_LOCK_CONNECTION", "central"),
+        ]))
+        .await?;
+        let message = found
+            .iter()
+            .find(|(code, _)| code == "cache-queue-signals")
+            .unwrap_or_else(|| panic!("{store}: {found:?}"));
+        for operation in [
+            "queue:restart",
+            "queue:pause",
+            "queue:continue",
+            "max_errors",
+        ] {
+            assert!(message.1.contains(operation), "{}", message.1);
+        }
+    }
+    let pinned = cache_codes([
+        ("TENANCY_STRICT", "true"),
+        ("CACHE_STORE", "database"),
+        ("DB_CACHE_CONNECTION", "central"),
+    ])
+    .await?;
+    assert!(!pinned.iter().any(|code| code == "cache-queue-signals"));
+    Ok(())
+}
+
+#[laravel::test]
+async fn a_worker_signal_warning_follows_the_default_through_failover() -> laravel::Result<()> {
+    let found = cache_findings(
+        common::configure()
+            .with_envs([("TENANCY_STRICT", "true"), ("CACHE_STORE", "workers")])
+            .with_config(|config, _| {
+                config
+                    .cache
+                    .add_store("nested", StoreConfig::failover(["tenant-memory"]));
+                config.cache.add_store(
+                    "workers",
+                    StoreConfig::failover(["nested", "tenant-database"]),
+                );
+            }),
+    )
+    .await?;
+    assert_eq!(
+        found
+            .iter()
+            .filter(|(code, _)| code == "cache-queue-signals")
+            .count(),
+        1
+    );
+    Ok(())
+}
