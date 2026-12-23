@@ -60,6 +60,7 @@ function linkLabel(url: string): string {
             <h3 class="wl-item-title">
               <span v-html="inline(w.title)" />
               <span v-if="w.status === 'planned'" class="wl-status">Planned upstream</span>
+              <span v-else-if="w.status === 'not_planned'" class="wl-status">Not planned upstream</span>
               <span v-else-if="w.status === 'landed'" class="wl-status is-landed">Shipped</span>
             </h3>
             <p v-for="(p, i) in w.body" :key="i" class="wl-body" v-html="inline(p)" />

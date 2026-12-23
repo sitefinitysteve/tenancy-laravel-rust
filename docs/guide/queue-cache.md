@@ -2,7 +2,11 @@
 
 With strict mode on, a worker has no tenant while it waits. Stock Laravel Rust 0.5.0 reads pause and restart signals from the default cache then. A tenant store or an unpinned database store refuses the read. Redis queue transport only moves the payload. You can still see a successful worker exit with warnings, a paused queue taking jobs, or three failures despite `max_errors = 1`.
 
-Tenancy 0.23 offers an **optional community modification of laravel-rust-queue 0.5.0**. Laravel hasn't shipped this API in 0.5.0. Skip this page if you don't need it. The [ordinary installation](/guide/installation) still uses stock Laravel Rust 0.5.x.
+Tenancy 0.23 offers an optional queue component for Laravel Rust 0.5.0. The [ordinary installation](/guide/installation) still uses stock Laravel Rust 0.5.x.
+
+::: info Community maintained
+Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned** on 23 December 2026. We maintain `app.queue().use_cache("redis")` in this component. If you already use the 0.23.0 patch, no configuration change is needed.
+:::
 
 ## Install
 
@@ -122,4 +126,6 @@ Stop producers and workers through the supervisor and disable automatic restarts
 
 Repeat the drain and stop procedure. Remove the workspace patch and the queue call together, restore previous connection settings, and run the build and tree checks above. Expect the registry queue crate and [stock limitations](/guide/cache#strict-mode) again. Use supervisor controls and bounded retries. Keep the tenant cache isolated.
 
-We will amend this component as Laravel adds support. Check [the maintenance notes](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/compat/README.md) and release notes before updating Laravel. Once a verified official version covers these operations, remove the patch, change the Laravel pin and use the documented core selector. Repeat the same checks before resuming work. A Git tag stays pinned until you change it.
+Keep your existing pins and check [the maintenance notes](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/compat/README.md) and release notes before updating Laravel.
+
+If Laravel adds equivalent support, we'll document the migration after verifying it against the worker tests. Follow those instructions to remove the patch and update the Laravel pin. Repeat the same checks before resuming work.

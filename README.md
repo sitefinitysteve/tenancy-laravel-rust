@@ -38,7 +38,7 @@ The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates
 tenancy = { package = "tenancy-laravel-rust", version = "0.23" }
 ```
 
-Running strict workers on Laravel Rust 0.5.0? See the [optional community queue component](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queue-cache) if `tenants:check` reports `cache-queue-signals`. The ordinary installation uses stock Laravel.
+Running strict workers on Laravel Rust 0.5.0? See the [optional community queue component](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queue-cache) if `tenants:check` reports `cache-queue-signals`. Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned**. We maintain the component separately. The ordinary installation uses stock Laravel.
 
 1. **Make a model for your tenants**, with a migration for its table, and implement `Tenantable` for it. Pin it to your default connection, and name the column that holds each tenant's key:
 

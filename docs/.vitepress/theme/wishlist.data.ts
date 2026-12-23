@@ -8,7 +8,7 @@ export interface Wish {
   n: number
   title: string
   tier: 'blocker' | 'big' | 'papercut'
-  status: 'open' | 'planned' | 'landed'
+  status: 'open' | 'planned' | 'not_planned' | 'landed'
   body: string[]
   links: string[]
 }

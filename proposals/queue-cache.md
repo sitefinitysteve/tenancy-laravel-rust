@@ -1,8 +1,12 @@
 # Let queues use a named cache store
 
-## Temporary community implementation
+## Upstream status
 
-Tenancy 0.23 offers a [Redis implementation](../compat/README.md) for applications pinned to Laravel Rust 0.5.0. See the [installation and rollback guide](../docs/guide/queue-cache.md). The proposal below is for Laravel itself. Keep it open until core covers the operations. Amend the component as core helps and retire it once the official API passes the regression suite.
+Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned** on 23 December 2026. The issue has no explanation or suggested alternative. This proposal records the reproducer and the behavior any future replacement must preserve.
+
+## Community implementation
+
+Tenancy 0.23 offers a [Redis implementation](../compat/README.md) for applications pinned to Laravel Rust 0.5.0. See the [installation and rollback guide](../docs/guide/queue-cache.md). We maintain the component independently. Amend it if Laravel covers part of the behavior and retire it once an official replacement passes the regression suite.
 
 The component rejects stores other than Redis at registration. A failed signal read stops reservations, drains active work and fails the worker command. `tenants:check` fails if the selected manager cannot read signals or locks. The probe writes nothing. Cache failures during a start check, error count, debounce read or chain lock release stop the worker with the job still reserved. Keep stock and configured tests separate.
 

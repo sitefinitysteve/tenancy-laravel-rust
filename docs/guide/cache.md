@@ -171,7 +171,7 @@ Create the two tables in a central migration, with the same columns as Laravel's
 
 Stock Laravel Rust 0.5.0 reads queue signals from the default cache before it takes a job. Even with `QUEUE_CONNECTION=redis`, a worker can exit successfully after logging that it couldn't read the restart signal and paused queues. It can still take jobs from a queue you meant to pause.
 
-For working controls under strict mode, see [Queue cache](/guide/queue-cache). The following table and lock workaround describe stock Laravel. The [upstream proposal](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md) describes the missing queue setting and how to reproduce the problem.
+For working controls under strict mode, see our [community queue component](/guide/queue-cache). Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned**. The [reproduction steps](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md), table and lock workaround below describe stock Laravel.
 
 With [strict mode](/guide/central#strict-mode), a tenant store and Laravel's `database` store without a named value connection both refuse those reads. Run `tenants:check` before deploying workers. The warning `cache-queue-signals` covers both setups, including a failover store where every choice refuses the read.
 
