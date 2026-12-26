@@ -29,10 +29,11 @@ pub(crate) use deprovision::{
     Claimed, Intent, Ran, Resumable, Teardown, admit, admit_owner, claim, run,
 };
 pub(crate) use deprovision::{
-    Closed, closed_ids, deprovision, deprovisioning, deprovisioning_of, find_for, is_closed,
+    Closed, closed_ids, deprovision, deprovisioning, deprovisioning_of, find_for, hold, is_closed,
     refuse_retired, refuse_retired_locked, resumable, status_of, turned_on, unfinished,
+    valid_reason,
 };
-pub use deprovision::{Deprovisioning, Status};
+pub use deprovision::{Deprovisioning, Hold, Status};
 
 /// The table of lifecycle events waiting to be delivered, or delivered lately.
 pub(crate) const EVENTS: &str = "tenant_lifecycle_events";

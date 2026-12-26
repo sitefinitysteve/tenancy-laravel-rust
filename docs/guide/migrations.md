@@ -128,3 +128,21 @@ A few things to keep in mind:
 - Loading a dump does not run inside a single transaction. If loading fails partway through, drop the tenant database and recreate it instead of retrying `create_database()`. If the process was stopped while the dump loaded, the database may hold tables with no record of whose it is, and `drop_database()` refuses it: run [`tenants:adopt`](/guide/commands#tenants-adopt) for the tenant first.
 - The dump includes the `tenancy_identity` table that [records whose a database is](/guide/tenants#whose-database-it-is), with no rows. When a dump is loaded, the package takes that table away, loads the dump, and writes the new tenant's record again. Work that starts as the tenant while the dump loads is refused. With PostgreSQL roles on, `tenants:dump` runs `pg_dump` as your application's role, since the tenant's role can't lock the record.
 - Dumps exclude all table rows except `migrations`. If a tenant migration seeds rows, those inserts will not run for tenants built from a dump that includes that migration; put seed data in a seeder instead.
+
+## Coordinating processes on one machine
+
+By default you coordinate migrations yourself. For SQLite, MySQL or PostgreSQL databases and PostgreSQL schemas, give every participating provider the same private absolute directory on local disk.
+
+```rust
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .coordinate_migrations("/var/lib/myapp/tenant-locks")
+```
+
+Create the directory first. Keep it outside release directories. Never remove or replace lock files while processes run. Use a filesystem with local exclusive file locks. Separate hosts, containers with separate filesystems, and network filesystems need external coordination.
+
+Build, direct migration, provisioning, fresh, drop and teardown contend immediately by storage name. Equal names on different servers also contend. A busy target returns `tenancy::MigrationBusy`. Retry later. Start outside central transactions. The lock uses a file descriptor and no extra database session. The package reads the target again on the writer. It releases the lock before database event listeners. With coordination, fresh announces the drop after the rebuild attempt, so a drop listener can no longer prevent the rebuild.
+
+Cancellation or process exit closes the lock handle. Losing a database connection does not release the file lock while the operation is still running. A server statement may outlive its client. Check for outstanding statements and partial changes before retrying interrupted work. Keep data migrations idempotent. This does not guarantee exactly-once effects, drain requests in other processes, or serialize seeders, model edits or manual SQL.
+
+With coordination enabled, `pull_pending()` skips busy targets and keeps the lock on a successful handout until the outer transaction ends. Pending cleanup takes the same lock before deleting the row. Retry a busy cleanup later. A model loaded while pending cannot migrate or drop the customer's database after handout.

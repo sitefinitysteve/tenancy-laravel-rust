@@ -119,7 +119,7 @@ Workers can't tell that `send` used `as_tenant`, so they warn that the delivery 
 TENANCY_CENTRAL_JOBS=inbox
 ```
 
-`TENANCY_CENTRAL_JOBS` lists the jobs, by the name `#[job]` registers them under, that a tenant may dispatch and that run centrally on purpose. It adds to the built-in `laravel.mail.deliver.v1`, `laravel.sms.deliver.v1`, and `laravel.slack.deliver.v1`. To take those off, change `central_jobs` in `with_config`.
+`TENANCY_CENTRAL_JOBS` lists the jobs, by the name `#[job]` registers them under, that a tenant may dispatch and that run centrally on purpose. It adds to the built-in `laravel.mail.deliver.v1`, `laravel.sms.deliver.v1`, `laravel.slack.deliver.v1` and `laravel.broadcast.deliver.v1`. To take those off, change `central_jobs` in `with_config`.
 
 ## Give jobs IDs, not models
 
@@ -312,3 +312,9 @@ If you explicitly set `DB_QUEUE_CONNECTION`, `DB_QUEUE_FAILED_CONNECTION`, `DB_W
 If you register an extra database queue or workflow store in your own configuration (which runs after the provider), assign its connection explicitly. The application refuses to start if a database queue or workflow store has no pinned connection, and the error names the one to fix.
 
 An SQS or Laravel Cloud connection that keeps overflowing payloads in the cache needs a store every tenant shares, since a worker reads the payload before it knows the job's tenant. The application refuses to start when the overflow store is a tenant store. See [SQS and Laravel Cloud overflow](/guide/cache#sqs-and-laravel-cloud-overflow).
+
+## Tenant-only jobs
+
+Return `TenantAware.required()` from `middleware` to permanently fail a centrally dispatched job before its handler. Use `TenantAware.required().wait_for_maintenance()` to release it during maintenance. Plain `TenantAware` still runs central dispatches centrally. In a failure hook use `tenancy::queue::require_tenant(tenancy::defer(|| record_failure())).await` to refuse missing context and construct work after entry.
+
+Workers omit the central-work warning for `laravel.broadcast.deliver.v1`. Remove that exact entry from `central_jobs` in `with_config` to restore it. Custom jobs still need middleware.

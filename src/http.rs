@@ -719,6 +719,59 @@ fn scope_session(request: &Request, owner: Owner) -> laravel::Result<()> {
     Ok(())
 }
 
+tokio::task_local! {
+    static REQUEST_SESSION: (Session, Owner, Option<(String, String)>);
+}
+
+// Keep the session and identity together. A nested run must never stamp this browser's
+// session with the tenant that the nested work happens to run as.
+async fn scoped_request(request: Request, next: Next, owner: Owner) -> Response {
+    let Ok(session) = request.session().cloned() else {
+        return next.run(request).await;
+    };
+    let identity = scope::current().map(|bound| (bound.key.clone(), bound.id.clone()));
+    REQUEST_SESSION
+        .scope((session, owner, identity), next.run(request))
+        .await
+}
+
+/// Refuse a tenant login with a guard from an enclosing request.
+pub(crate) fn verify_session(given: &Session) -> laravel::Result<()> {
+    let identity = scope::current().map(|bound| (bound.key.clone(), bound.id.clone()));
+    if REQUEST_SESSION
+        .try_with(|(session, _, owner)| *owner == identity && given.id() == session.id())
+        .unwrap_or(false)
+    {
+        return Ok(());
+    }
+    Err(laravel::abort(403))
+}
+
+/// Invalidates the current web session and records only its verified tenant, if any.
+/// Call after a successful logout and before flashing data for the redirect.
+///
+/// # Errors
+///
+/// Fails outside a scoped web request, in work for another tenant, or if invalidation fails.
+pub fn reset_session() -> laravel::Result<()> {
+    REQUEST_SESSION
+        .try_with(|(session, owner, identity)| {
+            let current = scope::current().map(|bound| (bound.key.clone(), bound.id.clone()));
+            if &current != identity {
+                return Err(laravel::Error::msg(
+                    "the current work does not own this request's session",
+                ));
+            }
+            session.invalidate()?;
+            if let Some((key, id)) = identity {
+                session.put(owner.key, key);
+                session.put(owner.id, id);
+            }
+            Ok(())
+        })
+        .map_err(|_| laravel::Error::msg("reset_session needs a scoped web request"))?
+}
+
 /// Keeps a session on the domain of the tenant it began on.
 ///
 /// A session store such as Redis, or the session cookie itself, holds every tenant's sessions
@@ -762,7 +815,7 @@ impl Middleware for ScopeSessionsToDomain {
             return Ok(scope::bind_nowhere(next, request).await);
         }
 
-        Ok(next.run(request).await)
+        Ok(scoped_request(request, next, HOST_OWNER).await)
     }
 }
 
@@ -819,6 +872,7 @@ impl Middleware for ScopeSessions {
                 .is_ok_and(|session| began_with(session, HOST_OWNER, tenant.as_deref()));
         if !on_own_domain {
             scope_session(&request, PATH_OWNER)?;
+            return Ok(scoped_request(request, next, PATH_OWNER).await);
         }
 
         Ok(next.run(request).await)

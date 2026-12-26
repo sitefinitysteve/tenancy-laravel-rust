@@ -237,6 +237,22 @@ pub fn key() -> Option<String> {
     current().map(|bound| bound.key.clone())
 }
 
+/// The primary key captured when this work entered its tenant, or `None` centrally.
+/// This does not query the database or check whether the tenant still exists.
+#[must_use]
+pub fn id() -> Option<String> {
+    current().map(|bound| bound.id.clone())
+}
+
+/// Builds the future on first poll, so the factory sees the connection of the enclosing scope.
+///
+/// ```ignore
+/// tenant.try_run(tenancy::defer(|| db::transaction(async |tx| { /* ... */ }))).await??;
+/// ```
+pub async fn defer<F: Future>(factory: impl FnOnce() -> F) -> F::Output {
+    factory().await
+}
+
 /// The current tenant's key and primary key, for a helper that would return the wrong name
 /// without a context.
 ///

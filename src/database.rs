@@ -18,7 +18,68 @@ use crate::tenant::Entry;
 use crate::testing::databases;
 use crate::{framework, identity, rows, scope};
 
+/// Another participating process is building, migrating or dropping this target.
+#[derive(Debug, thiserror::Error)]
+#[error("the tenant database is busy with a migration or drop, retry later")]
+pub struct MigrationBusy;
+
+/// A concurrent process spawn can temporarily inherit a duplicate file descriptor.
+/// Release the lock at the end of the operation even if another descriptor is still open.
+pub(crate) struct MigrationLock(std::fs::File);
+
+impl Drop for MigrationLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 impl Tenancy {
+    // Lock the storage name even across changes of tenant, server credentials or URL spelling.
+    // Separate servers with the same name contend conservatively. Never unlink the lock file:
+    // an opener on the old inode could otherwise run alongside one on its replacement.
+    pub(crate) async fn coordinate(
+        &self,
+        tenant: &Entry,
+        allow_missing: bool,
+    ) -> Result<Option<MigrationLock>> {
+        let Some(file) = self.lock_target(tenant)? else {
+            return Ok(None);
+        };
+        if db::connection(&scope::central_connection())?.in_transaction() {
+            return Err(laravel::Error::msg(
+                "coordinate tenant database work after committing the central transaction",
+            ));
+        }
+        match (self.catalog.fresh_by_id)(tenant.id.clone()).await? {
+            Some(current) if tenant.same_target(&current) && tenant.pending == current.pending => {}
+            None if allow_missing => (),
+            _ => {
+                return Err(laravel::Error::msg(
+                    "the tenant changed before its database operation started",
+                ));
+            }
+        }
+        Ok(Some(file))
+    }
+
+    // Pending handouts validate the row themselves inside the claim transaction.
+    pub(crate) fn lock_target(&self, tenant: &Entry) -> Result<Option<MigrationLock>> {
+        let Some(directory) = &self.migration_locks else {
+            return Ok(None);
+        };
+        let name = self.database(tenant)?.to_ascii_lowercase();
+        let file = std::fs::File::options()
+            .create(true)
+            .append(true)
+            .open(directory.join(format!("{name}.lock")))?;
+        match file.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Err(MigrationBusy.into()),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        Ok(Some(MigrationLock(file)))
+    }
+
     /// A connection to the server at `url` that isn't to any tenant's database, for the statements
     /// that create and drop one.
     pub(crate) fn server(&self, url: &str, driver: Driver) -> Result<Connection> {
@@ -312,9 +373,42 @@ impl Tenancy {
     /// run, then dispatches [`DatabaseCreated`](crate::events::DatabaseCreated) for a new one.
     /// Returns how many migrations ran.
     pub(crate) async fn build(&self, tenant: &Entry) -> Result<usize> {
-        // Refused before anything is made: a role, a password or a database made before the
-        // refusal would stay.
+        self.rebuild(tenant, false).await
+    }
+
+    pub(crate) async fn fresh(&self, tenant: &Entry) -> Result<usize> {
+        if self.migration_locks.is_none() {
+            self.drop_database(tenant).await?;
+            return self.build(tenant).await;
+        }
+        self.rebuild(tenant, true).await
+    }
+
+    async fn rebuild(&self, tenant: &Entry, fresh: bool) -> Result<usize> {
         refuse_own_transaction(tenant)?;
+        let guard = self.coordinate(tenant, false).await?;
+        let dropped = if fresh {
+            let subject = self.database_subject(tenant).await?;
+            let existed = self.database_exists(tenant).await?;
+            self.drop_only(tenant).await?;
+            subject.filter(|_| existed)
+        } else {
+            None
+        };
+        let built = Box::pin(self.build_locked(tenant)).await;
+        drop(guard);
+        if let Some(subject) = dropped {
+            crate::events::dispatch(subject, Happened::Dropped).await?;
+        }
+        let (ran, new, subject) = built?;
+        Self::announce_migrations(ran, subject.clone()).await?;
+        if new && let Some(subject) = subject {
+            crate::events::dispatch(subject, Happened::Created).await?;
+        }
+        Ok(ran)
+    }
+
+    async fn build_locked(&self, tenant: &Entry) -> Result<(usize, bool, Option<Subject>)> {
         // Read before anything is built, and kept for both events: a listener of
         // `DatabaseMigrated` may hand a pending tenant out, and a database built for the pool
         // stays the pool's to announce.
@@ -352,14 +446,8 @@ impl Tenancy {
             return Err(refused);
         }
         crate::provisioning::own_database(self, tenant, new).await?;
-        // Boxed: a build nests deep enough, with listeners that run at once, to overflow a
-        // thread's stack in a debug build.
-        let ran = Box::pin(self.migrate_as(tenant, |_| {}, subject.clone())).await?;
-        if new && let Some(subject) = subject {
-            crate::events::dispatch(subject, Happened::Created).await?;
-        }
-
-        Ok(ran)
+        let ran = Box::pin(self.migrate_only(tenant, |_| {})).await?;
+        Ok((ran, new, subject))
     }
 
     /// With `TENANCY_DATABASE_USERS` on PostgreSQL, makes the tenant's own role, lets it sign in,
@@ -525,7 +613,8 @@ impl Tenancy {
     pub(crate) async fn drop_database(&self, tenant: &Entry) -> Result<()> {
         let subject = self.database_subject(tenant).await?;
 
-        self.drop_database_then(tenant, subject).await?
+        let guard = self.coordinate(tenant, true).await?;
+        self.drop_database_then(tenant, subject, guard).await?
     }
 
     /// What the events about the tenant's database are about, read from the central database's
@@ -547,6 +636,7 @@ impl Tenancy {
         &self,
         tenant: &Entry,
         subject: Option<Subject>,
+        guard: Option<MigrationLock>,
     ) -> Result<Result<()>> {
         let existed = match &subject {
             Some(_) => self.database_exists(tenant).await?,
@@ -554,6 +644,7 @@ impl Tenancy {
         };
         self.drop_only(tenant).await?;
 
+        drop(guard);
         Ok(match subject {
             Some(subject) if existed => crate::events::dispatch(subject, Happened::Dropped).await,
             _ => Ok(()),
@@ -1043,9 +1134,13 @@ impl Tenancy {
         tenant: &Entry,
         starting: impl FnMut(&str) + Send,
     ) -> Result<usize> {
+        refuse_own_transaction(tenant)?;
+        let guard = self.coordinate(tenant, false).await?;
         let subject = self.database_subject(tenant).await?;
-
-        self.migrate_as(tenant, starting, subject).await
+        let ran = self.migrate_only(tenant, starting).await?;
+        drop(guard);
+        Self::announce_migrations(ran, subject).await?;
+        Ok(ran)
     }
 
     /// Whether the central database is SQLite, with tenants that have databases of their own.
@@ -1080,23 +1175,15 @@ impl Tenancy {
         )))
     }
 
-    /// Runs the tenant migrations as [`migrate`](Self::migrate) does, and announces them about
-    /// `subject`, read before they ran.
-    async fn migrate_as(
-        &self,
-        tenant: &Entry,
-        starting: impl FnMut(&str) + Send,
-        subject: Option<Subject>,
-    ) -> Result<usize> {
-        refuse_own_transaction(tenant)?;
-        let ran = self.migrate_only(tenant, starting).await?;
+    /// Announce completed migrations after releasing the target lock.
+    async fn announce_migrations(ran: usize, subject: Option<Subject>) -> Result<()> {
         if ran > 0
             && let Some(subject) = subject
         {
             crate::events::dispatch(subject, Happened::Migrated(ran)).await?;
         }
 
-        Ok(ran)
+        Ok(())
     }
 
     async fn migrate_only(
@@ -1860,6 +1947,24 @@ pub(crate) fn single_session(mut config: ConnectionConfig) -> Result<ConnectionC
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
+    #[test]
+    fn a_duplicate_descriptor_cannot_keep_a_completed_migration_busy() -> std::io::Result<()> {
+        let file = tempfile::NamedTempFile::new()?;
+        let guard = super::MigrationLock(file.reopen()?);
+        guard.0.try_lock()?;
+        let inherited = guard.0.try_clone()?;
+        let next = file.reopen()?;
+        assert!(matches!(
+            next.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(guard);
+        next.try_lock()?;
+        drop(inherited);
+        Ok(())
+    }
+
     use super::{base64, is_unknown_database, scram_verifier, without_password};
 
     #[test]

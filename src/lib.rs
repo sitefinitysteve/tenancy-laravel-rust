@@ -12,6 +12,7 @@ pub mod console;
 mod database;
 pub mod events;
 mod framework;
+pub mod handoff;
 pub mod http;
 mod identity;
 pub mod impersonation;
@@ -36,12 +37,13 @@ pub mod validation;
 pub mod workflow;
 
 pub use self::config::{Isolation, TenancyConfig};
+pub use self::database::MigrationBusy;
 pub use self::mixed::add_isolation_column;
 pub use self::provider::TenancyServiceProvider;
-pub use self::scope::{central, key};
+pub use self::scope::{central, defer, id, key};
 pub use self::settings::current as settings;
 pub use self::sync::Synced;
-pub use self::tenancy::is_reserved;
+pub use self::tenancy::{PoolCounts, is_reserved, pool_counts};
 pub use self::tenant::{
     Database, DatabaseName, HasPending, MaintenanceMode, TenantOperations, Tenantable,
 };

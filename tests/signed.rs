@@ -543,3 +543,57 @@ async fn an_api_link_identified_by_path_still_needs_the_api_to_identify_its_tena
     }
     Ok(())
 }
+
+#[derive(laravel::queue::Queueable)]
+struct SignOnHost;
+
+#[laravel::queue::job]
+impl SignOnHost {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        tenancy::queue::TenantAware.required()
+    }
+    async fn handle(self) -> laravel::Result<()> {
+        use common::Project;
+        use laravel::model::create;
+        let shop = tenancy::key().expect("tenant job");
+        let link = tenancy::url::signed_route(common::signed_on_host, [("shop", shop)])?;
+        create!(Project { name: link }).await?;
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_worker_can_sign_a_route_with_an_explicit_tenant_host() -> laravel::Result<()> {
+    let app = common::configure_with([
+        ("APP_URL", "http://example.com"),
+        ("TENANCY_CENTRAL_DOMAINS", "example.com"),
+        ("QUEUE_CONNECTION", "database"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let tenants = [tenant("acme").await?, tenant("globex").await?];
+        for tenant in &tenants {
+            tenant.run(async { SignOnHost.dispatch().await }).await?;
+        }
+        app.command("queue:work --stop-when-empty").await;
+        for tenant in tenants {
+            let key = tenant.slug.as_str();
+            let link = tenant
+                .run(common::names())
+                .await?
+                .pop()
+                .expect("worker signed");
+            assert!(
+                link.starts_with(&format!("http://{key}.example.com/worker-link?")),
+                "{link}"
+            );
+            app.get(path_of(&link))
+                .for_tenant(&tenant)
+                .await
+                .assert_ok()
+                .assert_see(key);
+        }
+        Ok(())
+    })
+    .await
+}

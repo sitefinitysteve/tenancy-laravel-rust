@@ -285,3 +285,23 @@ laravel reports:send --skip-tenant acme
 ```
 
 `tenants.get::<Tenant>().await?` returns every tenant when no `--tenant` is given, minus any skipped. Passing a `--tenant` or `--skip-tenant` key that matches no tenant returns an error, so a typo in `--skip-tenant` never runs against the tenant you meant to leave out.
+
+## Coordinating deploys and commands
+
+[Migration coordination](/guide/migrations#coordinating-processes-on-one-machine) applies to CLI and application work together. A busy tenant fails its stage. Rerun after the holder finishes. Fresh holds one lock through drop and rebuild.
+
+For your own command, return the report's exit code.
+
+```rust
+let report = tenants.for_each(
+    |tenant: &Tenant| tenant.active,
+    |tenant| async move { send_report(tenant).await },
+).await?;
+Ok(report.exit_code())
+```
+
+Selection errors stop before work starts. Each selected tenant binds and is read again before its callback. The report's `outcomes` holds `tenancy::console::Outcome` entries in order. A false predicate skips work. A changed identity, binding error, callback error or unwinding panic records a failure and the loop continues. Any failure gives exit code 1. Dropping the future stops the loop.
+
+## Held tenants
+
+`tenants:check --require-migrated` reports a `held` warning with the public reason code, including in JSON. It cannot certify the held tenant's migration history. Automatic migration, fresh and seed runs leave held tenants out. Pruning waits for an explicit [resume or finalization](/guide/tenants#holding-a-tenant-for-export).

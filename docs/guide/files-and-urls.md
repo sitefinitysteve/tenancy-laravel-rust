@@ -97,3 +97,25 @@ impl Tenantable for Tenant {
     }
 }
 ```
+
+## Canonical subdomains
+
+For tenants without their own domain, `tenant.url("/home")` uses the first `TENANCY_SUBDOMAIN_ROOTS` host, falling back to the first central host when unset. It keeps the application scheme and port. See [Choosing tenant subdomains](/guide/identification#choosing-tenant-subdomains).
+
+## Signing a link without a request
+
+Use a route with an explicit domain parameter. In tenant work, including a job with `TenantAware`, supply the tenant label before Laravel signs the URL.
+
+```rust
+route.domain("{shop}.example.com").group(|route| {
+    route.get("/download", download)
+        .middleware(laravel::http::middleware::ValidateSignature);
+});
+```
+
+```rust
+let shop = tenancy::key().ok_or_else(|| laravel::abort(404))?;
+let link = tenancy::url::signed_route(download, [("shop", shop)])?;
+```
+
+Use `temporary_signed_route` with an expiration for expiring links. Laravel Rust 0.5.0 takes the origin of an ordinary route from the current context. A worker has no tenant request. An ordinary hostless route would need a public route signer accepting an explicit origin. Do not replace the host after signing. Existing central routes that identify tenants by path or API header keep their current behavior.

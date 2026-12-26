@@ -975,3 +975,82 @@ async fn a_tenant_named_twice_in_two_spellings_is_migrated_once(
 
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn a_tenant_sweep_reports_skips_and_failures_and_restores_central(
+    app: Application,
+) -> laravel::Result<()> {
+    use tenancy::console::{Outcome, Tenants};
+    app.command("migrate --force").await.assert_successful();
+    for slug in ["acme", "globex", "third"] {
+        common::tenant(slug).await?;
+    }
+    let report = Tenants::default()
+        .for_each(
+            |tenant: &Tenant| tenant.slug != "globex",
+            |tenant| async move {
+                assert_eq!(tenancy::id(), Some(tenant.id.to_string()));
+                if tenant.slug == "acme" {
+                    return Err(laravel::abort(500));
+                }
+                create!(Project { name: "Done" }).await?;
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(report.exit_code(), 1);
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .any(|r| matches!(r, Outcome::Completed(key) if key == "third"))
+    );
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .any(|r| matches!(r, Outcome::Skipped(key) if key == "globex"))
+    );
+    assert!(
+        report
+            .outcomes
+            .iter()
+            .any(|r| matches!(r, Outcome::Failed(key, _) if key == "acme"))
+    );
+    assert_eq!(tenancy::id(), None);
+    assert!(common::names().await?.is_empty());
+    Ok(())
+}
+
+/// Compare the same independent seed work on warm tenant databases, excluding setup.
+#[laravel::test(app = common::create)]
+#[ignore = "local timing experiment"]
+async fn compare_serial_and_bounded_seed_work(app: Application) -> laravel::Result<()> {
+    use futures_util::{StreamExt, stream};
+    app.command("migrate --force").await.assert_successful();
+    let mut tenants = Vec::new();
+    for n in 0..8 {
+        tenants.push(common::tenant(&format!("seed{n}")).await?);
+    }
+    for (round, width) in [1, 4, 4, 1, 1, 4, 4, 1].into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        let results = stream::iter(&tenants)
+            .map(|tenant| tenant.run(common::database()))
+            .buffered(width)
+            .collect::<Vec<_>>()
+            .await;
+        let elapsed = start.elapsed();
+        for result in results {
+            result?;
+        }
+        for tenant in &tenants {
+            assert_eq!(
+                tenant.run(common::names()).await?,
+                vec!["Welcome"; round + 1]
+            );
+        }
+        assert!(common::names().await?.is_empty());
+        eprintln!("seed width {width} took {elapsed:?}");
+    }
+    Ok(())
+}

@@ -341,6 +341,7 @@ async fn a_failed_step_keeps_the_tenant_closed_and_a_retry_runs_only_what_hadnt_
     let provisioning = acme.provisioning().await?.expect("a provisioning");
     assert_eq!(provisioning.status(), Status::Failed);
     assert_eq!(provisioning.failed_step(), Some("administrator"));
+    assert_eq!(provisioning.completed_steps().await?.unwrap(), ["defaults"]);
     assert!(provisioning.is_retryable());
     app.get("/whoami")
         .for_tenant(&acme)
@@ -355,6 +356,10 @@ async fn a_failed_step_keeps_the_tenant_closed_and_a_retry_runs_only_what_hadnt_
     assert_eq!(status(&acme).await?, Some(Status::Ready));
     assert_eq!(ran("p3-acme", "defaults"), 1);
     assert_eq!(ran("p3-acme", "administrator"), 2);
+    assert_eq!(
+        provisioning.completed_steps().await?.unwrap(),
+        ["defaults", "administrator"]
+    );
     let mut projects = acme.run(names()).await?;
     projects.sort();
     assert_eq!(projects, ["administrator", "defaults", "ready"]);
@@ -2323,7 +2328,6 @@ async fn a_tenant_moved_back_home_as_it_is_let_in_is_never_paired_with_its_provi
         db::manager().before_executing(move |query| {
             let reading_tenant = query.sql.starts_with("select")
                 && query.sql.contains("tenants")
-                && !query.sql.contains("tenant_provisions")
                 && !query.sql.contains("tenant_resources");
             if !(reading_tenant && MOVE_BACK_WHILE_ADMITTING.swap(false, Ordering::SeqCst)) {
                 return Ok(());
@@ -7520,4 +7524,42 @@ async fn a_pool_cannot_reconnect_after_another_process_reuses_its_database() -> 
         Ok(())
     })
     .await
+}
+
+#[laravel::test(app = app)]
+async fn ordinary_admission_reads_the_tenant_and_provisioning_together(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = sign_up("joined-acme").await?;
+    work(&app).await;
+    acme.try_run(async {}).await?;
+    let queries = std::sync::Arc::new(Mutex::new(Vec::new()));
+    let log = queries.clone();
+    db::listen(move |query| {
+        let sql = query.sql.to_ascii_lowercase();
+        if sql.contains("tenants") || sql.contains("tenant_provisions") {
+            log.lock().unwrap().push(sql);
+        }
+    });
+    let started = std::time::Instant::now();
+    for _ in 0..20 {
+        acme.try_run(async {
+            assert_eq!(tenancy::id(), Some(acme.id.to_string()));
+        })
+        .await?;
+    }
+    let queries = queries.lock().unwrap();
+    eprintln!(
+        "20 warm bindings: {:?}, {} tenant reads",
+        started.elapsed(),
+        queries.len()
+    );
+    assert_eq!(queries.len(), 20, "{:?}", queries.first());
+    assert!(
+        queries
+            .iter()
+            .all(|query| query.contains("tenant_provisions") && query.contains("tenants"))
+    );
+    Ok(())
 }

@@ -57,11 +57,40 @@ struct Distrusted {
     floor: u64,
 }
 
+/// Per-process pool counts. Connections within a pool are not counted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PoolCounts {
+    /// Pools registered for reuse.
+    pub registered: usize,
+    /// Registered pools held by at least one piece of work.
+    pub leased: usize,
+    /// Places held for pools being opened.
+    pub reserved: usize,
+}
+
+/// Samples the current application's tenant pools without naming tenants.
+pub async fn pool_counts() -> PoolCounts {
+    let tenancy = Tenancy::resolve().await;
+    let pools = tenancy
+        .connected
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    PoolCounts {
+        registered: pools.len(),
+        leased: pools
+            .values()
+            .filter(|pool| pool.leased.load(Ordering::SeqCst) != 0)
+            .count(),
+        reserved: tenancy.reserved.load(Ordering::SeqCst),
+    }
+}
+
 /// The package's service: the application's tenants, and the database connection of each.
 pub struct Tenancy {
     pub(crate) config: TenancyConfig,
     pub(crate) catalog: Catalog,
     pub(crate) migrations: Migrations,
+    pub(crate) migration_locks: Option<std::path::PathBuf>,
     /// The central connection's name and settings, which each tenant's connection starts from.
     pub(crate) central: (String, ConnectionConfig),
     /// Each registered tenant connection, by tenant key.
@@ -105,7 +134,7 @@ pub struct Tenancy {
     pub(crate) testing: bool,
     /// In tests, `TENANCY_DATABASE_PREFIX` as it's configured. The prefix in `config` is the
     /// test's own there, and this is the one the names in a tenant's column are compared under.
-    configured: Option<String>,
+    pub(crate) configured: Option<String>,
     /// In tests, the prefix whose leftover test databases are dropped before the first is created.
     pub(crate) sweep: Mutex<Option<String>>,
     pub(crate) sweep_schemas: Mutex<Option<String>>,
@@ -153,6 +182,7 @@ impl Tenancy {
             config,
             catalog,
             migrations,
+            migration_locks: None,
             central,
             connected: Mutex::default(),
             generations: AtomicU64::new(0),
@@ -224,7 +254,7 @@ impl Tenancy {
     pub(crate) fn subdomain(&self, host: &str) -> Option<String> {
         let host = host.to_ascii_lowercase();
 
-        self.central_domains()
+        subdomain_roots(&self.config)
             .iter()
             .filter_map(|central| host.strip_suffix(central.as_str())?.strip_suffix('.'))
             .min_by_key(|key| key.len())
@@ -1095,6 +1125,15 @@ impl Tenancy {
         }
     }
 
+    /// Only an export holding the specific tenant’s active administrative hold may enter.
+    pub(crate) async fn bound_for_export(
+        &self,
+        tenant: &Entry,
+        hold: &crate::lifecycle::Hold,
+    ) -> Result<Bound> {
+        Box::pin(self.bind_entry(tenant, false, Some(Instant::now()), Some(hold))).await
+    }
+
     /// The tenant's binding, with its connection registered.
     ///
     /// The work of making one is kept on the heap. It would otherwise be part of every future
@@ -1104,7 +1143,7 @@ impl Tenancy {
     ///
     /// Returns an error when the tenant's key or database name isn't one a tenant may have.
     pub(crate) async fn bound(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant, false, None)).await
+        Box::pin(self.bind_entry(tenant, false, None, None)).await
     }
 
     /// The tenant's binding, with its pool checked after this call started, even when it's warm:
@@ -1112,13 +1151,13 @@ impl Tenancy {
     /// its own. A check that only this work wanted casts no doubt on anyone else's, so many of
     /// these at once don't keep failing each other.
     pub(crate) async fn bound_checked(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant, false, Some(Instant::now()))).await
+        Box::pin(self.bind_entry(tenant, false, Some(Instant::now()), None)).await
     }
 
     /// The tenant's binding for the drop that's deleting its rows, which binds while the tenant
     /// is marked as being dropped, when no other work may.
     pub(crate) async fn bound_to_drop(&self, tenant: &Entry) -> Result<Bound> {
-        Box::pin(self.bind_entry(tenant, true, None)).await
+        Box::pin(self.bind_entry(tenant, true, None, None)).await
     }
 
     /// The tenant's binding, with its connection registered. The connection opens on its first
@@ -1134,6 +1173,7 @@ impl Tenancy {
         tenant: &Entry,
         dropping: bool,
         checked_after: Option<Instant>,
+        export: Option<&crate::lifecycle::Hold>,
     ) -> Result<Bound> {
         crate::tenant::refuse_mid_rename(tenant)?;
         let key = &tenant.key;
@@ -1194,7 +1234,9 @@ impl Tenancy {
         let deadline = tokio::time::Instant::now() + wait;
         // A tenant with a teardown is closed for good, whatever its provisioning says. Checked
         // last before the binding, so a warm pool is leased with nothing awaited in between.
-        if !dropping {
+        if let Some(hold) = export {
+            hold.verify(self, tenant).await?;
+        } else if !dropping {
             Box::pin(crate::lifecycle::admit(self, tenant)).await?;
         }
         let mut attempt = Attempt::default();
@@ -1207,7 +1249,7 @@ impl Tenancy {
                 // database, is checked again once it holds its lease: a teardown claimed
                 // meanwhile, in any process, drained the tenant's pools without this work, so
                 // it's refused, and the lease goes back with the binding.
-                if attempt.slow && !dropping {
+                if attempt.slow && !dropping && export.is_none() {
                     Box::pin(crate::lifecycle::admit(self, tenant)).await?;
                 }
                 return Ok(bound);
@@ -2118,6 +2160,13 @@ fn grows(
             .any(|open| open.id == tenant.id && open.place == *place)
 }
 
+/// The first eligible root is also the canonical root for generated URLs.
+pub(crate) fn subdomain_roots(config: &TenancyConfig) -> Vec<String> {
+    laravel::config()
+        .get::<crate::config::TenantRoots>()
+        .map_or_else(|| central_domains(config), |roots| roots.0.clone())
+}
+
 /// The hosts that serve the central application.
 pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
     if config.central_domains.is_empty() {
@@ -2237,8 +2286,8 @@ pub(crate) fn central_schema_statements(config: &TenancyConfig) -> Vec<String> {
     ]
 }
 
-/// The most connections one process may hold: each open tenant's pool, full, and the central
-/// pool. `None` when there's no limit on open tenants.
+/// The estimated connections at the target pool count, plus central. Bursts and nested work
+/// can exceed it. Unlimited pools have no estimate.
 pub(crate) fn connection_budget(open_tenants: usize, each: u32, central: u32) -> Option<u64> {
     (open_tenants > 0).then(|| open_tenants as u64 * u64::from(each) + u64::from(central))
 }

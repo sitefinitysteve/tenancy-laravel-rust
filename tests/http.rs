@@ -1333,3 +1333,145 @@ async fn an_api_request_checks_credentials_only_at_the_identified_tenant() -> la
     })
     .await
 }
+
+#[laravel::test]
+async fn only_selected_central_hosts_issue_tenant_subdomains() -> laravel::Result<()> {
+    let app = common::configure_with([
+        (
+            "TENANCY_CENTRAL_DOMAINS",
+            "example.com,admin.example.com,shops.example.com",
+        ),
+        ("TENANCY_SUBDOMAIN_ROOTS", "SHOPS.example.com."),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        assert!(acme.url("/home").contains("://acme.shops.example.com"));
+        app.get("/whoami")
+            .header("host", "acme.admin.example.com")
+            .await
+            .assert_not_found();
+        app.get("/whoami")
+            .header("host", "admin.example.com")
+            .await
+            .assert_see("central");
+        app.get("/whoami")
+            .for_tenant(&acme)
+            .await
+            .assert_see("acme");
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_custom_visit_checks_eligibility_before_reset_and_ends_on_this_device(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    for name in ["Visitor", "Archived"] {
+        acme.run(async {
+            create!(common::User {
+                name: name,
+                email: format!("{name}@example.com"),
+                password: "secret"
+            })
+            .await
+        })
+        .await?;
+    }
+    let old = app.get("/remember").for_tenant(&acme).await;
+    let refused = tenancy::impersonation::token(&acme, 2, "/dashboard").await?;
+    let denied = app
+        .get(format!("/custom-visit/{refused}"))
+        .for_tenant(&acme)
+        .with_cookies_from(&old)
+        .await;
+    denied.assert_forbidden();
+    app.get("/recall")
+        .for_tenant(&acme)
+        .with_cookies_from(&denied)
+        .await
+        .assert_see("acme");
+    let token = tenancy::impersonation::token(&acme, 1, "/dashboard")
+        .impersonator(7)
+        .await?;
+    let visit = app
+        .get(format!("/custom-visit/{token}"))
+        .for_tenant(&acme)
+        .with_cookies_from(&old)
+        .await;
+    visit.assert_redirect_to("/dashboard");
+    assert_eq!(
+        app.get("/recall")
+            .for_tenant(&acme)
+            .with_cookies_from(&visit)
+            .await
+            .text(),
+        ""
+    );
+    let ended = app
+        .get("/finish-visit")
+        .for_tenant(&acme)
+        .with_cookies_from(&visit)
+        .await;
+    ended.assert_see("Some(7)");
+    app.get("/me")
+        .for_tenant(&acme)
+        .with_cookies_from(&ended)
+        .await
+        .assert_see("guest");
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn only_the_initiating_tenant_browser_can_claim_a_central_result_once(
+    app: Application,
+) -> laravel::Result<()> {
+    use tenancy::handoff;
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    let start = app.get("/handoff/start").for_tenant(&acme).await;
+    start.assert_ok();
+    let reference = start.text();
+    let path = format!("/handoff/return/{reference}");
+    assert!(!handoff::complete(&reference, "other", "wrong").await?);
+    assert!(handoff::complete(&reference, "test", "only-acme").await?);
+    assert!(!handoff::complete(&reference, "test", "again").await?);
+    let other = app.get("/handoff/start").for_tenant(&globex).await;
+    assert_eq!(
+        app.get(&path)
+            .for_tenant(&globex)
+            .with_cookies_from(&other)
+            .await
+            .text(),
+        ""
+    );
+    assert_eq!(app.get(&path).for_tenant(&acme).await.text(), "");
+    let take = async || {
+        app.get(&path)
+            .for_tenant(&acme)
+            .with_cookies_from(&start)
+            .await
+            .text()
+    };
+    let (a, b) = tokio::join!(take(), take());
+    let mut results = [a, b];
+    results.sort();
+    assert_eq!(results, ["", "only-acme"]);
+
+    let started = app.get("/handoff/start").for_tenant(&acme).await;
+    let expired = started.text();
+    assert!(handoff::complete(&expired, "test", "too late").await?);
+    app.travel(6.minutes());
+    let response = app
+        .get(format!("/handoff/return/{expired}"))
+        .for_tenant(&acme)
+        .with_cookies_from(&started)
+        .await;
+    response.assert_ok();
+    assert_eq!(response.text(), "");
+    Ok(())
+}

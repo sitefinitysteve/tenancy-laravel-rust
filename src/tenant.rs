@@ -445,6 +445,7 @@ pub trait TenantOperations: Tenantable {
         async move {
             let tenancy = Tenancy::resolve().await;
             tenancy.refuse_reserved(&tenant.key)?;
+            let tenant = tenant.for_database(&tenancy, self);
             // Boxed, like the other two: a build in a caller's transaction, with listeners that
             // run at once, nests deep enough to overflow a thread's stack in a debug build.
             Box::pin(tenancy.build(&tenant)).await?;
@@ -462,7 +463,11 @@ pub trait TenantOperations: Tenantable {
     fn migrate(&self) -> impl Future<Output = Result<usize>> + Send {
         let tenant = Entry::of(self);
 
-        async move { Box::pin(Tenancy::resolve().await.migrate(&tenant, |_| {})).await }
+        async move {
+            let tenancy = Tenancy::resolve().await;
+            let tenant = tenant.for_database(&tenancy, self);
+            Box::pin(tenancy.migrate(&tenant, |_| {})).await
+        }
     }
 
     /// Drops the tenant's database, with everything in it. Delete the tenant's row afterwards.
@@ -473,7 +478,11 @@ pub trait TenantOperations: Tenantable {
     fn drop_database(&self) -> impl Future<Output = Result<()>> + Send {
         let tenant = Entry::of(self);
 
-        async move { Box::pin(Tenancy::resolve().await.drop_database(&tenant)).await }
+        async move {
+            let tenancy = Tenancy::resolve().await;
+            let tenant = tenant.for_database(&tenancy, self);
+            Box::pin(tenancy.drop_database(&tenant)).await
+        }
     }
 
     /// The tenant's own [settings](crate::settings()), which you can read and write from anywhere,
@@ -634,7 +643,7 @@ pub trait TenantOperations: Tenantable {
     /// names a port of its own.
     fn url(&self, path: &str) -> String {
         let config = laravel::config();
-        let central = crate::tenancy::central_domains(config.section::<crate::TenancyConfig>());
+        let central = crate::tenancy::subdomain_roots(config.section::<crate::TenancyConfig>());
         let host = match self.domain() {
             Some(domain) => domain,
             None => format!(
@@ -728,6 +737,16 @@ pub trait TenantOperations: Tenantable {
     /// can't be written.
     fn reopen(&mut self) -> impl Future<Output = Result<bool>> + Send {
         crate::closing::reopen(self)
+    }
+
+    /// Closes a ready tenant to ordinary work until you resume or finalize its hold.
+    /// Call it again to recover the handle after restarting.
+    fn hold(&self, reason: &str) -> impl Future<Output = Result<crate::lifecycle::Hold>> + Send {
+        let tenant = Entry::of(self);
+        async move {
+            let pending = (Tenancy::resolve().await.catalog.pending_of)(self as &dyn Any);
+            Box::pin(crate::lifecycle::hold(Entry { pending, ..tenant }, reason)).await
+        }
     }
 
     /// Tears the tenant down for good: no new work runs as it from the moment the teardown is
@@ -849,6 +868,11 @@ pub trait TenantOperations: Tenantable {
                     // tenant's database server.
                     // Checked afresh, even on a warm pool: a warm pool says where the tenant was a
                     // moment ago, not that the database there is still its own.
+                    let guard = match tenancy.lock_target(&selected) {
+                        Ok(guard) => guard,
+                        Err(error) if error.is::<crate::MigrationBusy>() => continue,
+                        Err(error) => return Err(error),
+                    };
                     if !matches!(tenancy.is_built_checked(&selected).await, Ok(true)) {
                         continue;
                     }
@@ -902,6 +926,14 @@ pub trait TenantOperations: Tenantable {
                         }
                         let handing_out = crate::events::handed_out(&tenancy, &selected.id);
                         crate::events::until_central_transaction_ends(handing_out).await?;
+                        if let Some(guard) = guard {
+                            // Release before waking listeners, or on rollback of the outer claim.
+                            tx.after_commit(move || async move {
+                                drop(guard);
+                                Ok(())
+                            })
+                            .await?;
+                        }
                         // Recorded in the claim's transaction, from the row as the claim left it,
                         // so the event goes out only if the claim commits. Its delivery is
                         // started once this transaction's outermost one commits, and dropped
@@ -1321,6 +1353,15 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
+    // A pending model kept past handout still names the same row and storage.
+    // Compare its original pending state when coordinating with a sign-up.
+    fn for_database(mut self, tenancy: &Tenancy, model: &dyn Any) -> Self {
+        if tenancy.migration_locks.is_some() {
+            self.pending = (tenancy.catalog.pending_of)(model);
+        }
+        self
+    }
+
     /// Whether work that waited for a lock or a connection still has its original tenant.
     pub(crate) fn same_target(&self, current: &Self) -> bool {
         scope::same_id(&self.id, &current.id, current.ulid)
@@ -1368,6 +1409,10 @@ impl Entry {
     }
 }
 
+type Admission = Arc<
+    dyn Fn(String) -> Boxed<(Option<Entry>, Option<crate::provisioning::Record>)> + Send + Sync,
+>;
+
 type Find = Arc<dyn Fn(String) -> Boxed<Option<Entry>> + Send + Sync>;
 
 /// Loads relations into a tenant model.
@@ -1399,6 +1444,7 @@ pub(crate) struct Catalog {
     /// Finds the tenant whose primary key, as text, is the one given, read from the central
     /// database's writer.
     pub fresh_by_id: Find,
+    pub admission: Admission,
     /// Finds the tenant whose primary key, as text, is the one given, and locks its row until the
     /// current transaction ends, as `tenants:prune` does before it deletes one.
     pub locked_by_id: Find,
@@ -1723,6 +1769,12 @@ impl Catalog {
             route_key: T::META.route_key,
             find: Arc::new(move |key| {
                 Box::pin(async move { Ok(find::<T>(key).await?.as_ref().map(entry)) })
+            }),
+            admission: Arc::new(move |id| {
+                Box::pin(async move {
+                    let (current, record) = crate::provisioning::joined::<T>(id).await?;
+                    Ok((current.as_ref().map(entry), record))
+                })
             }),
             fresh_by_id: Arc::new(move |id| {
                 Box::pin(async move {

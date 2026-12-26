@@ -3182,3 +3182,191 @@ async fn a_signup_in_other_work_passes_over_a_pending_tenant_its_caller_checked(
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_busy_target_refuses_migration_build_fresh_and_drop_but_other_tenants_progress()
+-> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = common::create_from(common::configure_providing(
+        common::provider().coordinate_migrations(directory.path()),
+    ));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        acme.run(async { create!(Project { name: "kept" }).await })
+            .await?;
+        let name = tenancy::testing::storage_name(&acme).await?;
+        let lock = std::fs::File::options()
+            .append(true)
+            .open(directory.path().join(format!("{name}.lock")))?;
+        lock.try_lock()?;
+        assert!(
+            acme.migrate()
+                .await
+                .unwrap_err()
+                .is::<tenancy::MigrationBusy>()
+        );
+        assert!(
+            acme.create_database()
+                .await
+                .unwrap_err()
+                .is::<tenancy::MigrationBusy>()
+        );
+        assert!(
+            acme.drop_database()
+                .await
+                .unwrap_err()
+                .is::<tenancy::MigrationBusy>()
+        );
+        app.command("tenants:migrate-fresh --tenant acme --force")
+            .await
+            .assert_failed();
+        let globex = tenant("globex").await?;
+        globex.migrate().await?;
+        drop(lock);
+        assert_eq!(acme.migrate().await?, 0);
+        assert!(acme.run(names()).await?.contains(&"kept".to_owned()));
+        app.command("tenants:migrate-fresh --tenant acme --force")
+            .await
+            .assert_successful();
+        assert!(!acme.run(names()).await?.contains(&"kept".to_owned()));
+        Ok(())
+    })
+    .await
+}
+
+laravel::db::migrations!(fn counter = "tests/database/coordinated");
+
+fn coordinated(directory: &std::path::Path, namespace: &str) -> Application {
+    let mut migrations = common::test_tenant_migrations();
+    migrations.add(counter());
+    common::configure_providing(
+        common::provider()
+            .coordinate_migrations(directory)
+            .migrations(migrations),
+    )
+    .with_env("TENANCY_TEST_NAMESPACE", namespace)
+    .with_env(
+        "DATABASE_URL",
+        format!("sqlite://{}/central.sqlite?mode=rwc", directory.display()),
+    )
+    .create()
+}
+
+#[laravel::test]
+#[ignore = "started by the migration race test"]
+async fn migration_worker() -> laravel::Result<()> {
+    let directory = std::path::PathBuf::from(std::env::var("TENANCY_COUNTER_BARRIER")?);
+    let app = coordinated(&directory, &std::env::var("TENANCY_TEST_NAMESPACE")?);
+    app.scope(async || {
+        if directory.join("held").exists() {
+            let tenant = Tenant::query().first_or_fail().await?;
+            assert!(tenant.try_run(names()).await.is_err());
+            assert!(tenant.migrate().await.is_err());
+            app.command("tenants:prune").await.assert_successful();
+            let hold = tenant.hold("export").await?;
+            assert!(hold.export(names).await?.is_empty());
+            return Ok(());
+        }
+        app.command("tenants:migrate --force")
+            .await
+            .assert_successful();
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_cli_migration_excludes_direct_work_in_another_process() -> laravel::Result<()> {
+    if std::env::var_os("TENANCY_TEST_SERVER").is_some() {
+        return Ok(());
+    }
+    let directory = tempfile::tempdir()?;
+    let path = directory.path();
+    let owner = common::configure_providing(common::bare_provider().coordinate_migrations(path))
+        .with_env(
+            "DATABASE_URL",
+            format!("sqlite://{}/central.sqlite?mode=rwc", path.display()),
+        )
+        .create();
+    let (namespace, acme) = owner
+        .scope(async || {
+            owner.command("migrate --force").await.assert_successful();
+            Ok::<_, laravel::Error>((tenancy::testing::namespace().await?, tenant("acme").await?))
+        })
+        .await?;
+    let app = coordinated(path, &namespace);
+    app.scope(async || {
+        let mut child = std::process::Command::new(std::env::current_exe()?)
+            .args(["migration_worker", "--exact", "--ignored", "--nocapture"])
+            .env("TENANCY_COUNTER_BARRIER", path)
+            .env("TENANCY_TEST_NAMESPACE", &namespace)
+            .spawn()?;
+        tokio::time::timeout(std::time::Duration::from_secs(15), async {
+            while !path.join("entered").exists() {
+                assert!(child.try_wait().unwrap().is_none());
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await?;
+        let result = acme.migrate().await;
+        let held = acme.hold("export").await;
+        std::fs::write(path.join("release"), "")?;
+        assert!(child.wait()?.success());
+        assert!(result.unwrap_err().is::<tenancy::MigrationBusy>());
+        assert!(held.unwrap_err().is::<tenancy::MigrationBusy>());
+        assert_eq!(acme.migrate().await?, 0);
+        acme.run(async {
+            assert_eq!(laravel::db::table("settings").count().await?, 2);
+            assert_eq!(laravel::db::table("migrations").count().await?, 6);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+        let hold = acme.hold("export").await?;
+        std::fs::write(path.join("held"), "")?;
+        assert!(
+            std::process::Command::new(std::env::current_exe()?)
+                .args(["migration_worker", "--exact", "--ignored", "--nocapture"])
+                .env("TENANCY_COUNTER_BARRIER", path)
+                .env("TENANCY_TEST_NAMESPACE", namespace)
+                .status()?
+                .success()
+        );
+        hold.resume().await?;
+        assert!(acme.run(names()).await?.is_empty());
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn coordinated_work_accepts_a_pending_tenant_only_until_handout() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = common::create_from(common::configure_providing(
+        common::provider().coordinate_migrations(directory.path()),
+    ));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let pending = Tenant::create_pending().await?;
+        pending.create_database().await?;
+        assert_eq!(pending.migrate().await?, 0);
+        let name = tenancy::testing::storage_name(&pending).await?;
+        let lock = std::fs::File::open(directory.path().join(format!("{name}.lock")))?;
+        lock.try_lock()?;
+        assert!(Tenant::pull_pending().await?.is_none());
+        app.command("tenants:pending-clear --force")
+            .await
+            .assert_failed();
+        drop(lock);
+        let claimed = Tenant::pull_pending().await?.expect("a built tenant");
+        assert_eq!(claimed.id, pending.id);
+        claimed
+            .run(async { create!(Project { name: "kept" }).await })
+            .await?;
+        assert!(pending.migrate().await.is_err());
+        assert!(pending.drop_database().await.is_err());
+        assert_eq!(claimed.run(names()).await?, ["kept"]);
+        Ok(())
+    })
+    .await
+}

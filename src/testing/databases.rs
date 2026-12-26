@@ -27,6 +27,25 @@ pub(crate) fn prefix(configured: &str) -> String {
     )
 }
 
+/// The suffix allocated by the owning test. Only a live owner may lend its namespace.
+#[derive(Clone)]
+pub(crate) struct Shared(pub String);
+
+impl Shared {
+    pub(crate) fn prefix(&self, configured: &str) -> String {
+        let valid = self.0.split_once('_').is_some_and(|(pid, index)| {
+            pid.parse::<u32>()
+                .is_ok_and(|id| id > 0 && id.to_string() == pid && is_running(id))
+                && index.parse::<u32>().is_ok_and(|n| n.to_string() == index)
+        });
+        assert!(
+            valid,
+            "TENANCY_TEST_NAMESPACE needs a live test owner's namespace"
+        );
+        format!("{configured}{MARKER}{}_", self.0)
+    }
+}
+
 /// What a test calls the database that a tenant's column names `stored`, given the test's own
 /// `prefix` and the `configured` one it was made from.
 ///

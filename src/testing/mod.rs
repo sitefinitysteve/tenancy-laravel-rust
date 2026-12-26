@@ -20,9 +20,40 @@ use laravel::testing::TestRequest;
 
 use serde::Serialize;
 
-use crate::tenancy::central_domains;
+use crate::tenancy::subdomain_roots;
 use crate::tenant::Entry;
 use crate::{TenancyConfig, Tenantable};
+
+/// Returns the owner's namespace for a cooperating test worker's `TENANCY_TEST_NAMESPACE`.
+/// Keep the owner alive until all workers have stopped.
+pub async fn namespace() -> laravel::Result<String> {
+    let tenancy = crate::tenancy::Tenancy::resolve().await;
+    let configured = tenancy
+        .configured
+        .as_ref()
+        .ok_or_else(|| laravel::Error::msg("namespace needs a testing application"))?;
+    tenancy
+        .config
+        .database_prefix
+        .strip_prefix(configured)
+        .and_then(|suffix| suffix.strip_prefix("test_"))
+        .and_then(|suffix| suffix.strip_suffix('_'))
+        .map(str::to_owned)
+        .ok_or_else(|| laravel::Error::msg("missing test namespace"))
+}
+
+/// Resolves the database or schema name before creation, without connecting to it.
+/// Only available in the testing environment with separate databases or schemas.
+pub async fn storage_name(tenant: &impl Tenantable) -> laravel::Result<String> {
+    let tenancy = crate::tenancy::Tenancy::resolve().await;
+    let entry = Entry::of(tenant);
+    if !tenancy.testing || tenancy.isolation_of(&entry)? == crate::Isolation::Rows {
+        return Err(laravel::Error::msg(
+            "storage_name needs a testing application with tenant databases or schemas",
+        ));
+    }
+    tenancy.database(&entry)
+}
 
 /// Everything a tenant-aware test needs: Laravel's own testing prelude, and this module's helpers.
 pub mod prelude {
@@ -60,7 +91,7 @@ impl ForTenant for TestRequest {
             return self.header("host", domain);
         }
         let config = laravel::config();
-        let central = central_domains(config.section::<TenancyConfig>())
+        let central = subdomain_roots(config.section::<TenancyConfig>())
             .into_iter()
             .next()
             .unwrap_or_default();

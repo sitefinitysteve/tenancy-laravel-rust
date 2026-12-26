@@ -4,6 +4,10 @@ use std::str::FromStr;
 use laravel::config::{Env, Section};
 use laravel::time::ExactDuration;
 
+// A separate section preserves existing TenancyConfig struct literals.
+#[derive(Clone)]
+pub(crate) struct TenantRoots(pub Vec<String>);
+
 /// The package's settings, each read from the environment.
 ///
 /// An application may change them in `with_config`:
@@ -114,7 +118,7 @@ pub struct TenancyConfig {
     #[env("TENANCY_ORIGIN", default = false)]
     pub origin: bool,
 
-    /// The most tenants that keep a connection pool at once. Past it, the pool of the tenant that
+    /// Target number of registered tenant pools per process. Past it, the pool of the tenant that
     /// has gone unused longest, and that nothing is using, is closed, and opens again the next
     /// time that tenant is used. `0` sets no limit.
     #[env("TENANCY_MAX_OPEN_TENANTS", default = 20)]
@@ -122,8 +126,8 @@ pub struct TenancyConfig {
 
     /// How long work waits for room under `TENANCY_MAX_OPEN_TENANTS` when every open pool is in
     /// use, read from `TENANCY_OPEN_TENANT_WAIT` in seconds. Zero, the default, doesn't wait: a
-    /// new pool opens past the limit, and the limit holds again once the work is done. With a
-    /// wait, the limit holds under load too: work waits for a pool to be free, and fails with a
+    /// new pool opens past the target. Idle pools are evicted only when another pool needs
+    /// room. With a positive wait, ordinary work waits for a pool to be free, and fails with a
     /// `503` when the wait runs out. Work that already runs as a tenant never waits, so a
     /// tenant's work that runs as another tenant can't end up waiting for itself.
     #[env("TENANCY_OPEN_TENANT_WAIT", seconds, default = 0)]
@@ -131,7 +135,7 @@ pub struct TenancyConfig {
 
     /// Jobs that a tenant may dispatch and that run in the central context on purpose, by the
     /// name `#[job]` registers them under, so workers don't warn when they do. Laravel's own mail,
-    /// SMS, and Slack deliveries are listed out of the box: they send what was rendered when the tenant
+    /// SMS, Slack and broadcast deliveries are listed out of the box: they send what was rendered when the tenant
     /// queued them. The one thing they read while they run is an email's storage attachments, from
     /// the path given when it was queued, so build that path with `tenancy::storage::path`.
     /// `TENANCY_CENTRAL_JOBS`, split at its commas, adds to them. To take one off, change the
@@ -220,6 +224,7 @@ fn central_jobs() -> Vec<String> {
         "laravel.mail.deliver.v1",
         "laravel.sms.deliver.v1",
         "laravel.slack.deliver.v1",
+        "laravel.broadcast.deliver.v1",
     ]
     .map(str::to_owned)
     .to_vec()

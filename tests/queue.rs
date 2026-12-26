@@ -285,6 +285,9 @@ async fn a_worker_warns_about_a_tenants_job_that_ran_centrally() -> laravel::Res
         // is Laravel's mail delivery, which sends what was rendered when the tenant queued it.
         acme.run(async {
             common::Forgetful.dispatch().await?;
+            laravel::broadcast::private(tenancy::broadcast::channel("orders"))
+                .send("Updated", serde_json::json!({"tenant": tenancy::key()}))
+                .await?;
             RecordTenant.dispatch().await?;
             laravel::mail::to("someone@example.com")
                 .queue(
@@ -1716,4 +1719,50 @@ async fn a_worker_keeps_the_dispatching_language_and_unique_lock_per_tenant() ->
         Ok(())
     })
     .await
+}
+
+#[derive(Queueable)]
+struct OnlyTenant;
+
+#[job(tries = 3)]
+impl OnlyTenant {
+    fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
+        TenantAware.required().wait_for_maintenance()
+    }
+
+    async fn handle(self) -> laravel::Result<()> {
+        create!(Project {
+            name: tenancy::id().unwrap_or_default()
+        })
+        .await?;
+        Ok(())
+    }
+}
+
+#[laravel::test]
+async fn a_required_job_never_handles_central_work_and_the_next_job_keeps_its_tenant()
+-> laravel::Result<()> {
+    for connection in ["database", "sync"] {
+        let app = common::configure_with([("QUEUE_CONNECTION", connection)]);
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            let acme = tenant("acme").await?;
+            let _ = OnlyTenant.dispatch().await;
+            assert!(
+                tenancy::queue::require_tenant(async { Ok(()) })
+                    .await
+                    .is_err()
+            );
+            acme.run(async { OnlyTenant.dispatch().await }).await?;
+            if connection == "database" {
+                app.command("queue:work --stop-when-empty").await;
+                assert_eq!(laravel::db::table("failed_jobs").count().await?, 1);
+            }
+            assert!(names().await?.is_empty());
+            assert_eq!(acme.run(names()).await?, [acme.id.to_string()]);
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
+    Ok(())
 }

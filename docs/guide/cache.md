@@ -61,7 +61,7 @@ Names are stored so you can read them: acme's `report` is `acme_production_:tena
 `tenant-redis` needs the package's `redis` feature, which turns on Laravel's Redis support too:
 
 ```toml
-tenancy = { package = "tenancy-laravel-rust", version = "0.24", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.25", features = ["redis"] }
 ```
 
 It uses the value and lock connections of your `redis` cache store, so its entries go wherever your Redis cache settings send them. The application refuses to boot when `tenant-redis` is in use without the feature, without a `redis` cache store, or with a connection your Redis settings don't define.
@@ -373,3 +373,7 @@ On a store every tenant shares, those keys collide across tenants:
 On a shared store, use `CACHE_STORE=database` in `database` or `schema` isolation whenever tenants have their own `users` table, since it keeps these entries inside each tenant's own database.
 
 Note on `laravel::cache::memo()`: memoized reads last for the entire request, on both sides of tenant identification, on every store. Laravel Rust gives packages no way to clear the memos when the tenant is identified, so use `tenancy::cache::key` for every memoized key, as [Memoized values](#memoized-values) shows.
+
+## Comparing identities
+
+Compare the tenant primary key on your record with `tenancy::id()` inside tenant work. Check for `Some` first. Do not parse a cache prefix. The ID describes the binding and does not check liveness.

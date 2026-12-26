@@ -6,6 +6,8 @@ Provisioning is optional. Without it, you call [`create_database()`](/guide/tena
 
 It needs `database` or `schema` [isolation](/guide/isolation-modes). It isn't available with `rows` isolation or with [pending tenants](/guide/tenants#pending-tenants) yet.
 
+Ordinary work reads the tenant and its provisioning together from the central writer. A missing provisioning still closes the tenant. Inside a central transaction the two reads keep their shared locks. Setup work keeps its own permit checks. Models with a column starting with `tenancy_p_` use separate reads to avoid a name collision.
+
 ## Setting it up
 
 Write a recipe: the steps a new tenant needs once its database is built and migrated.
@@ -281,3 +283,9 @@ assert!(tenant.provisioning().await?.is_some_and(|provisioning| provisioning.is_
 ```
 
 `provision()` works the same with [`TENANCY_STRICT`](/guide/central) on, where test code has to say it runs centrally, as above.
+
+## Reading progress
+
+From central work, `provisioning.completed_steps().await?` reads the recorded run on demand. It returns the completed recipe step names in order, without internal steps or payloads. `Some(vec![])` means none completed. `None` means history is unavailable or purged. Reading status alone does not load this list.
+
+A [hold](/guide/tenants#holding-a-tenant-for-export) requires a ready tenant. It leaves the recipe history intact and blocks new provisioning. Resume the hold before running ordinary work again.

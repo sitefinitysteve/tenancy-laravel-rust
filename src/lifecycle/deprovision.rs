@@ -43,6 +43,8 @@ const KNOWN: i64 = OWNED | DROPPED | GONE;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Status {
+    /// Administratively closed. Only the hold handle can resume or finalize it.
+    Held,
     /// Claimed: the tenant is closed, and its cleanup hasn't started.
     Pending,
     /// A worker holds it now.
@@ -56,6 +58,7 @@ pub enum Status {
 impl Status {
     const fn as_str(self) -> &'static str {
         match self {
+            Self::Held => "held",
             Self::Pending => "pending",
             Self::Running => "running",
             Self::Failed => "failed",
@@ -65,6 +68,7 @@ impl Status {
 
     fn parse(status: &str) -> Option<Self> {
         match status {
+            "held" => Some(Self::Held),
             "pending" => Some(Self::Pending),
             "running" => Some(Self::Running),
             "failed" => Some(Self::Failed),
@@ -196,6 +200,161 @@ impl Deprovisioning {
             }
             Ran::Busy | Ran::AlreadyComplete => Ok(false),
         }
+    }
+}
+
+/// A durable administrative hold. Dropping the handle leaves the tenant closed.
+#[derive(Debug)]
+#[must_use]
+pub struct Hold(Record);
+
+fn require_coordination(tenancy: &Tenancy) -> Result<()> {
+    refuse_unless_central("hold")?;
+    refuse_in_central_transaction("hold")?;
+    if !turned_on(tenancy) || tenancy.migration_locks.is_none() {
+        return Err(laravel::Error::msg(
+            "holds require deprovisioning and coordinate_migrations on every process",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) async fn hold(tenant: Entry, reason: &str) -> Result<Hold> {
+    let tenancy = Tenancy::resolve().await;
+    require_coordination(&tenancy)?;
+    if !valid_reason(reason) {
+        return Err(laravel::Error::msg(
+            "use a short lowercase hold code with letters, digits and hyphens",
+        ));
+    }
+    super::require_now(&tenancy, super::Needs::of(&tenancy)).await?;
+    let _guard = tenancy.coordinate(&tenant, false).await?;
+    if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
+        return Err(laravel::Error::msg("only a ready tenant can be held"));
+    }
+    let Claimed::Operation(operation) =
+        claim_with(&tenancy, &tenant, Intent::Retain, None, Some(reason)).await?
+    else {
+        return Err(laravel::Error::msg(
+            "the tenant changed before it could be held",
+        ));
+    };
+    if operation.status() != Status::Held || !operation.is_of(&tenant) {
+        return Err(laravel::Error::msg("a teardown has already started"));
+    }
+    subject(&tenancy, &operation.record).await?;
+    Ok(Hold(operation.record))
+}
+
+pub(crate) fn valid_reason(code: &str) -> bool {
+    (1..=32).contains(&code.len())
+        && code
+            .bytes()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == b'-')
+}
+
+impl Hold {
+    // Verify the exact operation again under the migration lock. A handle issued before a
+    // resume must never act on a later hold, even for the same tenant.
+    async fn acquire(&self, tenancy: &Tenancy) -> Result<(Entry, crate::database::MigrationLock)> {
+        require_coordination(tenancy)?;
+        let tenant = subject(tenancy, &self.0).await?;
+        let guard = tenancy
+            .coordinate(&tenant, false)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing migration lock"))?;
+        let current = read_by_id(&self.0.id)
+            .await?
+            .filter(|record| {
+                record.status == Status::Held
+                    && record.stage == Stage::Drain
+                    && record.progress == 0
+                    && record.tenant_id == self.0.tenant_id
+                    && record.location == self.0.location
+                    && record.intent == Intent::Retain
+            })
+            .ok_or_else(|| laravel::Error::msg("the hold is no longer current"))?;
+        let tenant = subject(tenancy, &current).await?;
+        Ok((tenant, guard))
+    }
+
+    pub(crate) async fn verify(&self, tenancy: &Tenancy, tenant: &Entry) -> Result<()> {
+        let current = read_by_id(&self.0.id)
+            .await?
+            .filter(|record| record.status == Status::Held && record.tenant_id == self.0.tenant_id)
+            .ok_or_else(|| laravel::Error::msg("the export hold is no longer current"))?;
+        if !tenant.same_target(&subject(tenancy, &current).await?) {
+            return Err(laravel::Error::msg("the held tenant changed"));
+        }
+        Ok(())
+    }
+
+    /// Drains this process's existing pools and runs an export under the hold.
+    /// Finish all export work before returning. Other processes must drain separately.
+    pub async fn export<T, F: Future<Output = Result<T>>>(
+        &self,
+        work: impl FnOnce() -> F,
+    ) -> Result<T> {
+        let tenancy = Tenancy::resolve().await;
+        let (tenant, _guard) = self.acquire(&tenancy).await?;
+        tenancy.release_all(&tenant).await?;
+        let tenant = subject(&tenancy, &self.0).await?;
+        tenancy.confirm(&tenant, &self.0.target, None).await?;
+        let bound = tenancy.bound_for_export(&tenant, self).await?;
+        // Pool acquisition may wait. Recheck the operation and the tenant after the wait.
+        self.verify(&tenancy, &tenant).await?;
+        scope::enter(bound, async move { work().await }).await
+    }
+
+    /// Reopens this tenant only if its original storage is still present and owned.
+    pub async fn resume(self) -> Result<()> {
+        self.transition(false).await
+    }
+
+    /// Permanently closes the tenant and takes up the normal resumable teardown.
+    pub async fn finalize(self) -> Result<Deprovisioning> {
+        self.transition(true).await?;
+        let tenancy = Tenancy::resolve().await;
+        if let Ran::Completed(after) = Box::pin(run(&tenancy, &self.0.id)).await? {
+            after.into_result()?;
+        }
+        let record = read_by_id(&self.0.id)
+            .await?
+            .ok_or_else(|| laravel::Error::msg("missing teardown"))?;
+        Ok(Deprovisioning { record })
+    }
+
+    async fn transition(&self, finalize: bool) -> Result<()> {
+        let tenancy = Tenancy::resolve().await;
+        let (tenant, _guard) = self.acquire(&tenancy).await?;
+        if !finalize {
+            if !tenancy.target_exists(&tenant).await?
+                || !crate::provisioning::is_ready(&tenancy, &tenant).await?
+            {
+                return Err(laravel::Error::msg("the held tenant has no ready storage"));
+            }
+            tenancy.confirm(&tenant, &self.0.target, None).await?;
+        }
+        scope::central(async {
+            db::transaction(async |_| {
+                let found = (tenancy.catalog.locked_by_id)(tenant.id.clone()).await?
+                    .filter(|found| tenant.same_target(found) && !found.pending)
+                    .ok_or_else(|| laravel::Error::msg("the held tenant changed"))?;
+                let operation = db::table(DEPROVISIONS)
+                    .filter(col("id").eq(self.0.id.as_str()))
+                    .filter(col("status").eq(Status::Held.as_str()));
+                let changed = if finalize {
+                    (tenancy.catalog.teardown.clear_closing)(found).await?;
+                    operation.update(values! { status: Status::Pending.as_str(), failure: None::<String>, updated_at: database_now().await? }).await?
+                } else { operation.delete().await? };
+                if changed != 1 {
+                    return Err(laravel::Error::msg("the hold is no longer current"));
+                }
+                Ok(())
+            }).await
+        }).await?;
+        tenancy.forget_lookups_of(&tenant.id);
+        Ok(())
     }
 }
 
@@ -652,6 +811,16 @@ pub(crate) async fn claim(
     intent: Intent,
     due: Option<(Timestamp, Timestamp)>,
 ) -> Result<Claimed> {
+    claim_with(tenancy, tenant, intent, due, None).await
+}
+
+async fn claim_with(
+    tenancy: &Tenancy,
+    tenant: &Entry,
+    intent: Intent,
+    due: Option<(Timestamp, Timestamp)>,
+    reason: Option<&str>,
+) -> Result<Claimed> {
     if let Some(record) = read_for(tenancy, &tenant.id, Lock::Shared).await?
         && scope::same_id(&record.tenant_id, &tenant.id, tenant.ulid)
     {
@@ -730,16 +899,16 @@ pub(crate) async fn claim(
                         intent: intent.as_str(),
                         due_at: due.map(|(at, _)| at.as_second()),
                         stage: Stage::Drain.as_str(),
-                        status: Status::Pending.as_str(),
+                        status: if reason.is_some() { Status::Held } else { Status::Pending }.as_str(),
                         lease_token: None::<String>,
                         lease_until: None::<i64>,
-                        failure: None::<String>,
+                        failure: reason,
                         created_at: now,
                         updated_at: now,
                     })
                     .await?;
                 // A retired tenant never closes later: its row is kept.
-                if intent == Intent::Retain {
+                if intent == Intent::Retain && reason.is_none() {
                     (teardown.clear_closing)(found.clone()).await?;
                 }
                 let record = first(
@@ -997,7 +1166,7 @@ async fn take(tenancy: &Tenancy, id: &str) -> Result<Option<Held>> {
     let eligible = match record.status {
         Status::Pending | Status::Failed => true,
         Status::Running => record.lease_until.is_none_or(|until| until <= now),
-        Status::Completed => false,
+        Status::Completed | Status::Held => false,
     };
     if !eligible {
         return Ok(None);
@@ -1096,6 +1265,7 @@ async fn carry(tenancy: &Tenancy, held: &mut Held) -> Result<After> {
     // No new work starts as the tenant in this process, and the work already under way finishes
     // first, on every attempt: a retry may run in a process that still has the tenant's pools.
     // `release_all` disconnects the tenant itself, once it has the pools to wait on.
+    let guard = tenancy.coordinate(&tenant, false).await?;
     let _mark = tenancy.mark_dropping(&tenant.key);
     tenancy.release_all(&tenant).await?;
     // Read again after the wait, which may have been long: a tenant deleted or changed meanwhile
@@ -1105,7 +1275,7 @@ async fn carry(tenancy: &Tenancy, held: &mut Held) -> Result<After> {
         held.advance(tenancy, Stage::Drop, 0).await?;
     }
     if held.record.stage == Stage::Drop {
-        after.dropped = Box::pin(drop_target(tenancy, held, &tenant)).await?;
+        after.dropped = Box::pin(drop_target(tenancy, held, &tenant, guard)).await?;
     }
     if held.record.stage == Stage::Finalize {
         // Everything the teardown removes, not only the database: an account or file restored
@@ -1132,6 +1302,7 @@ async fn drop_target(
     tenancy: &Tenancy,
     held: &mut Held,
     tenant: &Entry,
+    guard: Option<crate::database::MigrationLock>,
 ) -> Result<Option<laravel::Error>> {
     let database = &held.record.target;
     if tenancy.target_exists(tenant).await? {
@@ -1164,6 +1335,7 @@ async fn drop_target(
             )));
         }
         held.advance(tenancy, Stage::Finalize, DROPPED).await?;
+        drop(guard);
         // Announced once, by the worker that dropped it, outside every lock.
         let announced = match subject {
             Some(subject) => {
@@ -1383,6 +1555,11 @@ pub(crate) async fn deprovision(tenant: Entry) -> Result<Deprovisioning> {
             )));
         }
     };
+    if operation.status() == Status::Held {
+        return Err(laravel::Error::msg(
+            "finalize the hold before tearing down this tenant",
+        ));
+    }
     if !operation.is_complete()
         && let Ran::Completed(after) = Box::pin(run(&tenancy, operation.id())).await?
     {
@@ -1411,6 +1588,7 @@ pub(crate) async fn deprovisioning(tenant: Entry) -> Result<Option<Deprovisionin
 pub(crate) async fn resumable(after: Option<&str>) -> Result<Vec<Resumable>> {
     let now = database_now().await?;
     let mut query = db::table(DEPROVISIONS)
+        .filter(col("status").ne(Status::Held.as_str()))
         .filter(col("status").ne(Status::Completed.as_str()))
         .filter(db::any([
             col("status").ne(Status::Running.as_str()),
@@ -1478,7 +1656,7 @@ pub(crate) async fn unfinished()
             Status::Running => record.lease_until.is_none_or(|until| until <= now),
             Status::Pending => now.saturating_sub(updated) > 3600,
             Status::Failed => true,
-            Status::Completed => false,
+            Status::Completed | Status::Held => false,
         };
         found.push((
             record.id,

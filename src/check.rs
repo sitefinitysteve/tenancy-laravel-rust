@@ -125,6 +125,18 @@ impl Tenancy {
             match crate::lifecycle::unfinished().await {
                 Ok(unfinished) => {
                     for (id, key, status, stage, failure, stalled) in unfinished {
+                        if status == crate::lifecycle::Status::Held {
+                            let code = failure
+                                .as_deref()
+                                .filter(|code| crate::lifecycle::valid_reason(code))
+                                .unwrap_or("held");
+                            findings.push(Finding::warn(
+                                "held",
+                                Some(&key),
+                                format!("administrative hold ({code})"),
+                            ));
+                            continue;
+                        }
                         if !stalled {
                             continue;
                         }

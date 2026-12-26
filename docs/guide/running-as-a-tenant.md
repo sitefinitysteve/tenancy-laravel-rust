@@ -87,3 +87,13 @@ With [strict mode](/guide/central#strict-mode) on, the first form fails instead,
 :::
 
 Loaded model instances also remember which connection they came from. If you load a `Project` under one tenant and update it inside another tenant's `run` block, it saves back to the original tenant's database.
+
+## Identity and deferred work
+
+The joined provisioning check does not cache a model in your scope. `Tenant::current()` keeps its existing lookup and eager loading behavior. Use `tenancy::id()` when all you need is the bound primary key.
+
+`tenancy::id()` returns the bound primary key as `Option<String>`, alongside `tenancy::key()`. Both are absent centrally. Neither reads the database or proves the tenant still exists.
+
+A transaction can select its connection when constructed. Pass `tenant.try_run(tenancy::defer(|| db::transaction(async |tx| save(tx).await))).await??` so the factory runs inside the binding. If entry fails the factory never runs.
+
+For an optional source review, run `python3 scripts/check-tenant-scope src/*.rs` from a checkout of the package, passing paths to your own files. It flags common eager calls and raw task spawns. It scans text, so comments can match and aliases can hide calls. It does not enforce isolation. Run `python3 scripts/check-tenant-scope --self-test` to check the examples.

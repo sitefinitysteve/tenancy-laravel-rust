@@ -2224,3 +2224,46 @@ async fn teardowns_of_several_tenants_claimed_at_once_all_finish(
 
     Ok(())
 }
+
+#[laravel::test]
+async fn a_hold_closes_warm_work_until_resumed_or_explicitly_finalized() -> laravel::Result<()> {
+    let directory = tempfile::tempdir()?;
+    let app = common::create_from(common::configure_providing(
+        common::provider().coordinate_migrations(directory.path()),
+    ));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Private" }).await })
+            .await?;
+        let hold = acme.hold("export").await?;
+        let again = acme.hold("export").await?;
+        app.command("tenants:check --require-migrated --json")
+            .await
+            .assert_output_contains("held");
+        assert!(acme.try_run(names()).await.is_err());
+        app.get("/whoami")
+            .for_tenant(&acme)
+            .await
+            .assert_not_found();
+        assert!(acme.create_database().await.is_err());
+        assert!(acme.drop_database().await.is_err());
+        assert!(acme.migrate().await.is_err());
+        app.command("tenants:prune").await.assert_successful();
+        assert_eq!(hold.export(names).await?, ["Private"]);
+        assert!(globex.run(names()).await?.is_empty());
+        hold.resume().await?;
+        assert!(again.finalize().await.is_err());
+        assert_eq!(acme.run(names()).await?, ["Private"]);
+        let hold = acme.hold("retire").await?;
+        let stale = acme.hold("retire").await?;
+        assert!(hold.finalize().await?.is_complete());
+        assert!(stale.resume().await.is_err());
+        assert!(acme.try_run(names()).await.is_err());
+        assert!(acme.create_database().await.is_err());
+        assert!(names().await?.is_empty());
+        Ok(())
+    })
+    .await
+}

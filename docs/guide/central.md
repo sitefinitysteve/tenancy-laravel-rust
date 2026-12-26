@@ -105,3 +105,7 @@ rate_limit::attempt(&key, Limit::per_minute(5)).await??;
 auth.attempt(&login.email, &login.password).await?;
 rate_limit::clear(&key).await?;
 ```
+
+## Constructing work centrally
+
+Use `tenancy::central(tenancy::defer(|| db::transaction(async |tx| save(tx).await))).await?` when constructing the transaction selects its connection.

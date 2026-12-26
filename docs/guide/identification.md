@@ -98,6 +98,8 @@ TENANCY_LOOKUP_CACHE=30
 
 Each server process caches the tenants it sees, so changes to a tenant (such as putting it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it) can take up to that many seconds to reach every process. Queued jobs always load their tenant fresh from the database. (`TENANCY_CACHE_SECONDS`, its name before 0.11, is still read as a fallback.)
 
+With provisioning enabled, a cached lookup still goes through [admission](/guide/provisioning). The writer reads the current tenant and its provisioning together on an ordinary request. Identification and checks after a wait can still issue separate queries.
+
 ## Custom error pages
 
 Identification failures return typed errors that derive Laravel's `Status`:
@@ -248,3 +250,35 @@ route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).grou
 When a user changes their password, Laravel ends their other sessions, by user ID. With path identification and the `database` session driver, every tenant's sessions share your central `sessions` table, so a password change at `/acme` also ends the sessions of user `1` at `/globex`. It signs those users out, and reveals nothing. Laravel doesn't let a package scope that yet.
 
 Scoped sessions are also rejected on any route whose `{tenant}` parameter does not match the session's tenant, and on any route behind `RequireCentral`. Make sure your central routes use `RequireCentral` when scoping sessions this way: otherwise, a central route that happens to have a `{tenant}` parameter (such as `route.resource("tenants", ..)`) would accept a session belonging to that tenant.
+
+## Choosing tenant subdomains
+
+With `TENANCY_CENTRAL_DOMAINS=example.com,admin.example.com,shops.example.com`, set `TENANCY_SUBDOMAIN_ROOTS=shops.example.com` to accept `acme.shops.example.com` without also issuing subdomains under the other hosts. List central hosts without ports, canonical first. Exact central hosts still win and custom domains still use your lookup. Leave the setting unset to use every central host.
+
+## Flashing after logout
+
+On a web route, call this after either logout method succeeds and before flashing anything.
+
+```rust
+auth.logout_current_device().await?;
+tenancy::http::reset_session()?;
+session.flash("status", "Signed out");
+```
+
+The reset invalidates the session again and stamps only the verified request owner. It works on tenant hosts, centrally and under paths using `ScopeSessions`. A nested run for another tenant cannot reset the request's session.
+
+## Returning a result from a central callback
+
+When your callback runs on a central host, its session cannot stand in for the browser's tenant session. To pass back a small result, add a central migration.
+
+```rust
+pub async fn migrate(tx: &mut laravel::db::Transaction<'_>) -> laravel::Result<()> {
+    tenancy::handoff::migrate(tx).await
+}
+```
+
+1. On a scoped tenant web route, call `let reference = tenancy::handoff::begin(&session, "connect").await?;`. Keep this opaque value in your provider state. A new start for the same purpose replaces the browser marker.
+2. In a central callback, validate the provider state and response first. Call `tenancy::handoff::complete(&reference, "connect", result).await?`. Only the first completion succeeds. Send the browser to a tenant route you chose from trusted data.
+3. In that tenant's original session, call `tenancy::handoff::take::<MyResult>(&session, &reference, "connect").await?`. Only the request that deletes the completed row gets the value. Decide separately whether the result permits a login.
+
+Use a fixed purpose per result type. Work outside central transactions. The encrypted result expires five minutes after the start. The next start cleans expired rows. A wrong browser, changed session ID, tenant or purpose cannot claim the row. A claim stays spent if decoding fails or the request stops after deletion. Start again if delivery is uncertain. Keep references, state and payloads out of logs.

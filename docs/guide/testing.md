@@ -118,3 +118,7 @@ If you test [user impersonation](/guide/impersonation), tokens expire by Laravel
 ## Keeping a large suite fast
 
 Every tenant created in a test provisions a database or schema and runs your tenant migrations. In large test suites, that overhead adds up. Only create tenants in tests that actually need them, and reuse a single tenant across multiple assertions inside a test when you can.
+
+## Sharing a disposable test database
+
+Before creation, `tenancy::testing::storage_name(&tenant).await?` resolves the effective database or schema without connecting to it. For a cooperating worker, pass the owner's `tenancy::testing::namespace().await?` as `TENANCY_TEST_NAMESPACE` only to that child. Use the same central database, configured prefix, mode and test environment. The namespace is local to one machine. The owner must outlive every worker, including cancelled ones. A later run can sweep storage after the owner exits. Give the test its own cache prefix and queue names separately. Never set this variable for your whole test suite.

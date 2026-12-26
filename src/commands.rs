@@ -370,8 +370,7 @@ pub async fn fresh(
             if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
                 return Ok(NOT_READY.to_owned());
             }
-            tenancy.drop_database(&tenant).await?;
-            let ran = tenancy.build(&tenant).await?;
+            let ran = tenancy.fresh(&tenant).await?;
             // The rebuilt database lost the tenant's synced copies, which its attachments still
             // say it has.
             if !tenancy.synced.is_empty() {
@@ -632,12 +631,22 @@ pub async fn pending_create(
                 // may have failed after the database was built, and a sign-up may have been given
                 // the tenant since. That customer's tenant is never deleted under them, and nor is
                 // a tenant given its key since.
+                let guard = match tenancy.coordinate(&tenant, false).await {
+                    Ok(guard) => guard,
+                    Err(busy) => {
+                        outcomes.push((
+                            tenant.key,
+                            Err(error.context(format!("cleanup deferred: {busy}"))),
+                        ));
+                        continue;
+                    }
+                };
                 match (pool.remove)(tenant.clone()).await {
                     Ok(Removal::Removed(deleted)) => {
                         // Quietly: no listener was told the database was ready. The row went
                         // first, as the claimed tenant is no longer pending. Dropped even when a
                         // listener of the deletion failed, since the row is gone either way.
-                        let error = match tenancy.drop_database_then(&tenant, None).await {
+                        let error = match tenancy.drop_database_then(&tenant, None, guard).await {
                             Ok(_) => error.context("the tenant couldn't be built, so it was removed"),
                             Err(dropped) => error.context(format!(
                                 "the tenant couldn't be built, so it was deleted, but its database \
@@ -707,6 +716,8 @@ pub async fn pending_clear(
             // key since is left alone. The row goes before the database: claimed, the tenant is
             // no longer pending, and would take requests for as long as its row outlived its
             // database.
+            // Take the target lock before removing the row so a busy drop leaves it discoverable.
+            let guard = if valid { tenancy.coordinate(&tenant, false).await? } else { None };
             let Removal::Removed(deleted) = (pool.remove)(tenant.clone()).await? else {
                 return Ok("claimed or changed since, so kept.".to_owned());
             };
@@ -714,7 +725,7 @@ pub async fn pending_clear(
             // failed: nothing would find the database again to drop it later.
             if valid {
                 tenancy
-                    .drop_database_then(&tenant, subject)
+                    .drop_database_then(&tenant, subject, guard)
                     .await
                     .map_err(|error| {
                         error.context(format!(
@@ -838,6 +849,9 @@ pub async fn prune(
                 .await?
                 {
                     crate::lifecycle::Claimed::Operation(operation) => {
+                        if operation.status() == crate::lifecycle::Status::Held {
+                            return Ok(None);
+                        }
                         if !seen.insert(operation.id().to_owned()) {
                             return Ok(None);
                         }

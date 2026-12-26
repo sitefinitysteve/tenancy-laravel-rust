@@ -195,3 +195,9 @@ Global middleware you `prepend` runs around identification instead: both before 
 The full suite runs on SQLite, PostgreSQL, and MySQL, including a test that starts a real queue worker and verifies that both a tenant job and its `failed` hook execute against the right tenant database.
 
 [The tests behind each guarantee](/guide/proof) links every guarantee to the tests that prove it, and says how to run them yourself.
+
+## Explicit scope helpers
+
+`tenancy::id()` follows the same binding as `key()`. `tenancy::defer` constructs work when polled inside that binding. Required jobs refuse missing tenant context. A session reset uses the web request's verified identity, never a caller-supplied key. Migration locks coordinate participating processes on one host only.
+
+A hold blocks ordinary entry through the lifecycle gate. Its export is explicit and checks storage ownership before entry. Drain workers on other hosts separately. A browser handoff binds a five-minute reference to the original session, purpose, tenant key and tenant primary key. Only a successful delete returns the encrypted result to the decoder.

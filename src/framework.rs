@@ -163,6 +163,15 @@ pub(crate) async fn find<M: laravel::model::Model>(key: M::Key) -> Result<Option
         .await
 }
 
+/// Hydrates a tenant from a joined writer row with the connection a model query records.
+pub(crate) fn tenant_from_row<M: laravel::model::Model>(row: &laravel::db::Row) -> Result<M> {
+    let mut model = M::from_row(row)?;
+    if let Some(connection) = M::META.connection {
+        model.__read_from(&std::sync::Arc::from(connection));
+    }
+    Ok(model)
+}
+
 /// Finds the `M` whose primary key is `key`, read from the writer: a replica that's behind could
 /// still be missing a row that was only just saved, or have one that was just deleted.
 pub(crate) async fn find_fresh<M: laravel::model::Model>(key: M::Key) -> Result<Option<M>> {

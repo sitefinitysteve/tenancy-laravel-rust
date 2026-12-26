@@ -2,6 +2,18 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.25 from 0.24
+
+Update `tenancy-laravel-rust` to `0.25` with your existing features. Laravel Rust `0.5` is still supported. You can keep your current isolation mode. No migration is required for a default upgrade.
+
+Workers no longer warn about Laravel's prepared broadcast delivery. Restart workers to pick up the default. Remove `laravel.broadcast.deliver.v1` from `central_jobs` to restore the warning. Pool eviction and wait defaults are unchanged.
+
+With provisioning enabled, ordinary admission now joins the tenant and its provisioning on the writer. Update SQL listeners that count these reads separately. No migration is needed. For multi-process tests, pass `TENANCY_TEST_NAMESPACE` only to the owner's test workers and stop them before the owner exits.
+
+Holds use the existing lifecycle tables and a new `held` status. First install the lifecycle migration if needed, then enable deprovisioning and coordination everywhere. Older workers cannot read this status. Do not start holds during a mixed rollout. Resolve every hold and stop workers before rolling back. A finalized hold is permanent.
+
+Browser handoffs require the optional [central migration](/guide/identification#returning-a-result-from-a-central-callback) before the first start. To roll back, stop new starts, allow five minutes for outstanding returns and remove the routes before dropping `tenant_browser_handoffs`. Leave new options unset for existing routing and migration behavior. Deploy [coordination](/guide/migrations#coordinating-processes-on-one-machine) to every web, worker and CLI process before relying on it. Coordinated operations refuse central transactions and fresh defers the drop event until the rebuild attempt finishes. Keep external exclusion during mixed versions and restore it before rollback. Restart all workers when changing settings. Roll out subdomain roots together so workers and web processes agree on generated URLs.
+
 ## To 0.24 from 0.23
 
 Update `tenancy-laravel-rust` to `0.24` with your existing features. Laravel Rust `0.5` is still supported. You can keep your current isolation mode without changing your model or running a migration.

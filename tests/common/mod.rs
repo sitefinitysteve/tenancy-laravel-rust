@@ -712,7 +712,46 @@ pub fn configure_providing<T: Tenantable>(
         })
 }
 
+async fn logout_for_test(auth: Auth<User>, session: Session) -> laravel::Result<String> {
+    if session.get::<String>("secret").is_some() {
+        auth.logout().await?;
+    } else {
+        auth.logout_current_device().await?;
+    }
+    tenancy::http::reset_session()?;
+    session.flash("status", "gone");
+    Ok("done".into())
+}
+
+async fn flashed(session: Session) -> String {
+    session.get::<String>("status").unwrap_or_default()
+}
+
+pub async fn signed_on_host() -> String {
+    tenancy::key().unwrap_or_default()
+}
+
 fn routes(route: &mut Router) {
+    route.get("/handoff/start", async |session: Session| {
+        tenancy::handoff::begin(&session, "test").await
+    });
+    route.get(
+        "/handoff/return/{reference}",
+        async |Params(reference): Params<String>, session: Session| -> laravel::Result<String> {
+            Ok(
+                tenancy::handoff::take::<String>(&session, &reference, "test")
+                    .await?
+                    .unwrap_or_default(),
+            )
+        },
+    );
+    route.domain("{shop}.example.com").group(|route| {
+        route
+            .get("/worker-link", signed_on_host)
+            .middleware(laravel::http::middleware::ValidateSignature);
+    });
+    route.get("/logout-test", logout_for_test);
+    route.get("/flashed", flashed);
     route.get("/whoami", whoami);
     // A route for central and tenants alike, behind a signature.
     route
@@ -862,6 +901,25 @@ fn routes(route: &mut Router) {
                 Ok(format!("{} by {by:?}", impersonation.redirect_url()))
             },
         );
+        route.get(
+            "/custom-visit/{token}",
+            async |Params(token): Params<String>, auth: Auth<User>, session: Session| {
+                tenancy::impersonation::redeem(&token)
+                    .await?
+                    .fresh_session()
+                    .complete(auth, session, |user| user.name != "Archived")
+                    .await
+            },
+        );
+        route.get(
+            "/finish-visit",
+            async |auth: Auth<User>, session: Session| -> laravel::Result<String> {
+                Ok(format!(
+                    "{:?}",
+                    tenancy::impersonation::finish::<i64, _>(&session, &auth).await?
+                ))
+            },
+        );
         route.get("/sign-in/{token}", tenancy::impersonation::sign_in::<User>);
         route.get(
             "/impersonator",
@@ -920,6 +978,8 @@ fn routes(route: &mut Router) {
         .prefix("/scoped/{tenant}")
         .middleware((IdentifyTenantByPath, ScopeSessions))
         .group(|route| {
+            route.get("/logout-test", logout_for_test);
+            route.get("/flashed", flashed);
             route.get("/remember", async |session: Session| {
                 session.put("secret", tenancy::key().unwrap_or_default());
 

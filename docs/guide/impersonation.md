@@ -149,3 +149,22 @@ Until you do, tokens that name nobody keep working, and naming an impersonator r
 The table keeps only a SHA-256 hash of each token, so reading it signs nobody in. A token only sends its bearer to a path on the tenant's domain: making one with a full URL, or a path such as `//elsewhere.com`, is an error.
 
 Tokens are single-use, expire after `TENANCY_IMPERSONATION_LIFETIME` seconds (default `60`), and follow Laravel's clock (`laravel::now()`), so `app.travel(..)` expires them in tests. Each token records the tenant's primary key (`tenant_id`) as well as its key, so a token made for a deleted tenant is refused at a newer tenant given the same key. Any expired, invalid, reused, or mismatched token returns `403`, and attempting to redeem a token on the wrong tenant consumes it immediately.
+
+## Logging out
+
+After `auth.logout().await?` or `auth.logout_current_device().await?`, call `tenancy::http::reset_session()?` before flashing a redirect status. Never copy the old login or impersonator into the new session.
+
+## Checking eligibility before login
+
+Use the guard and session from the same scoped web request. Check eligibility on the user loaded from the redeemed tenant.
+
+```rust
+let visit = tenancy::impersonation::redeem(&token).await?;
+visit.fresh_session().complete(auth, session, |user| user.active).await
+```
+
+A refusal spends the token and leaves the old login alone. Omit `fresh_session()` to keep existing session data as the stock route does. Successful completion uses the same marker, event, redirect and headers. A fresh session clears old confirmation data before login, so a login error after that point leaves the previous session cleared.
+
+Call `tenancy::impersonation::finish::<i64, _>(&session, &auth).await?` to sign out a marked visit on this device and return the impersonator ID for your audit. Without a matching marker it returns `None` and leaves the login alone. Closing a browser does not call this function or emit an end event.
+
+If you have a provider result and still need to choose a local user, use a [browser handoff](/guide/identification#returning-a-result-from-a-central-callback). It never signs anyone in.

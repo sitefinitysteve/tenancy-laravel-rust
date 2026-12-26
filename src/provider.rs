@@ -41,6 +41,7 @@ use crate::testing::databases;
 /// ```
 pub struct TenancyServiceProvider<T> {
     migrations: Migrations,
+    migration_locks: Option<std::path::PathBuf>,
     synced: Vec<Resource>,
     tenant_commands: Vec<TenantCommand>,
     settings: bool,
@@ -54,6 +55,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     pub fn new() -> Self {
         Self {
             migrations: Migrations::default(),
+            migration_locks: None,
             synced: Vec::new(),
             tenant_commands: Vec::new(),
             settings: false,
@@ -70,6 +72,15 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     #[must_use]
     pub fn migrations(mut self, migrations: Migrations) -> Self {
         self.migrations = migrations;
+        self
+    }
+
+    /// Coordinates tenant migrations and drops across processes on one machine.
+    /// Give every process the same private, persistent, absolute directory on local disk.
+    /// A busy target returns [`crate::MigrationBusy`] immediately.
+    #[must_use]
+    pub fn coordinate_migrations(mut self, directory: impl Into<std::path::PathBuf>) -> Self {
+        self.migration_locks = Some(directory.into());
         self
     }
 
@@ -247,6 +258,19 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
     fn config(&self, config: &mut Config, env: &Env) {
         config.discover(env!("CARGO_CRATE_NAME"), env);
 
+        if let Some(roots) = env.get::<String>("TENANCY_SUBDOMAIN_ROOTS") {
+            config.set(crate::config::TenantRoots(
+                roots
+                    .split(',')
+                    .map(|root| root.trim().trim_end_matches('.').to_ascii_lowercase())
+                    .collect(),
+            ));
+        }
+
+        if let Some(namespace) = env.get::<String>("TENANCY_TEST_NAMESPACE") {
+            config.set(databases::Shared(namespace));
+        }
+
         // Workers look for jobs in the central database, so that's where a tenant's jobs wait,
         // along with its failed jobs, its batches, and its workflow runs. Without this, each would
         // follow the tenant's connection, and be stored where no worker looks.
@@ -291,7 +315,13 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
         let configured = config.section::<TenancyConfig>().database_prefix.clone();
         let mut settings = config.section::<TenancyConfig>().clone();
         let testing = config.app.env == Environment::Testing;
-        if testing {
+        if let Some(shared) = config.get::<databases::Shared>() {
+            assert!(
+                testing,
+                "TENANCY_TEST_NAMESPACE is only available in testing"
+            );
+            settings.database_prefix = shared.prefix(&settings.database_prefix);
+        } else if testing {
             // Each test's tenants get databases of their own, which later test runs clean up.
             settings.database_prefix = databases::prefix(&settings.database_prefix);
         }
@@ -482,6 +512,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             tenancy.synced.clone_from(&self.synced);
             tenancy.tenant_commands.clone_from(&self.tenant_commands);
             tenancy.settings = self.settings;
+            tenancy.migration_locks.clone_from(&self.migration_locks);
             tenancy.provisioning = self.provisioning;
             app.instance(tenancy);
         }
@@ -505,6 +536,28 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             .migrations
             .validate()
             .map_err(|error| laravel::Error::msg(format!("tenant {error}")))?;
+        if let Some(path) = &tenancy.migration_locks
+            && (!path.is_absolute()
+                || !path.is_dir()
+                || tenancy.config.isolation == Isolation::Rows)
+        {
+            return Err(laravel::Error::msg(
+                "coordinate_migrations needs an existing absolute directory and database or schema isolation",
+            ));
+        }
+        if let Some(roots) = laravel::config().get::<crate::config::TenantRoots>() {
+            let central = tenancy.central_domains();
+            if roots.0.is_empty()
+                || roots
+                    .0
+                    .iter()
+                    .any(|root| root.is_empty() || !central.contains(root))
+            {
+                return Err(laravel::Error::msg(
+                    "TENANCY_SUBDOMAIN_ROOTS must list central host names without ports, canonical first",
+                ));
+            }
+        }
         tenancy.validate_isolation()?;
         tenancy.search_path()?;
         tenancy.central_url()?;

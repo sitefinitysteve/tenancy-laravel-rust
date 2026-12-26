@@ -293,23 +293,25 @@ Details to keep in mind:
 
 In all three isolation modes, each tenant gets its own small connection pool, opened lazily on first use and closed when idle. This applies to `rows` and `schema` modes too, because per-tenant pools are how PostgreSQL tracks which tenant a connection belongs to.
 
-Two settings cap how many connections a single process can open:
+Size each process separately. A registered pool may have no physical connections.
 
 | Setting | Default | What it limits |
 | --- | --- | --- |
 | `TENANCY_MAX_CONNECTIONS` | `3` | Maximum connections per tenant pool |
-| `TENANCY_MAX_OPEN_TENANTS` | `20` | Maximum tenant pools kept open at once |
+| `TENANCY_MAX_OPEN_TENANTS` | `20` | Target number of registered pools per process. Zero means unlimited |
 | `TENANCY_OPEN_TENANT_WAIT` | `0` | Seconds work waits for a free pool when every open pool is in use. `0` opens one past the limit instead |
 
 `TENANCY_DROP_WAIT` (default: `30` seconds) is how long `drop_database()` waits for work that's still using a tenant's connections before it gives up. See [Tenants](/guide/tenants).
 
-With the defaults, one process can open up to 60 tenant connections plus its central pool. PostgreSQL defaults to 100 total connections across *all* processes (web servers, queue workers, and schedulers). Multiply `(TENANCY_MAX_OPEN_TENANTS * TENANCY_MAX_CONNECTIONS + central pool)` by your process count and keep it below your database server's `max_connections`. On the first tenant query, the package checks one process's budget against the server limit and logs a warning if it exceeds it.
+Estimate connections per process as `target × connections per pool + central pool`. With ten central connections, the defaults give 70. Raising the tenant pool size to ten gives 210. Add the budgets of all web, queue and scheduler processes and leave room for administrative connections. The first binding attempts a budget check against the server limit. A burst can exceed the estimate.
 
-Active tenants with queries in flight are never evicted from the pool cache. By default, when every open pool is in use, a new tenant's pool opens anyway, so the open-tenant count can temporarily rise above `TENANCY_MAX_OPEN_TENANTS` under concurrent load.
+At zero wait, if every pool is leased, another tenant can open a pool immediately. Releasing the last lease wakes waiters. The pool stays registered and warm work can keep reusing it. When a new pool needs room, the least recently used idle pools are evicted. Idle database sessions can close independently.
+
+Use `let counts = tenancy::pool_counts().await;` to sample registered pools, how many are leased, and places reserved for openings. The fields are `registered`, `leased` and `reserved`. These counts exclude central, administrative and retired pools. They do not count physical sessions.
 
 ### A limit that holds under load
 
-Set `TENANCY_OPEN_TENANT_WAIT` to make `TENANCY_MAX_OPEN_TENANTS` a hard limit:
+A positive wait applies to ordinary work acquiring a tenant pool. It does not limit query time or the wait for a connection within that pool.
 
 ```ini
 TENANCY_MAX_OPEN_TENANTS=20

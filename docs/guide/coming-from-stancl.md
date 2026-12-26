@@ -135,3 +135,7 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 - `tenants:pending-clear --older-than-days` and `--older-than-hours`: the package does not inspect your timestamp column for when a tenant became pending.
 - Automatic tenant database cleanup inside `migrate:fresh`: Laravel Rust 0.5 dispatches no event before it drops tables, so run `tenants:drop` first.
 - Automatic Redis command prefixing and per-tenant external search indexes: Laravel Rust has no hooks for these yet. Use `tenancy::redis::key` and the `database` search engine.
+
+## Running tenant work
+
+Use `tenancy::id()` for the current primary key and `TenantAware.required()` for tenant-only jobs. [Pool counts](/guide/isolation-modes#connections) belong to one process. [Migration coordination](/guide/migrations#coordinating-processes-on-one-machine) is opt-in.

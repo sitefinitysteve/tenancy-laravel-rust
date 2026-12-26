@@ -36,7 +36,80 @@ pub struct Tenants {
     skipped: Vec<String>,
 }
 
+/// The outcome of one selected tenant, in selection order.
+#[derive(Debug)]
+pub enum Outcome {
+    Completed(String),
+    Skipped(String),
+    Failed(String, laravel::Error),
+}
+
+/// Results of a sequential tenant command.
+#[derive(Debug)]
+#[must_use]
+pub struct Report {
+    /// One result per selected tenant, in order.
+    pub outcomes: Vec<Outcome>,
+}
+
+impl Report {
+    /// Returns one if any tenant failed, zero otherwise.
+    #[must_use]
+    pub fn exit_code(&self) -> u8 {
+        u8::from(
+            self.outcomes
+                .iter()
+                .any(|outcome| matches!(outcome, Outcome::Failed(..))),
+        )
+    }
+}
+
 impl Tenants {
+    /// Runs eligible tenants in selection order. Selection errors stop the command.
+    /// Bind failures, callback errors and unwinding panics are recorded and work continues.
+    /// Dropping the future cancels the sweep.
+    pub async fn for_each<T: Tenantable, F: Future<Output = Result<()>> + Send>(
+        &self,
+        eligible: impl Fn(&T) -> bool,
+        mut work: impl FnMut(T) -> F + Send,
+    ) -> Result<Report> {
+        use futures_util::FutureExt as _;
+        let tenancy = Tenancy::resolve().await;
+        if tenancy.catalog.model != T::META.name {
+            return Err(laravel::Error::msg(
+                "for_each needs the registered tenant model",
+            ));
+        }
+        let mut report = Vec::new();
+        for entry in self.entries(&tenancy).await? {
+            let result = async {
+                let bound = tenancy.bound_checked(&entry).await?;
+                let model = find_fresh::<T>(entry.key.clone())
+                    .await?
+                    .filter(|model| entry.same_target(&Entry::of(model)))
+                    .ok_or_else(|| {
+                        laravel::Error::msg("the selected tenant changed or was deleted")
+                    })?;
+                if !eligible(&model) {
+                    return Ok(false);
+                }
+                crate::scope::enter(bound, async { work(model).await }).await?;
+                Ok::<_, laravel::Error>(true)
+            };
+            report.push(
+                match std::panic::AssertUnwindSafe(result).catch_unwind().await {
+                    Ok(Ok(true)) => Outcome::Completed(entry.key),
+                    Ok(Ok(false)) => Outcome::Skipped(entry.key),
+                    Ok(Err(error)) => Outcome::Failed(entry.key, error),
+                    Err(_) => {
+                        Outcome::Failed(entry.key, laravel::Error::msg("tenant command panicked"))
+                    }
+                },
+            );
+        }
+        Ok(Report { outcomes: report })
+    }
+
     /// The tenants named with `--tenant`, or every tenant, less the ones named with
     /// `--skip-tenant`. Every tenant leaves out those that have been torn down; one named with
     /// `--tenant` is kept.

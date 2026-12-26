@@ -1206,3 +1206,41 @@ async fn a_wait_for_room_without_a_limit_stops_the_application() -> laravel::Res
 
     Ok(())
 }
+
+#[laravel::test]
+async fn excess_pools_stay_registered_until_a_cold_tenant_needs_room() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_MAX_OPEN_TENANTS", "1")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async {
+            globex
+                .run(async {
+                    assert_eq!(
+                        tenancy::pool_counts().await,
+                        tenancy::PoolCounts {
+                            registered: 2,
+                            leased: 2,
+                            reserved: 0
+                        }
+                    );
+                })
+                .await;
+        })
+        .await;
+        assert_eq!(
+            tenancy::pool_counts().await,
+            tenancy::PoolCounts {
+                registered: 2,
+                leased: 0,
+                reserved: 0
+            }
+        );
+        assert_eq!(acme.run(tenancy::pool_counts()).await.registered, 2);
+        tenant("third").await?;
+        assert_eq!(tenancy::pool_counts().await.registered, 1);
+        Ok(())
+    })
+    .await
+}

@@ -174,7 +174,7 @@ Deleting a tenant row does not drop its database either, and neither does `migra
 
 Each tenant gets its own connection pool, opened lazily the first time it is needed. A pool holds at most `TENANCY_MAX_CONNECTIONS` connections (default: `3`), and idle connections close after the same idle timeout as your central connection, so inactive tenants hold zero connections.
 
-Up to `TENANCY_MAX_OPEN_TENANTS` tenants (default: `20`) keep an open pool at once. When another tenant becomes active, the least recently used idle pool is closed and reopened the next time that tenant is needed. Pools with an active request, job, or spawned task are never evicted, so by default the count can temporarily exceed the limit under heavy load. Set `TENANCY_OPEN_TENANT_WAIT` to make the limit hold under load too: see [Connections](/guide/isolation-modes#connections). Set `TENANCY_MAX_OPEN_TENANTS=0` to disable the limit.
+Each process targets `TENANCY_MAX_OPEN_TENANTS` registered pools (default 20, zero for unlimited). Busy pools stay open. By default a burst can exceed the target and the extra pools stay registered until another opening needs room. Set a positive `TENANCY_OPEN_TENANT_WAIT` to make ordinary work wait. Nested work can still exceed the target. See [Connections](/guide/isolation-modes#connections) for sizing and `tenancy::pool_counts()`.
 
 ## The current tenant
 
@@ -643,3 +643,19 @@ tenancy::lifecycle::tables!();
 ```
 
 The tables aren't checked at boot. They're checked the first time work runs as a tenant, and again every `TENANCY_CHECK_INTERVAL` (60 seconds by default). Until they're there, no work runs as a tenant, and the error names the connection, the table and this migration. It's never a `404`. `pull_pending`, `tenants:dispatch-events`, `tenants:prune` and `provisioning:dispatch` return the same error, even when they have nothing to do, and `tenants:check` reports it as `lifecycle-tables`.
+
+## Holding a tenant for export
+
+A hold closes a ready tenant to new work without changing its maintenance setting, scheduled close or provisioning history. Install the lifecycle tables and enable deprovisioning and [migration coordination](/guide/migrations#coordinating-processes-on-one-machine) in every process first. Use central work outside a transaction.
+
+```rust
+let hold = tenant.hold("customer-export").await?;
+hold.export(|| write_archive()).await?;
+hold.resume().await?;
+```
+
+Use a public reason code of 1–32 lowercase ASCII letters, digits or hyphens. A busy database returns `MigrationBusy`. The hold persists if you cancel the export or restart the process. Call `hold` again to recover the same operation. The original reason stays in effect.
+
+New requests, tenant jobs and ordinary runs cannot enter. Export drains the local pools and checks ownership before starting. Finish all export work inside the callback. It runs with normal tenant permissions, including writes. Drain existing work on other processes separately. Resume checks that the original storage still exists and belongs to this tenant. A scheduled close that came due while held can run after resume.
+
+To retire the tenant permanently, call `hold.finalize().await?` in place of resume. This starts the usual resumable teardown, keeping the tenant row. After the transition commits, pruning can finish an interrupted teardown. An old handle cannot undo that decision or act on a subsequent hold.

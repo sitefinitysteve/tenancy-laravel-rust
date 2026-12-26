@@ -149,7 +149,58 @@ async fn carried_tenant(tenancy: &Tenancy) -> laravel::Result<Option<Entry>> {
     Ok(Some(tenant))
 }
 
+/// Like [`as_tenant`], but refuses a job or workflow dispatched centrally.
+pub async fn require_tenant<T>(
+    future: impl Future<Output = laravel::Result<T>>,
+) -> laravel::Result<T> {
+    if scope::carried()?.is_none() {
+        return Err(missing_tenant());
+    }
+    as_tenant(future).await
+}
+
+fn missing_tenant() -> laravel::Error {
+    laravel::Error::msg("this job requires a tenant, but was dispatched centrally")
+}
+
+/// Middleware for work that can only run as a tenant.
+#[derive(Debug, Clone, Copy)]
+pub struct RequiredTenant;
+
+impl RequiredTenant {
+    /// Releases the job while its tenant is down for maintenance.
+    #[must_use]
+    pub fn wait_for_maintenance(self) -> impl Middleware {
+        Required(WaitForMaintenance)
+    }
+}
+
+struct Required<M>(M);
+
+impl<M: Middleware> Middleware for Required<M> {
+    async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        match scope::carried() {
+            Ok(Some(_)) => return self.0.handle(attempt, next).await,
+            Ok(None) => attempt.fail(missing_tenant()),
+            Err(error) => attempt.fail(error),
+        }
+        Ok(())
+    }
+}
+
+impl Middleware for RequiredTenant {
+    async fn handle(self, attempt: &Attempt, next: Next) -> laravel::Result<()> {
+        Required(TenantAware).handle(attempt, next).await
+    }
+}
+
 impl TenantAware {
+    /// Permanently fails a centrally dispatched job before its handler runs.
+    #[must_use]
+    pub fn required(self) -> RequiredTenant {
+        RequiredTenant
+    }
+
     /// Runs the job as the tenant that dispatched it, like [`TenantAware`], but puts it back on
     /// its queue while that tenant is down for maintenance, to try again a minute later:
     ///

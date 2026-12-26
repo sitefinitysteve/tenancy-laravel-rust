@@ -322,7 +322,7 @@ impl State {
 
 /// One row of the table.
 #[derive(Debug, Clone)]
-struct Record {
+pub(crate) struct Record {
     id: String,
     tenant_id: String,
     tenant_key: String,
@@ -355,24 +355,102 @@ struct Record {
 
 impl Record {
     fn read(row: &db::Row) -> Result<Self> {
+        Self::read_columns(row, std::borrow::Cow::Borrowed)
+    }
+
+    fn read_columns(
+        row: &db::Row,
+        column: impl Fn(&'static str) -> std::borrow::Cow<'static, str>,
+    ) -> Result<Self> {
         Ok(Self {
-            id: row.try_get("id")?,
-            tenant_id: row.try_get("tenant_id")?,
-            tenant_key: row.try_get("tenant_key")?,
-            location: row.try_get("location")?,
-            recipe: row.try_get("recipe")?,
-            version: row.try_get("version")?,
-            state: State::parse(&row.try_get::<String>("state")?)?,
-            run_id: row.try_get("run_id")?,
-            notified_at: row.try_get("notified_at")?,
-            dispatched_at: row.try_get("dispatched_at")?,
-            database_made_at: row.try_get("database_made_at")?,
-            unsynced_at: row.try_get("unsynced_at")?,
-            sync_revision: row.try_get("sync_revision")?,
-            created_at: row.try_get("created_at")?,
-            updated_at: row.try_get("updated_at")?,
+            id: row.try_get(column("id").as_ref())?,
+            tenant_id: row.try_get(column("tenant_id").as_ref())?,
+            tenant_key: row.try_get(column("tenant_key").as_ref())?,
+            location: row.try_get(column("location").as_ref())?,
+            recipe: row.try_get(column("recipe").as_ref())?,
+            version: row.try_get(column("version").as_ref())?,
+            state: State::parse(&row.try_get::<String>(column("state").as_ref())?)?,
+            run_id: row.try_get(column("run_id").as_ref())?,
+            notified_at: row.try_get(column("notified_at").as_ref())?,
+            dispatched_at: row.try_get(column("dispatched_at").as_ref())?,
+            database_made_at: row.try_get(column("database_made_at").as_ref())?,
+            unsynced_at: row.try_get(column("unsynced_at").as_ref())?,
+            sync_revision: row.try_get(column("sync_revision").as_ref())?,
+            created_at: row.try_get(column("created_at").as_ref())?,
+            updated_at: row.try_get(column("updated_at").as_ref())?,
         })
     }
+}
+
+/// Read both rows from one writer snapshot. Filter the tenant by its typed key and
+/// join on its previously verified text identity, without dialect-specific casts.
+pub(crate) async fn joined<T: crate::Tenantable>(
+    id: String,
+) -> Result<(Option<T>, Option<Record>)> {
+    let Some(key) = crate::sync::parse_key::<T::Key>(&id) else {
+        return Ok((None, None));
+    };
+    const COLUMNS: [&str; 15] = [
+        "id",
+        "tenant_id",
+        "tenant_key",
+        "location",
+        "recipe",
+        "version",
+        "state",
+        "run_id",
+        "notified_at",
+        "dispatched_at",
+        "database_made_at",
+        "unsynced_at",
+        "sync_revision",
+        "created_at",
+        "updated_at",
+    ];
+    // A model with its own column in our alias namespace keeps the two original reads.
+    if T::META
+        .columns
+        .iter()
+        .any(|field| field.name.to_ascii_lowercase().starts_with("tenancy_p_"))
+    {
+        let current = scope::central(crate::framework::find_fresh::<T>(key)).await?;
+        return Ok((current, find("tenant_id", &id).await?));
+    }
+    let columns = T::META
+        .columns
+        .iter()
+        .map(|field| col(format!("t.{}", field.name)))
+        .collect::<Vec<_>>();
+    let rows = scope::central(async {
+        db::table(format!("{} as t", T::META.table))
+            .left_join(format!("{TABLE} as p"), col("p.tenant_id").eq(id.as_str()))
+            .filter(col(format!("t.{}", T::META.key.name())).eq(key))
+            .select(columns)
+            .add_select(
+                COLUMNS.map(|name| col(format!("p.{name}")).alias(format!("tenancy_p_{name}"))),
+            )
+            .into_query()
+            .use_write_connection()
+            .select()
+            .await
+    })
+    .await?;
+    let Some(first) = rows.first() else {
+        // A missing tenant and a missing provisioning have different diagnostics.
+        return Ok((None, find("tenant_id", &id).await?));
+    };
+    let current = crate::framework::tenant_from_row::<T>(first)?;
+    for row in &rows {
+        if row
+            .try_get::<Option<String>>("tenancy_p_tenant_id")?
+            .as_deref()
+            == Some(id.as_str())
+        {
+            let record = Record::read_columns(row, |name| format!("tenancy_p_{name}").into())?;
+            return Ok((Some(current), Some(record)));
+        }
+    }
+    Ok((Some(current), None))
 }
 
 /// Laravel's clock, in seconds, so a test that travels in time moves provisionings on too.
@@ -518,7 +596,7 @@ pub(crate) async fn admit(tenancy: &Tenancy, tenant: &Entry) -> Result<()> {
     if tenancy.provisioning.is_none() {
         return Ok(());
     }
-    // Ordinary work reads the tenant as it is now, from the writer, before its provisioning: a
+    // Read the tenant and provisioning together on the writer, or tenant first if separate. A
     // copy brought up to date away from where the provisioning records marks it before the copy
     // is made, so a provisioning read after the tenant shows every such copy made before the
     // tenant was read. Read the other way round, a move back between the two reads would pair
@@ -530,26 +608,22 @@ pub(crate) async fn admit(tenancy: &Tenancy, tenant: &Entry) -> Result<()> {
     // snapshot its first read took, which may be from before a move, or before a change that
     // closed the tenant.
     let in_transaction = scope::central(async { db::in_transaction() }).await?;
-    let current = match &tenant.permit {
-        None => {
-            let read = if in_transaction {
-                &tenancy.catalog.shared_by_id
-            } else {
-                &tenancy.catalog.fresh_by_id
-            };
-            Some(
-                read(tenant.id.clone())
-                    .await?
-                    .filter(|current| scope::same_id(&tenant.id, &current.id, current.ulid)),
-            )
-        }
-        Some(_) => None,
-    };
-    let record = if in_transaction {
-        find_shared("tenant_id", &tenant.id).await?
+    let (current, record) = if tenant.permit.is_none() && !in_transaction {
+        (tenancy.catalog.admission)(tenant.id.clone()).await?
     } else {
-        find("tenant_id", &tenant.id).await?
+        let current = if tenant.permit.is_none() {
+            (tenancy.catalog.shared_by_id)(tenant.id.clone()).await?
+        } else {
+            None
+        };
+        let record = if in_transaction {
+            find_shared("tenant_id", &tenant.id).await?
+        } else {
+            find("tenant_id", &tenant.id).await?
+        };
+        (current, record)
     };
+    let current = current.filter(|current| scope::same_id(&tenant.id, &current.id, current.ulid));
     // Work that carries a permit is judged by the permit alone: a step that reaches the tenant
     // after its provisioning is over isn't let through as ordinary work on a ready tenant.
     let admitted = match (&tenant.permit, &record) {
@@ -607,7 +681,7 @@ pub(crate) async fn admit(tenancy: &Tenancy, tenant: &Entry) -> Result<()> {
                      with: check it as it is with `provisioning:adopt`",
                 ));
             }
-            return match current.flatten() {
+            return match current {
                 Some(current)
                     if current.key == tenant.key
                         && location(tenancy, &current)? == record.location =>
@@ -1394,6 +1468,35 @@ impl Provisioning {
     #[must_use]
     pub fn failed_step(&self) -> Option<&str> {
         self.failed_step.as_deref()
+    }
+
+    /// Recipe steps completed in run order. Returns `None` if the recorded history
+    /// is missing or purged. A pending provisioning has no completed steps.
+    pub async fn completed_steps(&self) -> Result<Option<Vec<String>>> {
+        refuse_in_tenant("Provisioning::completed_steps()")?;
+        let Some(record) = find("id", &self.id).await? else {
+            return Ok(None);
+        };
+        let Some(run) = record.run_id else {
+            return Ok((record.state == State::Pending).then(Vec::new));
+        };
+        let Some(info) = run_info(&run).await? else {
+            return Ok(None);
+        };
+        if info.purged() || info.attributes().get("provisioning") != Some(&self.id) {
+            return Ok(None);
+        }
+        Ok(Some(
+            info.steps()
+                .iter()
+                .filter(|step| {
+                    step.status() == workflow::store::EntryStatus::Completed
+                        && step.kind() == workflow::store::Kind::Step
+                        && !step.name().starts_with(RESERVED)
+                })
+                .map(|step| step.name().to_owned())
+                .collect(),
+        ))
     }
 
     /// Whether [`retry`](Self::retry) would try it again: it has failed, its run can still be

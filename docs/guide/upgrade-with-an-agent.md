@@ -6,6 +6,12 @@ If you prefer to apply the changes yourself, or want the full details for each c
 
 For repeat upgrades, [install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy) once. Then ask your agent to upgrade tenancy.
 
+## To 0.25 from 0.24
+
+```text
+Upgrade tenancy-laravel-rust to 0.25 with the existing features, isolation and queue configuration. Check the broadcast warning default and SQL listeners. Follow the upgrade guide and plan a worker restart. Keep existing migration locks until all callers can coordinate on the same machine. Leave holds, handoffs and tenant subdomain roots disabled unless requested. Test tenant ownership and the post-logout redirect before replacing custom session logic.
+```
+
 ## To 0.24 from 0.23
 
 ```text

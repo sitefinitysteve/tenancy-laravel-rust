@@ -124,6 +124,9 @@ fn now() -> i64 {
 /// A redeemed token: who to sign in as, who's doing it, and where to send them afterwards.
 #[derive(Debug, Clone)]
 pub struct Impersonation {
+    tenant: (String, String),
+    completed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fresh: bool,
     user_id: String,
     redirect_url: String,
     impersonator_id: Option<String>,
@@ -358,6 +361,9 @@ pub async fn redeem(token: &str) -> Result<Impersonation> {
     }
 
     Ok(Impersonation {
+        tenant: (tenant.key.clone(), tenant.id.clone()),
+        completed: Default::default(),
+        fresh: false,
         user_id: found.user_id,
         redirect_url: found.redirect_url,
         impersonator_id: found.impersonator_id,
@@ -391,45 +397,114 @@ pub async fn sign_in<U>(
 where
     U: laravel::auth::Authenticatable + laravel::model::Model,
 {
-    use laravel::axum::http::header::{CACHE_CONTROL, HeaderValue, REFERRER_POLICY};
-    use laravel::http::IntoResponse as _;
-
     tenants_own::<U>()?;
-    let impersonation = redeem(&token).await?;
-    let user = crate::sync::parse_key::<U::Key>(&impersonation.user_id)
-        .ok_or_else(|| laravel::abort(403))?;
-    let user = crate::framework::find::<U>(user)
-        .await?
-        .ok_or_else(|| laravel::abort(403))?;
-    auth.login(&user).await?;
-    // Kept with the user it's for: signing in keeps what the session held, so a later sign-in as
-    // someone else, in another way, mustn't be taken for this impersonation.
-    match &impersonation.impersonator_id {
-        Some(impersonator) => session.put(IMPERSONATOR, (user.auth_id(), impersonator.as_str())),
-        None => {
-            session.forget(IMPERSONATOR);
+    redeem(&token).await?.login(auth, session, |_| true).await
+}
+
+impl Impersonation {
+    /// Clears the request session after eligibility succeeds, before logging in.
+    #[must_use]
+    pub fn fresh_session(mut self) -> Self {
+        self.fresh = true;
+        self
+    }
+
+    /// Completes a redeemed visit once, in its original tenant. A refusal spends the
+    /// token and leaves the current login intact. Pass the route's own auth and session.
+    pub async fn complete<U>(
+        self,
+        auth: laravel::auth::Auth<U>,
+        session: laravel::session::Session,
+        eligible: impl FnOnce(&U) -> bool,
+    ) -> Result<laravel::http::Response>
+    where
+        U: laravel::auth::Authenticatable + laravel::model::Model,
+    {
+        crate::http::verify_session(&session)?;
+        self.login(auth, session, eligible).await
+    }
+
+    async fn login<U>(
+        self,
+        auth: laravel::auth::Auth<U>,
+        session: laravel::session::Session,
+        eligible: impl FnOnce(&U) -> bool,
+    ) -> Result<laravel::http::Response>
+    where
+        U: laravel::auth::Authenticatable + laravel::model::Model,
+    {
+        use laravel::axum::http::header::{CACHE_CONTROL, HeaderValue, REFERRER_POLICY};
+        use laravel::http::IntoResponse as _;
+
+        tenants_own::<U>()?;
+        let impersonation = self;
+        let bound = scope::current().ok_or_else(|| laravel::abort(403))?;
+        if bound.key != impersonation.tenant.0
+            || bound.id != impersonation.tenant.1
+            || impersonation
+                .completed
+                .swap(true, std::sync::atomic::Ordering::AcqRel)
+        {
+            return Err(laravel::abort(403));
         }
+        let user = crate::sync::parse_key::<U::Key>(&impersonation.user_id)
+            .ok_or_else(|| laravel::abort(403))?;
+        let user = crate::framework::find::<U>(user)
+            .await?
+            .ok_or_else(|| laravel::abort(403))?;
+        if !eligible(&user) {
+            return Err(laravel::abort(403));
+        }
+        if impersonation.fresh {
+            crate::http::reset_session()?;
+        }
+        auth.login(&user).await?;
+        // Kept with the user it's for: signing in keeps what the session held, so a later sign-in as
+        // someone else, in another way, mustn't be taken for this impersonation.
+        match &impersonation.impersonator_id {
+            Some(impersonator) => {
+                session.put(IMPERSONATOR, (user.auth_id(), impersonator.as_str()))
+            }
+            None => {
+                session.forget(IMPERSONATOR);
+            }
+        }
+
+        // Announced once the session is signed in. A listener's error is reported, since the
+        // sign-in it would be told about is done, and the response goes out the same.
+        if let Some(tenant) = scope::current() {
+            crate::events::signed_in(
+                tenant.key.clone(),
+                tenant.id.clone(),
+                // The id as the user model writes it, not as the token spelled it.
+                crate::framework::key_text(&user),
+                impersonation.impersonator_id.clone(),
+            )
+            .await;
+        }
+
+        let mut response = impersonation.redirect().into_response();
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+
+        Ok(response)
     }
+}
 
-    // Announced once the session is signed in. A listener's error is reported, since the
-    // sign-in it would be told about is done, and the response goes out the same.
-    if let Some(tenant) = scope::current() {
-        crate::events::signed_in(
-            tenant.key.clone(),
-            tenant.id.clone(),
-            // The id as the user model writes it, not as the token spelled it.
-            crate::framework::key_text(&user),
-            impersonation.impersonator_id.clone(),
-        )
-        .await;
-    }
-
-    let mut response = impersonation.redirect().into_response();
-    let headers = response.headers_mut();
-    headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
-
-    Ok(response)
+/// Ends a marked visit on this device and returns the impersonator for your audit.
+/// An ordinary login or a visit without an impersonator is left alone.
+pub async fn finish<K: FromStr, U: laravel::auth::Authenticatable>(
+    session: &laravel::session::Session,
+    auth: &laravel::auth::Auth<U>,
+) -> Result<Option<K>> {
+    crate::http::verify_session(session)?;
+    let Some(id) = impersonator(session, auth).await? else {
+        return Ok(None);
+    };
+    auth.logout_current_device().await?;
+    crate::http::reset_session()?;
+    Ok(Some(id))
 }
 
 /// Who's impersonating the signed-in user, as the token [`sign_in`] redeemed named them, parsed

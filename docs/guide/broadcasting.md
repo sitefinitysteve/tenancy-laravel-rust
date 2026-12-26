@@ -65,3 +65,7 @@ When the browser has to build several names, share the prefix instead. `tenancy:
 ```js
 window.Echo.private(`${props.channelPrefix}orders`)
 ```
+
+## Queued delivery
+
+Laravel prepares the channels and payload before queuing. Its delivery job runs centrally and is exempt from the worker warning by default. This does not scope a channel or change its payload. Keep using `tenancy::broadcast::channel` at dispatch.

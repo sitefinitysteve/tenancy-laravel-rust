@@ -4438,3 +4438,89 @@ async fn concurrent_schema_tenants_can_use_the_same_extension_schema() -> larave
     })
     .await
 }
+
+#[laravel::test(app = common::create)]
+async fn logout_keeps_new_flash_for_one_request_on_the_same_host_or_path(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    let remembered = app.get("/remember").for_tenant(&acme).await;
+    let logout = app
+        .get("/logout-test")
+        .for_tenant(&acme)
+        .with_cookies_from(&remembered)
+        .await;
+    logout.assert_ok();
+    let next = app
+        .get("/flashed")
+        .for_tenant(&acme)
+        .with_cookies_from(&logout)
+        .await;
+    assert_eq!(next.text(), "gone");
+    assert_eq!(
+        app.get("/flashed")
+            .for_tenant(&acme)
+            .with_cookies_from(&next)
+            .await
+            .text(),
+        ""
+    );
+    let logout = app.get("/logout-test").for_tenant(&acme).await;
+    assert_eq!(
+        app.get("/flashed")
+            .for_tenant(&globex)
+            .with_cookies_from(&logout)
+            .await
+            .text(),
+        ""
+    );
+    for prefix in ["/scoped/acme", ""] {
+        let logout = app.get(format!("{prefix}/logout-test")).await;
+        logout.assert_ok();
+        assert_eq!(
+            app.get(format!("{prefix}/flashed"))
+                .with_cookies_from(&logout)
+                .await
+                .text(),
+            "gone"
+        );
+    }
+    Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn deferred_work_is_constructed_with_the_bound_id_and_connection(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let acme = tenant("acme").await?;
+    let globex = tenant("globex").await?;
+    for t in [&acme, &globex] {
+        t.try_run(tenancy::defer(|| {
+            assert_eq!(tenancy::id(), Some(t.id.to_string()));
+            db::transaction(async |_| {
+                let id = laravel::task::spawn(async { tenancy::id() })
+                    .await
+                    .expect("spawn");
+                assert_eq!(id, tenancy::id());
+                assert_eq!(
+                    tenancy::central(tenancy::defer(|| std::future::ready(tenancy::id()))).await,
+                    None
+                );
+                create!(Project {
+                    name: t.slug.clone()
+                })
+                .await?;
+                Ok(())
+            })
+        }))
+        .await??;
+        assert_eq!(tenancy::id(), None);
+    }
+    assert_eq!(acme.run(names()).await?, ["acme"]);
+    assert_eq!(globex.run(names()).await?, ["globex"]);
+    assert!(names().await?.is_empty());
+    Ok(())
+}
