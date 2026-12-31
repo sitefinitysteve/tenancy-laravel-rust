@@ -26,6 +26,98 @@
   }
 }
 
+/* Leave room for the navigation links when the desktop menu first appears. */
+@media (min-width: 768px) and (max-width: 839px) {
+  .VPNavBarSearch .DocSearch-Button-Keys {
+    display: none;
+  }
+}
+
+/* Keep each status aligned with its peers, even when only one has a note. */
+.package-comparison .vp-doc table {
+  display: table;
+  width: 100%;
+  table-layout: fixed;
+  overflow: visible;
+}
+
+.package-comparison .vp-doc :is(th, td) {
+  vertical-align: top;
+  padding: 10px 8px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.package-comparison .vp-doc th {
+  position: sticky;
+  top: var(--vp-nav-height);
+  z-index: 1;
+  background: var(--vp-c-bg-soft);
+}
+
+.package-comparison .vp-doc td:first-child {
+  font-weight: 600;
+}
+
+.package-comparison .vp-doc td:not(:first-child) {
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+
+.package-comparison .vp-doc td:not(:first-child)::first-line {
+  font-size: 16px;
+  line-height: 1.6;
+}
+
+/* VitePress puts a 48px local navigation bar below the main one on tablets. */
+@media (min-width: 640px) and (max-width: 959px) {
+  .package-comparison .vp-doc th {
+    top: 48px;
+  }
+}
+
+@media (min-width: 960px) and (max-width: 1279px) {
+  .package-comparison .vp-doc th {
+    top: calc(var(--vp-nav-height) + 48px);
+  }
+}
+
+/* Give the feature its own line on phones, keeping all three packages in view. */
+@media (max-width: 639px) {
+  .package-comparison .vp-doc :is(table, thead, tbody) {
+    display: block;
+  }
+
+  .package-comparison .vp-doc thead {
+    position: sticky;
+    top: 48px;
+    z-index: 1;
+  }
+
+  .package-comparison .vp-doc tr {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    border: 1px solid var(--vp-c-divider);
+  }
+
+  .package-comparison .vp-doc :is(th, td) {
+    position: static;
+    padding: 8px 4px;
+    border: none;
+  }
+
+  .package-comparison .vp-doc th:first-child {
+    position: absolute;
+    clip-path: inset(50%);
+  }
+
+  .package-comparison .vp-doc td:first-child {
+    grid-column: 1 / -1;
+    text-align: center;
+    padding-bottom: 0;
+  }
+}
+
 .sync-diagram-figure {
   margin: 24px 0;
 }

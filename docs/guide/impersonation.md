@@ -53,7 +53,7 @@ pub async fn audit_impersonation(event: Event<ImpersonationSignedIn>) -> laravel
 }
 ```
 
-It names the tenant by `tenant_key()` and `tenant_id()`, the user by `user_id()`, their primary key as your user model writes it, and whoever the token named with `impersonator` by `impersonator_id()`, all as text. It holds nothing else: no token, no redirect, nothing from the session. It's dispatched only when someone is signed in. Making a token, a refused token and a missing user dispatch nothing. A listener's error is reported, and the admin is still signed in. It's a record, so it has no `run`. Redeeming a token yourself with [`redeem`](#signing-in-yourself) dispatches nothing, and there's no event when an impersonation ends, since the package doesn't end one.
+It names the tenant by `tenant_key()` and `tenant_id()`, the user by `user_id()`, their primary key as your user model writes it, and whoever the token named with `impersonator` by `impersonator_id()`, all as text. It holds nothing else: no token, no redirect, nothing from the session. It's dispatched only when someone is signed in. Making a token, a refused token and a missing user dispatch nothing. A listener's error is reported, and the admin is still signed in. It's a record, so it has no `run`. Redeeming a token yourself with [`redeem`](#signing-in-yourself) dispatches nothing. When the visit is over, [`finish`](#ending-a-visit) dispatches an event of its own.
 
 ::: danger Protect this route
 Anyone who can generate an impersonation token can sign in as any user of any tenant. Always protect this route with your central app's admin authentication and authorization.
@@ -106,7 +106,7 @@ if let Some(admin) = tenancy::impersonation::impersonator::<i64, _>(&session, &a
 }
 ```
 
-It answers `None` once the session is signed in as anyone else, however that happened, and a sign-in whose token named nobody clears it. A key that can't be parsed as the type you ask for is an error, not `None`, so a banner never goes missing because of a wrong type. There's no way yet to stop impersonating short of logging out. In your own route, redeeming the token gives the key back. Keep it in the session as you sign the user in:
+It answers `None` once the session is signed in as anyone else, however that happened, and a sign-in whose token named nobody clears it. A key that can't be parsed as the type you ask for is an error, not `None`, so a banner never goes missing because of a wrong type. To stop impersonating, [end the visit](#ending-a-visit). In your own route, redeeming the token gives the key back. Keep it in the session as you sign the user in:
 
 ```rust
 let impersonation = tenancy::impersonation::redeem(&token).await?;
@@ -165,6 +165,42 @@ visit.fresh_session().complete(auth, session, |user| user.active).await
 
 A refusal spends the token and leaves the old login alone. Omit `fresh_session()` to keep existing session data as the stock route does. Successful completion uses the same marker, event, redirect and headers. A fresh session clears old confirmation data before login, so a login error after that point leaves the previous session cleared.
 
-Call `tenancy::impersonation::finish::<i64, _>(&session, &auth).await?` to sign out a marked visit on this device and return the impersonator ID for your audit. Without a matching marker it returns `None` and leaves the login alone. Closing a browser does not call this function or emit an end event.
+## Ending a visit
+
+Add a route on the tenant side that calls `finish`:
+
+```rust
+use laravel::auth::Auth;
+use laravel::prelude::*;
+
+route.post("/impersonation/finish", async |session: Session, auth: Auth<User>| -> laravel::Result<Redirect> {
+    tenancy::impersonation::finish::<i64, _>(&session, &auth).await?;
+
+    Ok(Redirect::to("/"))
+});
+```
+
+It signs the user out on this device, starts a new session, and returns the impersonator's key. When nobody is impersonating the signed-in user, it returns `None` and leaves the login alone. It works for visits that `sign_in` or `complete` started with a token that named an impersonator. A key you kept in the session yourself isn't one it knows.
+
+Once the visit has ended, `finish` dispatches `tenancy::events::ImpersonationEnded`, to go with `ImpersonationSignedIn` in your audit log:
+
+```rust
+use laravel::event::{Event, listener};
+use tenancy::events::ImpersonationEnded;
+
+#[listener(queued)]
+pub async fn audit_impersonation_end(event: Event<ImpersonationEnded>) -> laravel::Result<()> {
+    tenancy::central(async {
+        AuditEntry::record_end(event.tenant_id(), event.user_id(), event.impersonator_id()).await
+    })
+    .await
+}
+```
+
+It has `tenant_key()`, `tenant_id()`, `user_id()` and `impersonator_id()`, all as text, and nothing from the token or the session. `user_id()` is the user's `auth_id()`, which is their primary key unless your user model says otherwise. A listener's error is reported, and the visit has still ended.
+
+Nothing is dispatched when `finish` returns `None` or an error, so finishing twice announces the end once. Two requests sent at the same moment can both find the visit still going, and announce it twice.
+
+The event only records a call to `finish`. An ordinary logout, a closed browser and an expired session dispatch nothing, so don't read a missing event as a visit that's still going.
 
 If you have a provider result and still need to choose a local user, use a [browser handoff](/guide/identification#returning-a-result-from-a-central-callback). It never signs anyone in.

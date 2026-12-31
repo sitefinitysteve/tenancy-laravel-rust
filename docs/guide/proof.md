@@ -8,6 +8,8 @@ Every test here runs in CI on every push and once a day: on SQLite, PostgreSQL (
 
 [Lean checks isolation rules](/guide/isolation#isolation-proofs) for every input to the models. The [proof guide](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/proofs) lists the assumptions and theorems. CI also compares examples from those models with the package and database.
 
+- [`indexed_teardowns_match_the_same_ids_in_both_directions`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/src/scope.rs) compares both indexed lookups with the original linear search in Rust. Cases include duplicate spellings, invalid ULIDs, numeric IDs and case-sensitive text keys.
+- [`selecting_a_saved_tenant_matches_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/src/commands/rollout.rs) compares 50 resume and retry decisions. Each case keeps the saved entry or changes its key, ID, destination or progress.
 - [`queue_and_cache_ownership_match_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) tries every combination of a missing field, a non-text field and two different tenants' keys and IDs. A refused job must never reach its handler.
 - [`tenant_names_match_the_lean_model_across_key_reuse`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs) reuses one tenant key with different text IDs. It compares cache keys, Redis keys, file paths, broadcast channels and workflow tokens.
 - [`lookup_invalidation_matches_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs) checks which cached names remain after one tenant is forgotten.
@@ -255,6 +257,7 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 An expired lookup must stop answering for a deleted tenant even if no other request has triggered cleanup. [`expired_lookups_stop_answering_even_without_another_insertion`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs) checks both a tenant subdomain and a custom domain.
 
+- [`a_down_tenant_says_when_to_retry_only_on_its_own_responses`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_request_runs_as_the_tenant_its_subdomain_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_subdomain_that_isnt_a_tenant_reaches_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_tenants_domain_cant_be_asked_for_another_tenants_path`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -268,6 +271,8 @@ An expired lookup must stop answering for a deleted tenant even if no other requ
 
 ## Sessions, sign-ins, and impersonation
 
+- [`finishing_an_impersonation_is_announced_once_for_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/impersonation.rs)
+- [`a_queued_record_of_an_end_holds_only_who_left_whom`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/impersonation.rs)
 - [`a_cookie_session_stays_in_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_memory_session_stays_in_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_central_session_isnt_taken_at_a_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -290,6 +295,9 @@ An expired lookup must stop answering for a deleted tenant even if no other requ
 
 [`large_batch_reads_keep_each_owners_values_in_order`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) checks exact values and different misses across batch boundaries for two tenants and central work. On Redis, [`an_error_in_a_later_redis_batch_fails_the_whole_read`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) checks that a later error cannot return a partial result.
 
+- [`attachments_stay_with_the_tenant_that_stored_them`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/tenant_services.rs)
+- [`streamed_http_replies_keep_the_tenant_until_finished`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/ai.rs)
+- [`aborting_a_stream_uses_the_context_where_it_is_dropped`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/ai.rs)
 - [`workers_read_signals_outside_jobs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
 - [`losing_signals_drains_running_jobs_and_stops_reservations`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
 - [`agencies_debounce_the_same_record_independently`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
@@ -434,6 +442,16 @@ An expired lookup must stop answering for a deleted tenant even if no other requ
 
 ## Events, commands, and checks
 
+- [`a_command_never_follows_a_key_reassigned_after_selection`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`stopping_after_a_failed_command_leaves_the_rest_alone`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`a_disk_scan_reports_only_counts_for_the_selected_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/commands.rs)
+- [`disk_metadata_reads_overlap_within_one_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs) checks the 16-read ceiling and the paths seen by a local bucket simulator.
+- [`a_bucket_that_fails_partway_never_reports_a_whole_number`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/check.rs)
+- [`a_paused_retry_names_the_command_that_can_finish_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rollouts.rs) checks both a paused retry and a pause request during the last migration.
+- [`a_killed_rollout_goes_on_only_once_its_interrupted_tenant_is_retried`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rollouts.rs)
+- [`a_running_rollout_never_follows_a_replaced_journal_entry`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rollouts.rs)
+- [`a_rollout_of_another_central_database_is_refused`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rollouts.rs)
+- [`a_later_tenant_with_a_failed_tenants_key_is_never_migrated_in_its_place`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rollouts.rs)
 - [`a_new_tenants_database_is_announced_once_when_its_ready`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
 - [`a_dropped_database_is_announced_with_the_tenant_that_owned_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)
 - [`a_pending_tenant_cleared_away_is_announced_after_its_row_is_gone`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/events.rs)

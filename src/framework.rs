@@ -112,6 +112,15 @@ pub(crate) async fn is_migrated(connection: Connection, migrations: &Migrations)
     Ok(migrations.by_name().keys().all(|name| ran.contains(*name)))
 }
 
+/// The names of `migrations`, in the order they run.
+pub(crate) fn migration_names(migrations: &Migrations) -> Vec<String> {
+    migrations
+        .by_name()
+        .into_keys()
+        .map(str::to_owned)
+        .collect()
+}
+
 /// Whether any migration has run on `connection`'s database.
 pub(crate) async fn has_run(connection: Connection, migrations: &Migrations) -> Result<bool> {
     Migrator {

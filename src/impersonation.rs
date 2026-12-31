@@ -562,6 +562,10 @@ impl Impersonation {
 
 /// Ends a marked visit on this device and returns the impersonator for your audit.
 /// An ordinary login or a visit without an impersonator is left alone.
+///
+/// Once the user is signed out and the session is a new one, it dispatches
+/// [`ImpersonationEnded`](crate::events::ImpersonationEnded). Nothing is dispatched when it returns
+/// `None` or an error. A listener's error is reported, and the visit has still ended.
 pub async fn finish<K: FromStr, U: laravel::auth::Authenticatable>(
     session: &laravel::session::Session,
     auth: &laravel::auth::Auth<U>,
@@ -570,8 +574,25 @@ pub async fn finish<K: FromStr, U: laravel::auth::Authenticatable>(
     let Some(id) = impersonator(session, auth).await? else {
         return Ok(None);
     };
+    // Read before the session is cleared. The marker names the user that `impersonator` just found
+    // signed in, and `verify_session` found the session to be the current tenant's.
+    let ended = scope::current().zip(session.get::<(serde_json::Value, String)>(IMPERSONATOR));
     auth.logout_current_device().await?;
     crate::http::reset_session()?;
+    if let Some((tenant, (user, impersonator))) = ended {
+        let user = match user {
+            serde_json::Value::String(user) => user,
+            user => user.to_string(),
+        };
+        crate::events::impersonation_ended(
+            tenant.key.clone(),
+            tenant.id.clone(),
+            user,
+            impersonator,
+        )
+        .await;
+    }
+
     Ok(Some(id))
 }
 

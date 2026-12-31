@@ -2,6 +2,14 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.30 from 0.29
+
+Update `tenancy-laravel-rust` to `0.30`. Laravel Rust stays on `0.7`. No database migration is required.
+
+- For [saved migration rollouts](/guide/migrations#pausing-and-resuming-a-rollout), enable migration coordination on one Unix host with a private, persistent directory. For multiple hosts or ephemeral disks, use the existing staged command without `--rollout`.
+- [Disk scans](/guide/commands#resource-usage) run only when you pass `--disk`. Check that your storage credentials allow listing and reading metadata. Budget for up to 16 concurrent metadata requests per scan.
+- [Command and scan events](/guide/observability) run centrally. Use the tenant ID to verify the owner before starting tenant work in a listener.
+
 ## To 0.29 from 0.28
 
 Update `tenancy-laravel-rust` to `0.29`. Laravel Rust stays on `0.7`. The cache changes require no migration. The new APIs are opt-in. Before enabling [editable public slugs](/guide/identification#editable-public-slugs), migrate the central registry and configure wildcard DNS and TLS. [Tenant mail](/guide/tenants#mail-identity) uses the existing settings table and an application-owned approval rule.

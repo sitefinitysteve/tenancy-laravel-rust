@@ -1,6 +1,6 @@
 //! Events the package dispatches as a tenant's database is built, migrated, and dropped, as a
 //! tenant is put down for maintenance and brought back up, and as someone signs in through an
-//! impersonation token.
+//! impersonation token and ends that visit.
 //!
 //! Listen for them like any other event:
 //!
@@ -18,7 +18,7 @@
 //! # fn main() {}
 //! ```
 //!
-//! An event names the tenant by its key and primary key, and records where its data was. It
+//! A database or maintenance event names the tenant by its key and primary key, and records where its data was. It
 //! carries no model: reload yours by [`tenant_id`](DatabaseCreated::tenant_id) when you need it,
 //! and expect the row to be gone, since a queued listener can run long after the tenant was
 //! deleted. To work as the tenant, call `run`: it reads the tenant again, and runs your work only
@@ -35,13 +35,26 @@
 //! central one, they wait for that transaction instead. A tenant's database can't be built or
 //! migrated inside a transaction on its own database. The maintenance events are dispatched once
 //! the change they announce has committed, in a transaction of their own, and
-//! [`ImpersonationSignedIn`] once the sign-in is done, whatever transaction is around it. Every
-//! event can be queued with `#[listener(queued)]`. A queued listener gets a copy of the event
+//! [`ImpersonationSignedIn`] and [`ImpersonationEnded`] once the sign-in or the visit's end is done,
+//! whatever transaction is around it. Each of these
+//! events can be queued with `#[listener(queued)]`. A queued listener gets a copy of the event
 //! restored from the queue, which may run as the tenant only while it takes requests: see
 //! [`DatabaseCreated::run`].
 //!
 //! With `TENANCY_ISOLATION=rows` tenants have no database of their own, so the database events
 //! aren't dispatched.
+//!
+//! Console notifications are synchronous, central and best effort. They carry observations only.
+//! They cannot be queued or used to enter tenant scope. Check ownership again before starting work.
+
+mod operations;
+
+pub use crate::storage::{DiskScanGap, DiskScanStatus};
+pub use operations::{
+    CommandOutcome, MigrationRolloutStopped, TenantCommandFinished, TenantCommandStarting,
+    TenantDiskScanFinished,
+};
+pub(crate) use operations::{command_finished, command_starting, disk_scanned, rollout_stopped};
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -422,6 +435,68 @@ enum SignedIn {
     },
 }
 
+/// Someone who was impersonating a tenant's user ended the visit with
+/// [`impersonation::finish`](crate::impersonation::finish).
+///
+/// Dispatched once the user is signed out and the session is a new one. A session that nobody is
+/// impersonating in, one that has ended already, and a sign-out that fails dispatch nothing. Nor
+/// does a visit that ends any other way, such as an ordinary logout, a closed browser or an
+/// expired session, so don't take a missing event to mean that the visit is still going. A
+/// listener's error is reported, and the visit has still ended. It's a record of who left whom: it
+/// has no `run`.
+#[derive(Debug, laravel::queue::Queueable)]
+pub struct ImpersonationEnded {
+    ended: Ended,
+}
+
+impl ImpersonationEnded {
+    /// The key of the tenant the user was signed in on.
+    #[must_use]
+    pub fn tenant_key(&self) -> &str {
+        let Ended::V1 { tenant_key, .. } = &self.ended;
+        tenant_key
+    }
+
+    /// The tenant's primary key, as text.
+    #[must_use]
+    pub fn tenant_id(&self) -> &str {
+        let Ended::V1 { tenant_id, .. } = &self.ended;
+        tenant_id
+    }
+
+    /// The ID of the user who was impersonated, as text: their
+    /// [`auth_id`](laravel::auth::Authenticatable::auth_id), which is the primary key unless your
+    /// user model says otherwise.
+    #[must_use]
+    pub fn user_id(&self) -> &str {
+        let Ended::V1 { user_id, .. } = &self.ended;
+        user_id
+    }
+
+    /// The key of whoever was impersonating the user, as text.
+    #[must_use]
+    pub fn impersonator_id(&self) -> &str {
+        let Ended::V1 {
+            impersonator_id, ..
+        } = &self.ended;
+        impersonator_id
+    }
+}
+
+/// What an [`ImpersonationEnded`] records, by the version of the package that recorded it, as
+/// [`SignedIn`] is.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "version", deny_unknown_fields)]
+enum Ended {
+    #[serde(rename = "1")]
+    V1 {
+        tenant_key: String,
+        tenant_id: String,
+        user_id: String,
+        impersonator_id: String,
+    },
+}
+
 macro_rules! tenant_event {
     ($event:ident, $kind:expr) => {
         impl $event {
@@ -786,6 +861,27 @@ pub(crate) async fn signed_in(
 ) {
     let event = ImpersonationSignedIn {
         signed_in: SignedIn::V1 {
+            tenant_key,
+            tenant_id,
+            user_id,
+            impersonator_id,
+        },
+    };
+    if let Err(error) = scope::central(laravel::event::dispatch(event)).await {
+        laravel::report(error);
+    }
+}
+
+/// Dispatches [`ImpersonationEnded`] in the central context, and reports a listener's error rather
+/// than returning it, since the visit it records is over.
+pub(crate) async fn impersonation_ended(
+    tenant_key: String,
+    tenant_id: String,
+    user_id: String,
+    impersonator_id: String,
+) {
+    let event = ImpersonationEnded {
+        ended: Ended::V1 {
             tenant_key,
             tenant_id,
             user_id,

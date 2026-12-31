@@ -1,3 +1,4 @@
+import Rollout
 import Slugs
 import StoreNames
 import Lean
@@ -9,7 +10,7 @@ import Lookup
 open Lean in
 run_cmd do
   let env ← getEnv
-  let modules := [`StoreNames, `CacheNames, `Scope, `Target, `Namespaces, `Lookup, `Rows, `Slugs]
+  let modules := [`StoreNames, `CacheNames, `Scope, `Target, `Namespaces, `Lookup, `Rows, `Slugs, `Rollout]
   let allowed := [`propext, `Quot.sound, `Classical.choice]
   for mod in modules do
     let some idx := env.getModuleIdx? mod | throwError "Missing module {mod}"

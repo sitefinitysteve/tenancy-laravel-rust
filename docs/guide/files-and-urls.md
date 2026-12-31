@@ -15,6 +15,27 @@ files.delete("offers/today.txt").await?;
 
 `files("")` lists the root. Listings contain tenant-relative names. You can also use `exists`, `write_stream`, `url` and `temporary_url`. The underlying Laravel disk must support the operation. A public URL is public, and anyone with a temporary URL can use it until it expires. Use an authorized download route for private files that need revocation.
 
+### Attachments
+
+Store an upload from a validated form with `put_file`. It picks a random name, adds the extension of the file's content, and returns the name to save in the tenant's database:
+
+```rust
+let files = tenancy::storage::disk("documents")?;
+let name = files.put_file("contracts", &form.contract).await?; // contracts/7kQ2...x9.pdf
+
+let size = files.size(&name).await?;
+let details = files.metadata(&name).await?; // size, content_type and last_modified
+let body = files.get_with_limit(&name, 20 * 1024 * 1024).await?;
+```
+
+The returned name is relative to the tenant's directory, so use it with a scoped disk, not with `laravel::storage`. Pass an empty directory for the tenant's root.
+
+`put_file_as("contracts", &form.contract, "2026.pdf")` stores the upload under your own name and replaces any file there. Don't pass the upload's `client_name`: the user chooses it, and could overwrite another file of the same tenant.
+
+`get` reads up to 8 MiB. `get_with_limit` takes your own limit in bytes, and a larger file fails with `laravel::storage::TooLarge`. A missing file fails with `laravel::storage::NotFound`.
+
+To see how many files each tenant has, and their bytes, run [`tenants:check --resources --disk documents`](/guide/commands#resource-usage).
+
 Every poll checks the original scope. Opening a disk centrally, carrying it into another tenant, or resuming a suspended operation outside its scope fails. Dropping the future stops polling it. A storage provider may have already accepted an upload. Use a new handle for each piece of work.
 
 Keep the storage root trusted. Don't create links between tenant directories, point other disks into them, or accept untrusted disk names. The wrapper rejects absolute paths, dot segments, backslashes and control characters. It doesn't intercept raw Laravel storage calls.

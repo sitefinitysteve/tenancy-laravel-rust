@@ -2,7 +2,7 @@ mod common;
 
 use common::{Project, Tenant, tenant};
 use futures_util::FutureExt;
-use laravel::model::create;
+use laravel::model::{create, update};
 use tenancy::testing::prelude::*;
 
 #[laravel::test(app = common::create)]
@@ -482,6 +482,185 @@ async fn a_tenant_thats_down_or_pending_takes_no_requests(app: Application) -> l
     assert_eq!(down.run(async { Project::query().count().await }).await?, 0);
 
     Ok(())
+}
+
+/// Puts `tenant` down until `span` from now.
+async fn down_for(
+    tenant: &mut Tenant,
+    span: impl Into<laravel::time::ZonedDateTimeArithmetic>,
+) -> laravel::Result<()> {
+    let until = laravel::now().checked_add(span)?.timestamp();
+
+    update!(tenant {
+        name: format!("Down until {until}")
+    })
+    .await
+}
+
+/// The seconds a response says to wait.
+fn retry_after(response: &laravel::testing::TestResponse) -> i64 {
+    response
+        .header("retry-after")
+        .expect("a `Retry-After` header")
+        .parse()
+        .expect("whole seconds")
+}
+
+#[laravel::test]
+async fn a_down_tenant_says_when_to_retry_only_on_its_own_responses() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = tenant("acme").await?;
+        let mut globex = tenant("globex").await?;
+        let mut initech = tenant("initech").await?;
+        down_for(&mut acme, 10.minutes()).await?;
+        down_for(&mut globex, 2.hours()).await?;
+        update!(initech { name: "Down" }).await?;
+        let open = tenant("umbrella").await?;
+
+        // However the request names its tenant, it's told about that one.
+        for (slug, longest) in [("acme", 600), ("globex", 7200)] {
+            let named = [
+                app.get("/whoami")
+                    .header("host", format!("{slug}.test"))
+                    .await,
+                app.get(format!("/{slug}/dashboard")).await,
+                app.get("/api/whoami").header("x-tenant", slug).await,
+            ];
+            for response in &named {
+                response.assert_status(503);
+                let seconds = retry_after(response);
+                assert!(
+                    (longest - 60..=longest).contains(&seconds),
+                    "{slug}: {seconds}"
+                );
+            }
+            named[2].assert_header("vary", "X-Tenant");
+        }
+        let subdomain = app.get("/whoami").for_tenant(&acme).await;
+        subdomain.assert_status(503);
+        assert!(retry_after(&subdomain) <= 600);
+
+        // A tenant that's down with no end in sight, one that's up, one that isn't there, and the
+        // central application say nothing.
+        app.get("/whoami")
+            .for_tenant(&initech)
+            .await
+            .assert_status(503)
+            .assert_header_missing("retry-after");
+        app.get("/whoami")
+            .for_tenant(&open)
+            .await
+            .assert_ok()
+            .assert_header_missing("retry-after");
+        app.get("/whoami")
+            .header("host", "nobody.test")
+            .await
+            .assert_not_found()
+            .assert_header_missing("retry-after");
+        app.get("/whoami")
+            .await
+            .assert_ok()
+            .assert_see("central")
+            .assert_header_missing("retry-after");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_retry_hint_counts_down_and_never_brings_a_tenant_back_up() -> laravel::Result<()> {
+    // A server that remembers its lookups still counts from now, not from when it looked.
+    let app = common::configure_with([("TENANCY_LOOKUP_CACHE", "3600")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = tenant("acme").await?;
+        down_for(&mut acme, 10.minutes()).await?;
+
+        let first = app.get("/whoami").for_tenant(&acme).await;
+        first.assert_status(503);
+        app.travel(5.minutes());
+        let later = app.get("/whoami").for_tenant(&acme).await;
+        later.assert_status(503);
+        assert!(retry_after(&first) - retry_after(&later) >= 299);
+        app.travel(6.minutes());
+        app.get("/whoami")
+            .for_tenant(&acme)
+            .await
+            .assert_status(503)
+            .assert_header_missing("retry-after");
+
+        // Up again, the time it was expected back isn't mentioned.
+        let mut globex = tenant("globex").await?;
+        down_for(&mut globex, 10.minutes()).await?;
+        update!(globex { name: "Up" }).await?;
+        app.get("/whoami")
+            .for_tenant(&globex)
+            .await
+            .assert_ok()
+            .assert_header_missing("retry-after");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_request_for_two_tenants_isnt_told_when_the_other_is_back() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_HEADER", "X-Tenant"), ("TENANCY_ORIGIN", "true")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+        let mut globex = tenant("globex").await?;
+        down_for(&mut globex, 10.minutes()).await?;
+
+        app.get("/api/whoami")
+            .header("origin", "https://globex.test")
+            .await
+            .assert_status(503)
+            .assert_header_present("retry-after");
+        app.get("/api/whoami")
+            .header("origin", "https://globex.test")
+            .header("x-tenant", "acme")
+            .await
+            .assert_status(503)
+            .assert_header_missing("retry-after");
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_error_about_a_down_tenant_carries_no_hint_into_other_work() -> laravel::Result<()> {
+    let app = common::create_from(
+        common::configure_providing(common::provider().public_slugs("sites"))
+            .with_env("TENANCY_CENTRAL_DOMAINS", "example.com"),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = tenant("acme").await?;
+        acme.set_public_slug("north").await?;
+        down_for(&mut acme, 10.minutes()).await?;
+
+        app.get("/whoami")
+            .header("host", "north.sites.example.com")
+            .await
+            .assert_status(503)
+            .assert_header_present("retry-after");
+        // A central page that builds the tenant's link gets the same error, and returns it. The
+        // central application isn't the one that's down.
+        app.get("/central/links/acme")
+            .header("host", "example.com")
+            .await
+            .assert_status(503)
+            .assert_header_missing("retry-after");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = common::create)]

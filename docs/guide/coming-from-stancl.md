@@ -145,6 +145,12 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 Use `tenancy::id()` for the current primary key and `TenantAware.required()` for tenant-only jobs. [Pool counts](/guide/isolation-modes#connections) belong to one process. [Migration coordination](/guide/migrations#coordinating-processes-on-one-machine) is opt-in.
 
 
+## Operator tools and events
+
+Use [filtered JSON inventory](/guide/commands#tenants-list) to inspect the catalog. Registered commands accept [`--stop-on-failure`](/guide/commands#tenants-run). You can pause and resume a [named migration](/guide/commands#rolling-a-migration-out-in-stages) on one Unix host. Use [scoped uploads](/guide/files-and-urls#attachments) and opt in to [disk counts](/guide/commands#resource-usage).
+
+Maintenance can send [`Retry-After`](/guide/tenants#saying-when-to-retry). Ending an impersonated visit explicitly dispatches [`ImpersonationEnded`](/guide/impersonation#ending-a-visit). See [events and logging](/guide/observability) for the distinction between durable lifecycle events and in-process notifications.
+
 ## Opt-in features in 0.29
 
 You can change a [public address](/guide/identification#editable-public-slugs) while keeping the tenant key stable. [Mail identity](/guide/tenants#mail-identity) and [scoped disks](/guide/files-and-urls#scoped-disks) are explicit calls inside tenant work. For scheduled commands use [`only_open()`](/guide/commands#scheduled-work-for-open-tenants). Operators can request [resource measurements](/guide/commands#resource-usage) from `tenants:check`.

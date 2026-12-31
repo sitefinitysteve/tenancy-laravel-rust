@@ -4859,3 +4859,38 @@ async fn a_mismatched_postgres_route_or_implicit_database_is_refused_before_conn
         assert!(!message.contains("private"));
     }
 }
+
+#[laravel::test]
+async fn a_command_never_follows_a_key_reassigned_after_selection() -> laravel::Result<()> {
+    use laravel::event::Event;
+    use tenancy::events::TenantCommandStarting;
+
+    async fn replace(event: Event<TenantCommandStarting>) -> laravel::Result<()> {
+        assert!(tenancy::key().is_none());
+        let original = Tenant::query().first_or_fail().await?;
+        assert_eq!(event.tenant_id, original.id.to_string());
+        original.drop_database().await?;
+        Tenant::query().delete().await?;
+        tenant("batch").await?;
+        Ok(())
+    }
+
+    let app = common::create_from(common::configure().with_events(|events, _| {
+        events.listen(replace);
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let first = tenant("batch").await?;
+        create!(Project { name: "central" }).await?;
+        app.command("tenants:run projects:report --tenant batch -- --add stale")
+            .await
+            .assert_exit_code(1);
+        let next = Tenant::query().first_or_fail().await?;
+        assert_ne!(next.id, first.id);
+        assert_eq!(next.slug, "batch");
+        assert!(next.run(names()).await?.is_empty());
+        assert_eq!(names().await?, ["central"]);
+        Ok(())
+    })
+    .await
+}

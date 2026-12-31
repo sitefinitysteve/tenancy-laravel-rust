@@ -5,10 +5,10 @@ cd "$(dirname "$0")/../proofs"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 export LEAN_PATH="$out"
-for module in CacheNames Scope Namespaces StoreNames Target Lookup Rows Slugs; do
+for module in CacheNames Scope Namespaces StoreNames Target Lookup Rows Slugs Rollout; do
     lean -DwarningAsError=true -o "$out/$module.olean" "$module.lean"
 done
 lean -DwarningAsError=true Check.lean
-for fixture in cache-names.tsv tenant-names.tsv stores.tsv scope.txt targets.txt lookup.txt rows.txt slugs.txt; do
+for fixture in cache-names.tsv tenant-names.tsv stores.tsv scope.txt targets.txt lookup.txt rows.txt slugs.txt rollouts.txt; do
     lean -DwarningAsError=true --run Cases.lean "$fixture" | diff -u "$fixture" -
 done

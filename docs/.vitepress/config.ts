@@ -76,6 +76,7 @@ export default defineConfig({
         items: [
           { text: 'Testing', link: '/guide/testing' },
           { text: 'Console commands', link: '/guide/commands' },
+          { text: 'Events and logging', link: '/guide/observability' },
         ],
       },
       {

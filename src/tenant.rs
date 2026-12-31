@@ -5,6 +5,7 @@ use std::pin::Pin;
 use std::sync::{Arc, PoisonError};
 
 use laravel::Result;
+use laravel::axum::http::header::RETRY_AFTER;
 use laravel::db::{self, Value};
 use laravel::model::{Column, IntoEager, Model, ModelList};
 use laravel::time::Timestamp;
@@ -297,6 +298,33 @@ pub trait MaintenanceMode: Tenantable {
     /// Records that the tenant is back up. The opposite of
     /// [`put_down_for_maintenance`](Self::put_down_for_maintenance).
     fn bring_up_from_maintenance(&mut self) -> impl Future<Output = Result<()>> + Send;
+
+    /// When you expect the tenant back up, or `None`, the default, when you can't say. While the
+    /// tenant is down, its `503` responses carry the seconds left until then in `Retry-After`:
+    ///
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::MaintenanceMode;
+    /// impl MaintenanceMode for Tenant {
+    ///     fn maintenance_ends_at(&self) -> Option<Timestamp> {
+    ///         self.down_since.map(|since| since + 30.minutes())
+    ///     }
+    ///
+    ///     // ...
+    /// #     fn is_down_for_maintenance(&self) -> bool { self.down_since.is_some() }
+    /// #     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> { Ok(()) }
+    /// }
+    /// # fn main() {}
+    /// ```
+    ///
+    /// It's only a hint for whoever sent the request. The tenant stays down until it's brought back
+    /// up, and once the time has passed, the header is left out.
+    fn maintenance_ends_at(&self) -> Option<Timestamp> {
+        None
+    }
 }
 
 /// Tenants created ahead of time, with their databases built, waiting for a customer to claim
@@ -1533,6 +1561,8 @@ pub(crate) struct Entry {
     pub server: Option<String>,
     pub isolation: Selection,
     pub down: bool,
+    /// When a tenant that's down is expected back up, for the `Retry-After` of its responses.
+    pub down_until: Option<Timestamp>,
     pub pending: bool,
     /// What lets the package's own provisioning bind the tenant before it's ready. Only
     /// `provisioning` sets it, and never on an entry it hands out.
@@ -1571,6 +1601,25 @@ impl Entry {
         Ok(self)
     }
 
+    /// The tenant, as [`open`](Self::open) gives it, for the request that named it. Only here does
+    /// a `503` say when to try again: anywhere else, the error could become the response of
+    /// another tenant's request, or a central one's, and that response would carry this tenant's
+    /// maintenance.
+    pub(crate) fn open_to_request(self) -> Result<Self> {
+        let until = self.down_until;
+
+        self.open().map_err(|error| {
+            // A pending tenant's `404` never says that it's down as well.
+            if !error.is::<crate::http::TenantDownForMaintenance>() {
+                return error;
+            }
+            match until.and_then(seconds_until) {
+                Some(seconds) => error.with_header(RETRY_AFTER, seconds),
+                None => error,
+            }
+        })
+    }
+
     /// The tenant, as neither down nor pending. The [`Catalog`] knows whether it's either.
     pub(crate) fn of<T: Tenantable>(tenant: &T) -> Self {
         Self {
@@ -1590,10 +1639,19 @@ impl Entry {
                 },
             },
             down: false,
+            down_until: None,
             pending: false,
             permit: None,
         }
     }
+}
+
+/// The whole seconds left until `at` by Laravel's clock, rounded up so nobody is told to come back
+/// early, or `None` once it has passed.
+fn seconds_until(at: Timestamp) -> Option<i64> {
+    let left = at.duration_since(laravel::now().timestamp());
+
+    (left.is_positive()).then(|| left.as_secs() + i64::from(left.subsec_nanos() > 0))
 }
 
 type Admission = Arc<
@@ -1676,6 +1734,7 @@ type PendingOf = Arc<dyn Fn(&dyn Any) -> bool + Send + Sync>;
 /// What the provider turns on for the application's tenant model, beyond [`Tenantable`].
 pub(crate) struct Abilities<T> {
     pub down: Option<fn(&T) -> bool>,
+    pub down_until: Option<fn(&T) -> Option<Timestamp>>,
     pub pending: Option<fn(&T) -> bool>,
     pub maintain: Option<fn(Entry, bool) -> Boxed<()>>,
     pub pool: Option<Pending>,
@@ -1688,6 +1747,7 @@ impl<T> Default for Abilities<T> {
     fn default() -> Self {
         Self {
             down: None,
+            down_until: None,
             pending: None,
             maintain: None,
             pool: None,
@@ -1702,6 +1762,7 @@ impl<T> Clone for Abilities<T> {
     fn clone(&self) -> Self {
         Self {
             down: self.down,
+            down_until: self.down_until,
             pending: self.pending,
             maintain: self.maintain,
             pool: self.pool,
@@ -1715,6 +1776,7 @@ impl<T> Clone for Abilities<T> {
 impl<T: MaintenanceMode> Abilities<T> {
     pub(crate) fn maintenance_mode(&mut self) {
         self.down = Some(T::is_down_for_maintenance);
+        self.down_until = Some(T::maintenance_ends_at);
         self.maintain = Some(|tenant, down| Box::pin(maintain::<T>(tenant, down)));
     }
 }
@@ -1936,9 +1998,11 @@ async fn maintain<T: MaintenanceMode>(selected: Entry, down: bool) -> Result<()>
 impl Catalog {
     pub fn of<T: Tenantable>(abilities: &Abilities<T>) -> Self {
         let (down, pending) = (abilities.down, abilities.pending);
+        let down_until = abilities.down_until;
         // The tenant, as down or pending when the provider turns those on and it is.
         let entry = move |tenant: &T| Entry {
             down: down.is_some_and(|down| down(tenant)),
+            down_until: down_until.and_then(|until| until(tenant)),
             pending: pending.is_some_and(|pending| pending(tenant)),
             ..Entry::of(tenant)
         };
@@ -2067,6 +2131,7 @@ mod tests {
                 server: None,
                 isolation: Selection::Stored(crate::Isolation::Database),
                 down: false,
+                down_until: None,
                 pending: false,
                 permit: None,
             };

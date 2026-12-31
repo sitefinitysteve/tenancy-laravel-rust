@@ -264,6 +264,28 @@ laravel tenants:down --tenant acme
 laravel tenants:up --tenant acme
 ```
 
+### Saying when to retry
+
+If you know when the tenant will be back, return the time from `maintenance_ends_at`. Here every maintenance is expected to take half an hour:
+
+```rust
+use laravel::prelude::*;
+
+impl MaintenanceMode for Tenant {
+    // ...
+
+    fn maintenance_ends_at(&self) -> Option<Timestamp> {
+        self.down_since.map(|since| since + 30.minutes())
+    }
+}
+```
+
+To choose the time for each maintenance, keep it in a nullable timestamp column of its own and return that.
+
+The tenant's `503` responses then have a `Retry-After` header with the seconds left. Clients and search engines use it to decide when to try again. It's also on the response when you [render the error yourself](/guide/identification#custom-error-pages).
+
+The header is only a hint. The tenant stays down until you bring it back up, and once the time has passed the header is left out. It's only on responses to requests that named this tenant. Other tenants, your central application, and pending or missing tenants never send it. A tenant's `503` that reaches other work, such as a central page building the tenant's link, doesn't carry it either. When `TENANCY_LOOKUP_CACHE` is on, a changed time can take that long to reach every process, as going down does.
+
 Omitting `--tenant` applies the command to every tenant. Without `.maintenance_mode()` on `TenancyServiceProvider`, `tenants:down` and `tenants:up` return an error telling you to add it. If you use [`TENANCY_LOOKUP_CACHE`](/guide/identification#remembering-the-tenant), cached servers will pick up the maintenance change once the cache entry expires.
 
 ## Pending tenants
@@ -538,6 +560,8 @@ Build the message in the sending job so it uses the settings at execution. The r
 
 ## Events
 
+For command, migration rollout and disk scan notifications, see [events and logging](/guide/observability). Those hooks are best effort and cannot enter tenant scope.
+
 The package dispatches an event as a tenant's database is built, migrated and dropped, and as a tenant goes down for maintenance and comes back up. Each event names the tenant by its key and primary key:
 
 | Event | When |
@@ -548,6 +572,7 @@ The package dispatches an event as a tenant's database is built, migrated and dr
 | `MaintenanceModeEnabled` | `tenants:down` put the tenant down. |
 | `MaintenanceModeDisabled` | `tenants:up` brought it back up. |
 | `ImpersonationSignedIn` | Someone signed in through [an impersonation link](/guide/impersonation). |
+| `ImpersonationEnded` | Someone ended an impersonation with [`finish`](/guide/impersonation#ending-a-visit). |
 | `TenantReady` | A tenant is ready for its customer: its [provisioning](/guide/provisioning) finished, or a sign-up was handed it with [`pull_pending`](#pending-tenants). See [below](#tenantready). |
 | `TenantDeprovisioned` | A tenant's [teardown](#tearing-a-tenant-down-now) finished. See [below](#tenantdeprovisioned). |
 
@@ -575,13 +600,14 @@ Listeners run in the central context, once the work is done. Outside a transacti
 
 On SQLite, a tenant's database is created or claimed only once the tenant is committed: SQLite gives a rolled-back row's primary key to the next row, which would be handed the database. Inside a central transaction, and from work that can't see the tenant's row, such as another tenant's work inside the transaction that creates it, `create_database()` only migrates a database that's already the tenant's own, and returns an error otherwise, even for an empty file that's already there. Create the database once the transaction commits. A tenant isn't built or migrated inside a transaction on its own database either: `migrate()` and `create_database()` return an error there, before they change anything.
 
-`tenants:down` and `tenants:up` make each tenant's change in a transaction of its own, and dispatch `MaintenanceModeEnabled` or `MaintenanceModeDisabled` once it has committed. A listener's error is shown for that tenant, and the command goes on to the next. `ImpersonationSignedIn` is dispatched once the admin is signed in, whatever transaction is around it, and a listener's error is reported rather than returned, so the sign-in still goes through.
+`tenants:down` and `tenants:up` make each tenant's change in a transaction of its own, and dispatch `MaintenanceModeEnabled` or `MaintenanceModeDisabled` once it has committed. A listener's error is shown for that tenant, and the command goes on to the next. `ImpersonationSignedIn` is dispatched once the admin is signed in, whatever transaction is around it, and a listener's error is reported rather than returned, so the sign-in still goes through. `ImpersonationEnded` works the same way, once the user is signed out.
 
 | Event | No transaction | Central transaction | Rolled back | A listener's error |
 | --- | --- | --- | --- | --- |
 | `DatabaseCreated`, `DatabaseMigrated`, `DatabaseDropped` | At once | After it commits | Dropped | Returned by the call, or by the transaction as `AfterCommitError` |
 | `MaintenanceModeEnabled`, `MaintenanceModeDisabled` | After the change commits | After the change commits, in a transaction of its own | Not dispatched if the change's own transaction rolls back; still dispatched if yours around the command does | Shown by the command for that tenant |
 | `ImpersonationSignedIn` | After sign-in | After sign-in | Dispatched | Reported |
+| `ImpersonationEnded` | After sign-out | After sign-out | Dispatched | Reported |
 
 `TenantReady` and `TenantDeprovisioned` work differently, and have sections of their own: [`TenantReady`](#tenantready) and [`TenantDeprovisioned`](#tenantdeprovisioned).
 

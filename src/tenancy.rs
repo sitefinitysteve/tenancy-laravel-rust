@@ -328,7 +328,7 @@ impl Tenancy {
             Box::pin(crate::lifecycle::admit(self, &tenant)).await?;
         }
 
-        tenant.open()
+        tenant.open_to_request()
     }
 
     /// Whether `key` is reserved.
@@ -360,7 +360,7 @@ impl Tenancy {
     /// to be central.
     pub(crate) async fn find_by_host(&self, host: &str) -> Result<Entry> {
         if let Some(slug) = crate::slugs::from_host(self, host) {
-            return crate::slugs::resolve(self, &slug).await;
+            return crate::slugs::find(self, &slug).await?.open_to_request();
         }
         match self.subdomain(host) {
             Some(key) => self.find_or_404(&key).await,
@@ -391,7 +391,7 @@ impl Tenancy {
             Box::pin(crate::lifecycle::admit(self, tenant)).await?;
         }
 
-        tenant.map(Entry::open).transpose()
+        tenant.map(Entry::open_to_request).transpose()
     }
 
     /// The tenant a request named with `name` within the last `TENANCY_LOOKUP_CACHE`.
@@ -2753,6 +2753,7 @@ mod tests {
             server: None,
             isolation: Selection::Configured,
             down: false,
+            down_until: None,
             pending: false,
             permit: None,
         };

@@ -1,115 +1,152 @@
+---
+pageClass: package-comparison
+---
+
 <div id="versus-stancl-tenancy"></div>
 
 # Versus the competition
 
-This package, jonobuilds and Tenantry run on Laravel Rust. **stancl/tenancy runs on Laravel PHP.**
+Compare three Laravel Rust packages. We checked the code, tests and guides for [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0) on 31 December 2026. See [platform support](/guide/platforms) for hosting requirements.
 
-On 31 December 2026, we compared the source, documentation and tests for [stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2), [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0). The table compares built-in features, even where the commands have different names. For database and hosting requirements, see [Platform support](/guide/platforms). For API equivalents, see [Coming from stancl/tenancy (PHP)](/guide/coming-from-stancl).
+✅ Supported · 🟡 Partial · ❌ Missing · ➖ Not applicable
 
-For the PostgreSQL routing row, the comparison covers a built-in setting that separates a generated SQL role from its connection username. [Stancl's PostgreSQL manager](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Database/Concerns/ManagesPostgresUsers.php#L28-L37) creates the user under the configured username. [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/postgres_roles.rs#L1056-L1062) uses the role as the username. [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L282-L305) changes the database in the URL. A shared provider login or custom adapter is outside this comparison.
+**Tenant isolation comes first.** ⚠️ marks a risk to watch for when using or adding a feature.
 
-✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here · — not compared
+This comparison covers Tenancy `0.30` for Laravel Rust `0.7`.
 
-| Feature | This package (Rust) | [stancl/tenancy v4 (PHP)](https://github.com/archtechx/tenancy) | [jonobuilds (Rust)](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry (Rust)](https://github.com/redhaven-oss/tenantry) | Notes |
-| --- | :---: | :---: | :---: | :---: | --- |
-| **Framework support and tenant management** | | | | | |
-| Laravel Rust 0.7 | ✅ | ➖ | ✅ | ✅ | This package and [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/Cargo.toml#L69) accept 0.7.x. [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/Cargo.toml#L56-L60) pins the framework and workflow crates to 0.7.0. |
-| Per-query tenant check | ✅ | ❌ | ✅ | 🟡 | This package [refuses a query](/guide/isolation#what-s-guaranteed) on a tenant connection outside its owner’s scope, even if another task kept the connection. Tenantry [checks the connection against the current tenant](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L367-L375) when one is present. |
-| Database ownership record | ✅ | ❌ | 🟡 | ❌ | Every tenant database or schema [records its tenant's id](/guide/tenants#whose-database-it-is) by default ([`tenants:adopt`](/guide/commands#tenants-adopt) for pre-0.17 DBs). jonobuilds [tracks database identity](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/database-identity.md#turning-it-on) on its built-in model. Custom models opt in. |
-| Strict unscoped-query mode | ✅ | ❌ | 🟡 | 🟡 | [`TENANCY_STRICT`](/guide/central#strict-mode) rejects any query outside a tenant scope or `tenancy::central(..)`; jonobuilds only blocks tenant tables on central. Tenantry guards registered tenant tables |
-| Tenant pool budget | ✅ | ❌ | 🟡 | ❌ | [`TENANCY_MAX_OPEN_TENANTS`](/guide/isolation-modes#connections) sets a target per process. Idle pools are evicted on demand. Nested work can exceed the target even when [`TENANCY_OPEN_TENANT_WAIT`](/guide/isolation-modes#a-limit-that-holds-under-load) waits for room; jonobuilds only caps idle cached connections. Tenantry limits connections within each pool with `TENANT_DATABASE_MAX_CONNECTIONS` |
-| Reserved tenant keys | ✅ | ❌ | ✅ | ❌ | Built-in list (`www`, `api`, `admin`, …), nested central domains, [`TENANCY_RESERVED_KEYS`](/guide/identification#reserved-keys), `tenancy::is_reserved`, and [`TenantKey`](/guide/tenants#validating-keys-at-sign-up) |
-| Durable workflows | 🟡 | ➖ | 🟡 | 🟡 | Laravel Rust only. This package and jonobuilds store runs in central and require wrapping steps ([`tenancy::workflow`](/guide/queues#workflows) / `workflows::as_tenant`). Tenantry [keeps database workflow stores central](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/lib.rs#L464-L487) when tenant databases are enabled. You supply the tenant scope for each step |
-| Laravel Rust AI streaming helper | ❌ | ➖ | ✅ | ❌ | jonobuilds offers [`ai::stream`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/ai.md#L34-L59) for tools and callbacks. This package documents [conversation history and attachments](/guide/search#conversation-history). |
-| `make:tenant-migration` | ✅ | ❌ | ❌ | ✅ | This package writes to `database/migrations/tenant`. Tenantry calls it [`tenants:make-migration`](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/commands.rs#L384-L418) and uses the registered migrations folder. |
-| `tenants:sync` | ✅ | ❌ | ✅ | ❌ | Reconciles [synced resources](/guide/syncing#bulk-writes-and-repairing-drift) across tenants |
-| `tenants:drop` | ✅ | ❌ | ✅ | ❌ | Drops tenant databases or schemas from the CLI. jonobuilds uses `tenants:drop-database` for one database at a time. |
-| CLI tenant selection for your own commands | ✅ | ✅ | 🟡 | ❌ | [`tenancy::console::Tenants`](/guide/commands#writing-a-command-of-your-own) adds `--tenant` and `--skip-tenant`. [`only_open()`](/guide/commands#scheduled-work-for-open-tenants) checks availability before and after binding. Stancl provides [`HasTenantOptions`](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Concerns/HasTenantOptions.php#L12-L32). jonobuilds lets you [repeat `--tenant`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/reference/console-commands.md#L38) on `tenants:run`, `tenants:backup` and `tenants:sync`. Tenantry’s [`--tenants`](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/commands.rs#L206-L221) applies to built-in commands. |
-| `tenants:check` | ✅ | ❌ | ✅ | ❌ | [Checks tenant configuration, databases, migrations and worker settings](/guide/commands#tenants-check). Use `--require-migrated` to stop a deployment if migrations are pending. jonobuilds calls its diagnostic command [`tenants:doctor`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/reference/console-commands.md). |
-| Per-tenant usage report | 🟡 | ❌ | ✅ | ❌ | [`tenants:check --resources`](/guide/commands#resource-usage) reports local leases, storage bytes and database sessions where measurable. [`tenants:usage`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/commands.rs#L270-L307) in jonobuilds reports database size and optionally disk usage. |
-| Tenant settings | ✅ | ❌ | ✅ | ✅ | [`tenant.settings()`](/guide/tenants#settings) and `tenancy::settings()`, kept by the tenant's primary key, so a later tenant given the key reads none. Tenantry stores settings in the tenant’s JSON `data` column |
-| Closing tenants | ✅ | ❌ | 🟡 | ❌ | [`close_in`](/guide/tenants#closing-tenants) / `reopen` with hourly `tenants:prune`, which [takes up a teardown that stopped partway](/guide/tenants#when-a-teardown-stops-partway), and [`deprovision`](/guide/tenants#tearing-a-tenant-down-now) to tear a tenant down now and keep its row; experimental in jonobuilds (tracked by key) |
-| Cleanup of shared rows on tenant deletion | 🟡 | — | ❌ | ✅ | In [rows mode](/guide/isolation-modes#shared-tables), call `tenant.drop_database()` explicitly before deleting the tenant. Resumable teardown is unavailable. jonobuilds leaves shared rows to [your deletion handler](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/scheduled-deletion.md#L51). Tenantry [removes rows from registered tables](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#L183-L197). Use foreign keys to cover concurrent writes. |
-| Staged migration rollouts | ✅ | ❌ | ✅ | ❌ | [`tenants:migrate --first acme --chunk 50`](/guide/commands#rolling-a-migration-out-in-stages) stops after the first stage with a failure, and `--plan` shows the stages first |
-| Signed URLs for one tenant | ✅ | ❌ | ✅ | ❌ | [`tenancy::url::signed_route`](/guide/files-and-urls#signed-urls-for-one-tenant) signs the tenant's primary key into the URL |
-| Backups and restore | ❌ | ❌ | 🟡 | ❌ | Not here yet (Laravel Rust 0.7 has no data dump); jonobuilds has `tenants:backup` and experimental `tenants:restore` |
-| [**Tenants**](/guide/tenants) | | | | | |
-| Tenant model | ✅ | ✅ | ✅ | ✅ | Any model with [`impl Tenantable`](/guide/tenants) |
-| `data` column, virtual attributes | ➖ | ✅ | ➖ | 🟡 | The tenant model uses ordinary typed columns. Tenantry exposes JSON `data` directly |
-| Current tenant | ✅ | ✅ | ✅ | ✅ | `Tenant::current()`, or [`Current<Tenant>`](/guide/tenants#the-current-tenant) (`Option<Current<Tenant>>` on shared routes) |
-| Tenant key generators | ➖ | ✅ | ➖ | ✅ | The key comes from the tenant model's `route_key`, so you can generate UUIDs/ULIDs however you like. Tenantry generates a UUID by default |
-| Run code as a tenant | ✅ | ✅ | ✅ | ✅ | [`tenant.run(..)`](/guide/running-as-a-tenant) and `try_run(..)` |
-| Run code as central | ✅ | ✅ | ✅ | ✅ | `tenancy::central(..)` |
-| Separate central connection | ✅ | ✅ | ✅ | ✅ | Uses the default connection; [`TENANCY_STRICT`](/guide/central#strict-mode) rejects unscoped work |
-| `initialize()`, `end()`, `reinitialize()` | ✅ | ✅ | ✅ | ✅ | [`tenant.run(..)`](/guide/running-as-a-tenant) does the same job as one scope. A global switch can't work here: requests run at the same time, so one tenant's switch would leak into another's request ([why](/guide/design)) |
-| Event system and job pipelines | ✅ | ✅ | ✅ | 🟡 | Queueable [lifecycle events](/guide/tenants#events), with [`TenantReady`](/guide/tenants#tenantready) and [`TenantDeprovisioned`](/guide/tenants#tenantdeprovisioned) saved with the change they announce and delivered at least once. An event's `run` enters the tenant only while it's still the one the event is about. A `#[listener(queued)]` can start a [chain](/guide/queues#chains-and-batches) whose jobs each check their tenant, and jobs can [wait out maintenance](/guide/queues#waiting-out-maintenance). [Provisioning](/guide/provisioning) and [teardowns](/guide/tenants#when-a-teardown-stops-partway) resume after a failure. [Impersonation](/guide/impersonation) announces sign-in only, with no end event. You can [hold a ready tenant for export](/guide/tenants#holding-a-tenant-for-export). Tenantry dispatches lifecycle events. |
-| `Tenancy::$findWith` | ✅ | ✅ | ✅ | ❌ | [`.find_with((Tenant::plan, Tenant::domains))`](/guide/tenants#loading-relations-with-the-tenant) on `TenancyServiceProvider` |
-| Pending tenants | ✅ | ✅ | 🟡 | ❌ | Opt-in [`HasPending`](/guide/tenants#pending-tenants) with `pull_pending` and `tenants:pending-*` (no `--older-than-days`); jonobuilds doesn't support MySQL |
-| Maintenance mode for one tenant | ✅ | ✅ | ✅ | ✅ | Opt-in [`MaintenanceMode`](/guide/tenants#maintenance-mode) + `.maintenance_mode()`, typed `TenantDownForMaintenance` (`503`) |
-| `tenants:down`, `tenants:up` | ✅ | ✅ | ✅ | ✅ | Backed by [`MaintenanceMode`](/guide/tenants#maintenance-mode) |
-| [**Keeping tenants apart**](/guide/isolation) | | | | | |
-| Database per tenant | ✅ | ✅ | ✅ | ✅ | Default mode; supports PostgreSQL, MySQL, and SQLite |
-| PostgreSQL schema per tenant | ✅ | ✅ | ❌ | ❌ | [`TENANCY_ISOLATION=schema`](/guide/isolation-modes#a-schema-for-each-tenant) |
-| Mixed PostgreSQL schemas and databases | ✅ | ❌ | ❌ | ❌ | [Choose per tenant](/guide/isolation-modes#mixing-schemas-and-databases) at signup and migrate both kinds with one command. Stancl [selects one manager per driver](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Database/DatabaseConfig.php#L392-L423). [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/choosing-a-mode.md#L9-L25) and [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#L5-L10) offer dedicated databases and shared tables. |
-| PostgreSQL username suffix for generated tenant logins ([PlanetScale](/guide/planetscale)) | ✅ | ❌ | ❌ | ❌ | [`TENANCY_POSTGRES_USERNAME_SUFFIX`](/guide/isolation-modes#postgresql-connection-usernames) routes connections while keeping SQL roles unchanged. Compares built-in routing for tenant-specific logins only. |
-| PostgreSQL role per tenant schema | ✅ | ✅ | ❌ | ❌ | `TENANCY_SCHEMA_ROLES=true`; with [`TENANCY_SCHEMA_USERS`](/guide/isolation-modes#a-user-for-each-tenant), each tenant's connection signs in as its role, so it can't reset its way out |
-| PostgreSQL row-level security | ✅ | ✅ | ❌ | ❌ | [`TENANCY_ISOLATION=rows`](/guide/isolation-modes#shared-tables) |
-| Single-DB tenancy (MySQL, SQLite) | ❌ | ✅ | 🟡 | ✅ | Laravel Rust has no global model scopes; jonobuilds has an experimental `for_tenant()` mode with best-effort write guards. Tenantry checks SQL on registered tables. See its [guard limits](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#limits) for bound values |
-| MySQL user per tenant database | ✅ | ✅ | ✅ | 🟡 | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#what-a-database-doesn-t-stop-on-mysql), with passwords derived from `APP_KEY`. Tenantry accepts credentials through `tenant_connection` if you create the user |
-| PostgreSQL role per tenant database | ✅ | ✅ | ✅ | 🟡 | [`TENANCY_DATABASE_USERS`](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql) on PostgreSQL 15+ gives each tenant its own login. Check `CONNECT` grants on central and other databases. jonobuilds [requires PostgreSQL 16+](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/choosing-a-mode.md#L29) for generated roles. Tenantry accepts credentials through `tenant_connection` if you create the role |
-| Microsoft SQL Server | ➖ | ✅ | ➖ | ➖ | Laravel Rust has no SQL Server driver |
-| Dedicated database server | ✅ | ✅ | ✅ | ✅ | [`database_server`](/guide/tenants#a-database-server-of-the-tenant-s-own). Tenantry lets you [choose a connection per tenant](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/lib.rs#L311-L339) |
-| Custom database names | ✅ | ✅ | 🟡 | ✅ | Per-tenant column via [`Database::column`](/guide/tenants#the-tenant-s-database); jonobuilds uses a prefix + key. Tenantry [accepts a custom database URL](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L195-L206) via `tenant_connection` |
-| Create and drop tenant databases | ✅ | ✅ | ✅ | ✅ | `create_database()`, `drop_database()` |
-| Hardened tenant connections | ✅ | ✅ | ✅ | 🟡 | Always on. A tenant database that holds your tenants table (your central database, or a copy of it), that another tenant already uses, or that records another tenant as its owner, is refused before its first use. Every fresh connection re-checks ownership before running queries, and pools are [checked again](/guide/isolation) once a minute, or on every use with `TENANCY_CHECK_INTERVAL=0`. Tenantry checks that the tenant exists but [allows a custom connection to central](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/database.rs#L342-L381) |
-| Block SQLite `ATTACH` | ✅ | ✅ | ✅ | ✅ | Always on: a tenant's SQLite connection [refuses](/guide/isolation#what-s-guaranteed) `ATTACH`, `DETACH` and `VACUUM INTO`, and only those statements, so a column named `attach` still works. Tenantry [blocks `ATTACH`](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/crates/guard/src/lib.rs#L827-L842) on tenant connections |
-| Drop tenant DBs on `migrate:fresh` | ❌ | ✅ | ❌ | ❌ | Laravel Rust 0.7 has no event before `migrate:fresh` drops tables. Run [`tenants:drop`](/guide/commands#tenants-drop) first |
-| [**Identification and routes**](/guide/identification) | | | | | |
-| By subdomain | ✅ | ✅ | ✅ | ✅ | Enabled automatically. Choose eligible roots with `TENANCY_SUBDOMAIN_ROOTS`. [Editable public slugs](/guide/identification#editable-public-slugs) keep the internal key stable. |
-| By custom domain | ✅ | ✅ | ✅ | ✅ | [`find_by_domain`](/guide/identification#a-domain-of-the-tenant-s-own) |
-| Single-domain tenants | ✅ | ✅ | ✅ | ✅ | |
-| By URL path | ✅ | ✅ | ✅ | ✅ | [`IdentifyTenantByPath`](/guide/identification#a-path-that-names-the-tenant) |
-| By request header | ✅ | ✅ | ✅ | ✅ | [`TENANCY_HEADER`](/guide/identification#a-header-that-names-the-tenant) (`api` routes only) |
-| By cookie or query string | ➖ | ✅ | 🟡 | ✅ | Skipped here (cookies risk cross-tenant hijacking; use a [header](/guide/identification#a-header-that-names-the-tenant)); jonobuilds supports query strings only. Tenantry supports both |
-| By `Origin` header | ✅ | ✅ | ✅ | ✅ | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) (`api` routes only) |
-| Cached tenant lookups | ✅ | ✅ | ❌ | ❌ | [`TENANCY_LOOKUP_CACHE`](/guide/identification#remembering-the-tenant) |
-| Early identification | ➖ | ✅ | ➖ | ➖ | No controller constructors run before middleware |
-| Central, tenant, universal routes | ✅ | ✅ | ✅ | ✅ | [`RequireCentral` and `RequireTenant`](/guide/identification#tenant-routes-and-central-routes) |
-| Session scoping | ✅ | ✅ | ✅ | ✅ | Automatic for domains and [stateful API sessions](/guide/identification#sessions). Use [`ScopeSessions`](/guide/identification#sessions-with-path-identification) for paths. jonobuilds [checks for `BindSessionToTenant`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/authentication.md#L43-L49) at startup with `stateful_api()` by default. |
-| Route cloning | ➖ | ✅ | ➖ | ➖ | Handlers are plain functions, so register them in each group or leave them [universal](/guide/identification#tenant-routes-and-central-routes) |
-| Cross-domain redirect | ✅ | ✅ | ✅ | ✅ | Redirect to [`tenant.url(..)`](/guide/files-and-urls#urls) |
-| **Bootstrappers** | | | | | |
-| Database | ✅ | ✅ | ✅ | ✅ | Connections follow the async scope automatically |
-| Sessions in tenant database | ✅ | ✅ | ❌ | ✅ | Works automatically with `SESSION_DRIVER=database` |
-| Cache | ✅ | ✅ | ✅ | 🟡 | The [`tenant-memory`, `tenant-database` and `tenant-redis`](/guide/cache#tenant-stores) stores scope every value, lock and rate limit, including Laravel's password resets and login throttles. [`TenantStore`](/guide/cache#your-own-store) wraps your own. The [Lean model](/guide/isolation#isolation-proofs) proves cache names stay distinct across owners. Tenantry’s manual [`key()`](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L503-L523) includes a generation so a reused tenant ID gets fresh keys. Use `tenancy::cache::key` for [memoized keys](/guide/cache#memoized-values) and Laravel's own shared stores. Strict mode rejects a default that fails over from a tenant database to a shared store. On stock Laravel Rust 0.7.0 with a tenant default, a [queued job](/guide/cache#queued-jobs) marked `unique` can stop dispatching for good, `unique_for` stays locked until it expires, and `debounce_for` holds nothing back |
-| Filesystem | 🟡 | ✅ | 🟡 | 🟡 | Open a [scoped disk](/guide/files-and-urls#scoped-disks) or prefix paths. Raw disks remain shared. jonobuilds provides [`TenantDisk`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/storage.md) with bulk deletion. Tenantry uses `path()` |
-| Asset controller & `Storage::url()` | 🟡 | ✅ | 🟡 | ❌ | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenant-s-files) serves public files. [Scoped disks](/guide/files-and-urls#scoped-disks) offer `url` and `temporary_url` where supported; jonobuilds has `TenantDisk` URLs but no asset route |
-| Queue | 🟡 | ✅ | 🟡 | 🟡 | Opt-in per job via [`TenantAware`](/guide/queues) (this package and jonobuilds) or `in_tenant` (Tenantry). Automatic in v4. On Laravel Rust 0.7.0 our optional [queue component](/guide/queue-cache) keeps worker controls, error counts, unique locks and debounce in Redis while the default cache stays isolated. `TenantAware.required()` refuses central dispatch. |
-| Root URL | ✅ | ✅ | ✅ | ✅ | [`tenant.url(..)`](/guide/files-and-urls#urls) |
-| URL generator (`{tenant}` defaults) | 🟡 | ✅ | 🟡 | 🟡 | Explicit [`tenancy::url::to`](/guide/files-and-urls#urls) (jonobuilds has `urls::to`); Laravel's own helpers aren't rewritten. Tenantry uses `Tenant::url` |
-| Log channel | 🟡 | ✅ | 🟡 | ❌ | Tenant key on log lines/spans, no per-tenant log files (this package and jonobuilds) |
-| Tenant config | ➖ | ✅ | 🟡 | 🟡 | App config is process-wide; use [`Current<Tenant>`](/guide/tenants#the-current-tenant) or [tenant settings](/guide/tenants#settings) (jonobuilds also uses a settings store) |
-| Mail | 🟡 | ✅ | 🟡 | ❌ | [`tenancy::mail::message`](/guide/tenants#mail-identity) applies approved sender and reply addresses inside a tenant scope. jonobuilds provides [`settings::mail_from()`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/settings.md#L56-L76) for explicit messages. Queued delivery runs outside the tenant. |
-| Broadcasting | 🟡 | ✅ | 🟡 | 🟡 | Prefixed channels with [`TenantChannel`](/guide/broadcasting#authorizing-a-tenant-s-channel) auth, no per-tenant Reverb credentials (same in jonobuilds) |
-| Redis | 🟡 | ✅ | 🟡 | 🟡 | The [`tenant-redis`](/guide/cache#tenant-redis) cache store is scoped for you; direct `laravel::redis` commands need a manual [`tenancy::redis::key`](/guide/cache#redis) prefix. jonobuilds prefixes its Redis cache store but not direct commands. Tenantry uses `key()` |
-| Scout | 🟡 | ✅ | ❌ | ❌ | Default `database` engine [searches only tenant rows](/guide/search); semantic search needs [`SEARCH_QUEUE` off](/guide/search#semantic-search); external engines share one index |
-| [**Migrations**](/guide/migrations) **and** [**commands**](/guide/commands) | | | | | |
-| Tenant migrations | ✅ | ✅ | ✅ | ✅ | `database/migrations/tenant`. Optional same-host coordination covers builds, fresh, migrations and drops. |
-| `tenants:list` | ✅ | ✅ | ✅ | ✅ | |
-| `tenants:migrate` | ✅ | ✅ | ✅ | ✅ | |
-| Parallel migrations | ✅ | ✅ | 🟡 | ❌ | `--concurrency N`; jonobuilds only parallelizes batches via `--rolling` |
-| `--skip-failing` | ➖ | ✅ | ➖ | ➖ | Migrations continue after a failure within the current stage. A [staged rollout](/guide/commands#rolling-a-migration-out-in-stages) stops before the next stage. [Tenantry also continues after a failure](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/commands.rs#L141-L157) |
-| `--skip-tenants` | ✅ | ✅ | ❌ | ❌ | `--skip-tenant` (repeatable) |
-| `tenants:migrate-fresh` | ✅ | ✅ | ✅ | ❌ | |
-| `tenants:seed` | ✅ | ✅ | ✅ | ✅ | |
-| `tenants:rollback` | ➖ | ✅ | ➖ | ➖ | Laravel Rust migrations are forward-only |
-| `tenants:run` | 🟡 | ✅ | 🟡 | ❌ | [Register your commands](/guide/commands#tenants-run) to run them one tenant at a time. jonobuilds also includes [`auth:prune-tokens`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/authentication.md#L88-L94) in database-per-tenant mode. |
-| `tenant:tinker` | ➖ | ✅ | ➖ | ➖ | Laravel Rust has no `tinker` |
-| Tenant schema dumps | ✅ | ✅ | ❌ | ❌ | [`tenants:dump`](/guide/migrations#schema-dumps) |
-| **Features and integrations** | | | | | |
-| User impersonation | ✅ | ✅ | ✅ | ✅ | [`tenancy::impersonation`](/guide/impersonation): [sign in from central](/guide/impersonation#signing-in) with one route, and [record who's impersonating](/guide/impersonation#who-s-impersonating). Redeemed visits support eligibility checks and fresh sessions. |
-| Testing helpers | ✅ | ✅ | ✅ | 🟡 | [`for_tenant` and `with_tenant_session`](/guide/testing). Tenantry [isolates test databases](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L207-L213) and uses ordinary `run` and HTTP requests in tests. A test can lend its database namespace to a worker. |
-| Resource syncing | 🟡 | ✅ | 🟡 | ❌ | [One-way](/guide/syncing) from central (`database`/`schema` only, no soft deletes); jonobuilds is experimental one-way via `tenants:sync` |
-| Vite, `tenant_asset()` | 🟡 | ✅ | 🟡 | ❌ | [`tenancy::storage::asset`](/guide/files-and-urls#serving-a-tenant-s-files) for tenant files (jonobuilds uses `TenantDisk` URLs); no `tenant_asset()` helper |
-| Inertia | ✅ | ✅ | ✅ | ✅ | Works as it is: pages render inside the tenant's request |
-| Telescope tags | ➖ | ✅ | ➖ | ➖ | No Telescope in Laravel Rust |
+## Framework and tenant management
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| Laravel Rust 0.7 | ✅<br>0.7.x | ✅<br>[Pinned to 0.7.0](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/Cargo.toml#L56-L60), including workflows. | ✅<br>[0.7.x](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/Cargo.toml#L69) |
+| Per-query tenant check | ✅<br>[Requires the owner’s scope](/guide/isolation#what-s-guaranteed) on every query. | ✅ | 🟡<br>[Checks the connection](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L367-L375) when a tenant is set. |
+| Database ownership record | ✅<br>[Owner ID](/guide/tenants#whose-database-it-is) on each database or schema. [Adopt older databases](/guide/commands#tenants-adopt). | 🟡<br>[Built-in model](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/database-identity.md#turning-it-on). Custom models opt in. | ❌ |
+| Strict unscoped-query mode | ✅<br>[Strict mode](/guide/central#strict-mode) requires tenant or explicit central scope. | 🟡<br>Blocks tenant tables on central. | 🟡<br>Guards registered tenant tables. |
+| Pool budget across tenants | ✅<br>[Per-process target](/guide/isolation-modes#connections) with idle eviction. Nested work can exceed the [limit](/guide/isolation-modes#a-limit-that-holds-under-load). | 🟡<br>Caps idle cached connections. | ❌<br>Limits each pool separately. |
+| Reserved tenant keys | ✅<br>Built-in list, [custom keys](/guide/identification#reserved-keys) and [validation](/guide/tenants#validating-keys-at-sign-up). | ✅ | ❌ |
+| Durable workflows | 🟡<br>Central runs. [Wrap each step](/guide/queues#workflows). | 🟡<br>Central runs. Use `workflows::as_tenant`. | 🟡<br>[Central storage](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/lib.rs#L464-L487) with tenant databases. Scope each step. |
+| AI streaming | 🟡<br>[Native streams](/guide/search#streaming-replies) and tools. ⚠️ Keep tenant work out of `on_abort`. | ✅<br>[`ai::stream`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/ai.md#L34-L59) wraps tools and callbacks. | ❌ |
+| `make:tenant-migration` | ✅<br>Writes to the tenant migrations directory. | ❌ | ✅<br>[Generator](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/commands.rs#L384-L418) uses the registered folder. |
+| `tenants:sync` | ✅<br>Repairs [synced resources](/guide/syncing#bulk-writes-and-repairing-drift). | ✅ | ❌ |
+| `tenants:drop` | ✅<br>Databases and schemas. | ✅<br>One database at a time. | ❌ |
+| Selection in custom commands | ✅<br>[Selection options](/guide/commands#writing-a-command-of-your-own) and [open tenants only](/guide/commands#scheduled-work-for-open-tenants). | 🟡<br>[Repeatable selection](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/reference/console-commands.md#L38) on run, backup and sync. | ❌<br>[Built-in commands only](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/commands.rs#L206-L221). |
+| `tenants:check` | ✅<br>[Diagnostics](/guide/commands#tenants-check) with a migration gate. | ✅<br>[`tenants:doctor`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/reference/console-commands.md) | ❌ |
+| Per-tenant usage report | ✅<br>[Resource checks](/guide/commands#resource-usage) with optional, bounded disk counts. | ✅<br>[Usage command](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/commands.rs#L270-L307) with optional disk counts. | ❌ |
+| Tenant settings | ✅<br>[Settings](/guide/tenants#settings) belong to the primary key. | ✅ | ✅<br>Stored in JSON `data`. |
+| Closing tenants | ✅<br>[Schedule](/guide/tenants#closing-tenants), [resume](/guide/tenants#when-a-teardown-stops-partway) or [tear down now](/guide/tenants#tearing-a-tenant-down-now). | 🟡<br>Experimental. Tracks by key. | ❌ |
+| Shared row cleanup | 🟡<br>⚠️ Drain writes and verify ownership before [explicit cleanup](/guide/isolation-modes#shared-tables). | ❌<br>Supply a [deletion handler](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/scheduled-deletion.md#L51). | ✅<br>[Registered tables](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#L183-L197). Use foreign keys for concurrent writes. |
+| Staged migrations | ✅<br>[Stop by stage](/guide/commands#rolling-a-migration-out-in-stages). Save and resume on [one Unix host](/guide/platforms#saved-migration-rollouts). | ✅<br>[Rollout controls](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/reference/console-commands.md#L74-L77) | ❌ |
+| Signed URLs for one tenant | ✅<br>[Signs the primary key](/guide/files-and-urls#signed-urls-for-one-tenant) into each URL. | ✅ | ❌ |
+| Backups and restore | ❌<br>⚠️ In-place restore risks assigning data to the wrong owner. | 🟡<br>Backups with experimental restore. | ❌ |
+
+## Tenant model and lifecycle
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| Tenant model | ✅<br>Any model with [`impl Tenantable`](/guide/tenants). | ✅ | ✅ |
+| Virtual attributes in JSON | ➖<br>Typed columns. | ➖ | 🟡<br>Direct JSON access. |
+| Current tenant | ✅<br>`Tenant::current()` or a [request extractor](/guide/tenants#the-current-tenant). | ✅ | ✅ |
+| Key generation | ➖<br>The model supplies its route key. | ➖ | ✅<br>UUID by default. |
+| Run code as a tenant | ✅<br>[`tenant.run(..)`](/guide/running-as-a-tenant) or `try_run`. | ✅ | ✅ |
+| Run code as central | ✅<br>`tenancy::central` | ✅ | ✅ |
+| Separate central connection | ✅<br>Default connection with [strict mode](/guide/central#strict-mode). | ✅ | ✅ |
+| Entering and leaving tenant scope | ✅<br>[One scope per task](/guide/running-as-a-tenant). ⚠️ [Global switches](/guide/design) can mix concurrent requests. | ✅ | ✅ |
+| Events and job chains | ✅<br>[Lifecycle events](/guide/tenants#events), [job chains](/guide/queues#chains-and-batches) and [operator hooks](/guide/observability). | ✅ | 🟡<br>Lifecycle events. |
+| Eager loading on lookup | ✅<br>[Provider relations](/guide/tenants#loading-relations-with-the-tenant) via `find_with`. | ✅ | ❌ |
+| Pending tenants | ✅<br>[Pending pool](/guide/tenants#pending-tenants). No age filter. | 🟡<br>Excludes MySQL. | ❌ |
+| Maintenance mode | ✅<br>[Returns 503](/guide/tenants#maintenance-mode) with optional [`Retry-After`](/guide/tenants#saying-when-to-retry). | ✅ | ✅ |
+| Maintenance commands | ✅<br>[Down and up](/guide/tenants#maintenance-mode) from the CLI. | ✅ | ✅ |
+
+## Database isolation
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| Database per tenant | ✅<br>Default on PostgreSQL, MySQL and SQLite. | ✅ | ✅ |
+| PostgreSQL schema per tenant | ✅<br>[Schema mode](/guide/isolation-modes#a-schema-for-each-tenant) | ❌ | ❌ |
+| Mixed PostgreSQL schemas and databases | ✅<br>[Choose per tenant](/guide/isolation-modes#mixing-schemas-and-databases) and migrate together. | ❌<br>[Databases or shared tables](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/choosing-a-mode.md#L9-L25). | ❌<br>[Databases or shared tables](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#L5-L10). |
+| PostgreSQL login suffix | ✅<br>[Route logins](/guide/isolation-modes#postgresql-connection-usernames) without renaming roles on [PlanetScale](/guide/planetscale). | ❌<br>[Role name](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/postgres_roles.rs#L1056-L1062) is the username. | ❌<br>[Changes the database](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L282-L305) in the URL. |
+| PostgreSQL role per tenant schema | ✅<br>[Sign in as the schema role](/guide/isolation-modes#a-user-for-each-tenant). | ❌ | ❌ |
+| PostgreSQL row-level security | ✅<br>[Shared rows mode](/guide/isolation-modes#shared-tables) | ❌ | ❌ |
+| Shared tables on MySQL or SQLite | ❌<br>⚠️ A missed filter can expose other tenants. Use separate databases. | 🟡<br>Experimental opt-in filters and write guards. | ✅<br>Registered tables. See [limits for bound values](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/README.md#limits). |
+| MySQL user per tenant database | ✅<br>[Generated users](/guide/isolation-modes#what-a-database-doesn-t-stop-on-mysql) use `APP_KEY`. | ✅ | 🟡<br>Supply credentials for a user you create. |
+| PostgreSQL role per tenant database | ✅<br>[PostgreSQL 15+](/guide/isolation-modes#a-role-for-each-tenant-on-postgresql). Check `CONNECT` grants. | ✅<br>[PostgreSQL 16+](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/choosing-a-mode.md#L29) for generated roles. | 🟡<br>Supply credentials for a role you create. |
+| Microsoft SQL Server | ➖<br>No Laravel Rust driver. | ➖ | ➖ |
+| Dedicated database server | ✅<br>[Per-tenant server](/guide/tenants#a-database-server-of-the-tenant-s-own) | ✅ | ✅<br>[Per-tenant connection](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/lib.rs#L311-L339) |
+| Custom database names | ✅<br>[Model column](/guide/tenants#the-tenant-s-database) | 🟡<br>Prefix and key. | ✅<br>[Custom database URL](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L195-L206) |
+| Create and drop tenant databases | ✅<br>Create or drop through the tenant model. | ✅ | ✅ |
+| Connection ownership checks | ✅<br>[Check ownership](/guide/isolation) on connect and recheck warm pools. | ✅ | 🟡<br>Checks tenant existence. [Custom connections can use central](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/database.rs#L342-L381). |
+| Block SQLite `ATTACH` | ✅<br>[Also blocks](/guide/isolation#what-s-guaranteed) `DETACH` and `VACUUM INTO`. | ✅ | ✅<br>[Blocks on tenant connections](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/crates/guard/src/lib.rs#L827-L842). |
+| Drop tenant databases on a fresh migration | ❌<br>Run [`tenants:drop`](/guide/commands#tenants-drop) first. No pre-drop event. | ❌ | ❌ |
+
+## Identification and routes
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| By subdomain | ✅<br>Configurable roots and [editable slugs](/guide/identification#editable-public-slugs). | ✅ | ✅ |
+| By custom domain | ✅<br>[Domain lookup](/guide/identification#a-domain-of-the-tenant-s-own) | ✅ | ✅ |
+| Single-domain tenants | ✅ | ✅ | ✅ |
+| By URL path | ✅<br>[Path middleware](/guide/identification#a-path-that-names-the-tenant) | ✅ | ✅ |
+| By request header | ✅<br>[API routes only](/guide/identification#a-header-that-names-the-tenant). | ✅ | ✅ |
+| By cookie or query string | ➖<br>⚠️ A shared cookie or link can select the wrong tenant. Use an [API header](/guide/identification#a-header-that-names-the-tenant) and authorize access. | 🟡<br>Query strings only. | ✅<br>Both identifiers. |
+| By `Origin` header | ✅<br>[API routes only](/guide/identification#the-page-that-made-the-request). | ✅ | ✅ |
+| Cached tenant lookups | ✅<br>[Opt-in lookup cache](/guide/identification#remembering-the-tenant) | ❌ | ❌ |
+| Early identification | ➖<br>Middleware runs first. | ➖ | ➖ |
+| Central, tenant, universal routes | ✅<br>[Route guards](/guide/identification#tenant-routes-and-central-routes) | ✅ | ✅ |
+| Session scoping | ✅<br>Domains and [stateful APIs](/guide/identification#sessions). Add [path scoping](/guide/identification#sessions-with-path-identification). | ✅<br>[Checks session binding](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/authentication.md#L43-L49) at boot for stateful APIs. | ✅ |
+| Route cloning | ➖<br>Reuse handlers or [universal routes](/guide/identification#tenant-routes-and-central-routes). | ➖ | ➖ |
+| Cross-domain redirect | ✅<br>⚠️ Verify domain ownership before an [explicit redirect](/guide/files-and-urls#urls). | ✅ | ✅ |
+
+## Application services
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| Database | ✅<br>Follows the async scope. | ✅ | ✅ |
+| Sessions in tenant database | ✅<br>Use the database session driver. | ❌ | ✅ |
+| Cache | ✅<br>[Scoped stores](/guide/cache#tenant-stores) and [wrappers](/guide/cache#your-own-store). Check [queue lock limits](/guide/cache#queued-jobs). | ✅ | 🟡<br>Manual [keys](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L503-L523) include a generation. |
+| Filesystem | 🟡<br>[Scoped disks](/guide/files-and-urls#scoped-disks) with [uploads and bounded reads](/guide/files-and-urls#attachments). ⚠️ Raw disks are shared. | 🟡<br>[`TenantDisk`](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/storage.md) with bulk deletion. | 🟡<br>Path helper. |
+| Assets and file URLs | 🟡<br>[Asset route](/guide/files-and-urls#serving-a-tenant-s-files) and [driver-dependent URLs](/guide/files-and-urls#scoped-disks). | 🟡<br>Disk URLs only. | ❌ |
+| Queue | 🟡<br>Opt in via [`TenantAware`](/guide/queues). Optional [worker controls](/guide/queue-cache). | 🟡<br>Opt in via `TenantAware`. | 🟡<br>Opt in via `in_tenant`. |
+| Root URL | ✅<br>[`tenant.url(..)`](/guide/files-and-urls#urls) | ✅ | ✅ |
+| URL defaults | 🟡<br>[Explicit URLs](/guide/files-and-urls#urls). Framework defaults stay shared. | 🟡<br>`urls::to` | 🟡<br>`Tenant::url` |
+| Tenant logging | 🟡<br>Tenant tags and [structured events](/guide/observability). No separate log files. | 🟡<br>Tenant tags. No separate log files. | ❌ |
+| Tenant config | ➖<br>[Current tenant](/guide/tenants#the-current-tenant) or [settings](/guide/tenants#settings). App config is shared. | 🟡<br>Settings store. | 🟡 |
+| Mail | 🟡<br>[Approved sender](/guide/tenants#mail-identity) and reply addresses. | 🟡<br>[Sender settings](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/settings.md#L56-L76) for explicit mail. Queued delivery is outside scope. | ❌ |
+| Broadcasting | 🟡<br>[Channel guards](/guide/broadcasting#authorizing-a-tenant-s-channel). Shared Reverb credentials. | 🟡<br>Prefixed channels. Shared credentials. | 🟡 |
+| Redis | 🟡<br>[Scoped cache](/guide/cache#tenant-redis). [Prefix direct calls](/guide/cache#redis). | 🟡<br>Scopes cached values only. | 🟡<br>Manual `key()` prefix. |
+| Search | 🟡<br>[Database search](/guide/search). Disable [queued semantic indexing](/guide/search#semantic-search). ⚠️ External indexes are shared. | ❌ | ❌ |
+
+## Migrations and commands
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| Tenant migrations | ✅<br>Optional coordination on one host. | ✅ | ✅ |
+| `tenants:list` | ✅<br>[Filters, status and JSON](/guide/commands#tenants-list). | ✅<br>[JSON output](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/commands.rs#L168-L235). | ✅<br>[Includes domains](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/commands.rs#L137-L160). |
+| `tenants:migrate` | ✅ | ✅ | ✅ |
+| Parallel migrations | ✅<br>`--concurrency` | 🟡<br>Batches via `--rolling`. | ❌ |
+| `--skip-failing` | ➖<br>Continues within a [stage](/guide/commands#rolling-a-migration-out-in-stages) only. | ➖ | ➖<br>[Continues by default](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/tests/commands.rs#L141-L157). |
+| Skip selected tenants | ✅<br>Repeat `--skip-tenant`. | ❌ | ❌ |
+| `tenants:migrate-fresh` | ✅ | ✅ | ❌ |
+| `tenants:seed` | ✅ | ✅ | ✅ |
+| `tenants:rollback` | ➖<br>Forward-only migrations. | ➖ | ➖ |
+| `tenants:run` | 🟡<br>[Registered commands](/guide/commands#tenants-run), stop on failure and [events](/guide/observability#following-a-batch). | 🟡<br>Includes [token pruning](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/features/authentication.md#L88-L94) for dedicated databases. | ❌ |
+| Interactive console | ➖<br>No Laravel Rust Tinker. | ➖ | ➖ |
+| Tenant schema dumps | ✅<br>[Dump a dedicated database](/guide/migrations#schema-dumps). | ❌ | ❌ |
+
+## Features and integrations
+
+| Feature | This package | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) |
+| --- | :---: | :---: | :---: |
+| User impersonation | ✅<br>[Central sign-in](/guide/impersonation#signing-in), [actor tracking](/guide/impersonation#who-s-impersonating) and [explicit finish](/guide/impersonation#ending-a-visit). | ✅ | ✅ |
+| Testing helpers | ✅<br>[Tenant requests and sessions](/guide/testing). Share test databases with a worker. | ✅ | 🟡<br>[Separate test databases](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L207-L213). Use ordinary requests. |
+| Resource syncing | 🟡<br>[One-way](/guide/syncing) from central. No shared rows or soft deletes. | 🟡<br>Experimental one-way sync. | ❌ |
+| Vite asset links | 🟡<br>[Asset controller](/guide/files-and-urls#serving-a-tenant-s-files). No Vite helper. | 🟡<br>Disk URLs only. | ❌ |
+| Inertia | ✅<br>Renders inside the request scope. | ✅ | ✅ |
+| Telescope tags | ➖<br>No Laravel Rust Telescope. | ➖ | ➖ |
+
+## Coming from stancl/tenancy (PHP)
+
+[stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2) runs on Laravel PHP. See [the migration guide](/guide/coming-from-stancl) for API equivalents and differences.
+
+- **Tenant context** — Use [scoped work](/guide/tenants#the-current-tenant) in Rust. PHP’s initialize and end calls assume a different request lifecycle.
+- **Queues and commands** — PHP scopes jobs automatically. Rust jobs opt in with [`TenantAware`](/guide/queues). For PHP’s [`HasTenantOptions`](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Concerns/HasTenantOptions.php#L12-L32), use [command selection](/guide/commands#writing-a-command-of-your-own).
+- **PostgreSQL** — The PHP package [selects one manager per driver](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Database/DatabaseConfig.php#L392-L423) and its [PostgreSQL manager](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Database/Concerns/ManagesPostgresUsers.php#L28-L37) uses the configured username for the role. This package also supports mixed schemas and databases, and separate login routing.

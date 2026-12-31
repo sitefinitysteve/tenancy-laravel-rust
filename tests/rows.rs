@@ -278,6 +278,13 @@ async fn tenants_share_tables_and_see_only_their_own_rows() -> laravel::Result<(
         let acme = tenant("acme").await?;
         let globex = tenant("globex").await?;
 
+        let list = app.command("tenants:list --tenant acme --json").await;
+        list.assert_successful();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(list.output())?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["isolation"], "rows");
+        assert!(rows[0]["target"].is_null());
+
         acme.run(async { create!(Project { name: "Rocket" }).await })
             .await?;
         globex

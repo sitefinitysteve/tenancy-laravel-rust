@@ -1,3 +1,4 @@
+import Rollout
 import Slugs
 import StoreNames
 import Lookup
@@ -10,6 +11,7 @@ def main (args : List String) : IO Unit := do
   | ["cache-names.tsv"] => CacheNames.examples
   | ["tenant-names.tsv"] => Namespaces.examples
   | ["scope.txt"] => Scope.examples
+  | ["rollouts.txt"] => Rollout.examples
   | ["slugs.txt"] => Slugs.examples
   | ["rows.txt"] => Rows.examples
   | ["stores.tsv"] => StoreNames.examples

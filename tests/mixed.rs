@@ -115,6 +115,15 @@ async fn one_migration_run_builds_both_kinds_and_keeps_their_work_apart() -> lar
             .await
             .assert_successful()
             .assert_output_contains("Isolation");
+        let inventory = app.command("tenants:list --json").await;
+        inventory.assert_successful();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(inventory.output())?;
+        assert_eq!(rows.len(), tenants.len());
+        assert!(!inventory.output().contains("://"));
+        for tenant in &tenants {
+            let row = rows.iter().find(|r| r["tenant"] == tenant.slug).unwrap();
+            assert_eq!(row["isolation"], tenant.isolation);
+        }
         for t in &tenants {
             t.try_run(async {
                 let schema = value("select current_schema()::text").await?;

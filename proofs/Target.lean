@@ -25,6 +25,48 @@ theorem transitive (typed a b c) (ab : sameId typed a b = true) (bc : sameId typ
   simp [sameId] at *
   grind
 
+-- Model the index as a map from a key to its first record. Only valid ULIDs
+-- enter the folded map. An ordinary text ID always uses the exact map.
+def firstBy (key : Bytes → Option Bytes) (ids : List Bytes) : Bytes → Option Bytes :=
+  ids.foldr (fun id rest query => if key id = some query then some id else rest query)
+    (fun _ => none)
+
+def folded (id : Bytes) : Option Bytes :=
+  if ulid id then some (id.map upper) else none
+
+def indexedFirst (typed : Bool) (ids : List Bytes) (id : Bytes) :=
+  if typed && ulid id then firstBy folded ids (id.map upper) else firstBy some ids id
+
+theorem firstTeardownUnchanged (typed ids id) :
+    indexedFirst typed ids id = ids.find? (fun row => sameId typed row id) := by
+  induction ids with
+  | nil => simp [indexedFirst, firstBy]
+  | cons row rest ih =>
+    rw [List.find?_cons, ← ih]
+    by_cases eq : row = id
+    · subst row
+      simp [indexedFirst, firstBy, folded, sameId]
+      grind
+    · have ne : (row == id) = false := by simp [eq]
+      cases typed <;> cases hr : ulid row <;> cases hi : ulid id <;>
+        simp [indexedFirst, firstBy, folded, sameId, hr, hi, ne, eq] <;> grind
+
+-- The reverse query identifies teardown records with no remaining catalog row.
+-- Only current rows whose model uses a ULID supply a folded key.
+def present (rows : List (Bytes × Bool)) (id : Bytes) : Prop :=
+  id ∈ rows.map Prod.fst ∨
+    (ulid id = true ∧ id.map upper ∈ rows.filterMap fun (row, typed) =>
+      if typed then folded row else none)
+
+theorem reverseLookupUnchanged (rows id) :
+    present rows id ↔ ∃ row ∈ rows, sameId row.2 id row.1 = true := by
+  induction rows with
+  | nil => simp [present]
+  | cons row rest ih =>
+    obtain ⟨key, typed⟩ := row
+    simp [present, sameId, folded] at *
+    cases typed <;> cases hk : ulid key <;> simp <;> grind
+
 structure Entry where
   key : Bytes
   id : Bytes

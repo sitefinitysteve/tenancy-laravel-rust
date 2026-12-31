@@ -1191,3 +1191,217 @@ async fn an_explicit_hold_skips_an_open_sweep_while_other_tenants_continue() -> 
     Ok(())
     }).await
 }
+
+#[laravel::test(app = common::create)]
+async fn tenant_inventory_filters_the_catalog_without_opening_databases(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let empty = app.command("tenants:list --json").await;
+    empty.assert_successful();
+    assert_eq!(empty.output().trim(), "[]");
+
+    for (slug, name) in [
+        ("acme", "Down"),
+        ("waiting", "Pending"),
+        ("remote", "Private company name"),
+    ] {
+        create!(Tenant {
+            slug: slug,
+            name: name
+        })
+        .await?;
+    }
+    let result = app
+        .command("tenants:list --tenant acme --tenant remote --tenant acme --json")
+        .await;
+    result.assert_successful();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(result.output())?;
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["tenant"], "acme");
+    assert_eq!(rows[0]["maintenance"], true);
+    assert_eq!(rows[0]["pending"], false);
+    assert_eq!(rows[1]["tenant"], "remote");
+    assert_eq!(rows[1]["maintenance"], false);
+    assert_eq!(
+        rows[0]["isolation"],
+        std::env::var("TENANCY_TEST_ISOLATION").unwrap_or_else(|_| "database".to_owned())
+    );
+    for row in rows {
+        assert_eq!(row.as_object().unwrap().len(), 6);
+        assert!(!row.to_string().contains("://"));
+        assert!(!row.to_string().contains("Private company name"));
+    }
+    let pending = app
+        .command("tenants:list --pending --skip-tenant acme --json")
+        .await;
+    pending.assert_successful();
+    let rows: Vec<serde_json::Value> = serde_json::from_str(pending.output())?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["tenant"], "waiting");
+    assert_eq!(rows[0]["pending"], true);
+    app.command("tenants:list --pending --skip-tenant waiting --json")
+        .await
+        .assert_successful()
+        .assert_output_contains("[]");
+    app.command("tenants:list --pending --skip-tenant waiting")
+        .await
+        .assert_successful()
+        .assert_error_output_contains("No tenants match");
+    app.command("tenants:list --tenant nobody --json")
+        .await
+        .assert_exit_code(1);
+    Ok(())
+}
+
+#[laravel::test]
+async fn unconfigured_inventory_markers_are_unknown() -> laravel::Result<()> {
+    let provider = tenancy::TenancyServiceProvider::<Tenant>::new();
+    let app = common::create_from(common::configure_providing(provider));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        create!(Tenant {
+            slug: "plain",
+            name: "Down"
+        })
+        .await?;
+        let output = app.command("tenants:list --json").await;
+        output.assert_successful();
+        let rows: Vec<serde_json::Value> = serde_json::from_str(output.output())?;
+        assert!(rows[0]["maintenance"].is_null());
+        assert!(rows[0]["pending"].is_null());
+        app.command("tenants:list --pending")
+            .await
+            .assert_exit_code(1);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn stopping_after_a_failed_command_leaves_the_rest_alone() -> laravel::Result<()> {
+    use laravel::event::Event;
+    use std::sync::{Arc, Mutex};
+    use tenancy::events::{CommandOutcome, TenantCommandFinished};
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = seen.clone();
+    let app = common::create_from(common::configure().with_events(move |events, _| {
+        events.listen(move |event: Event<TenantCommandFinished>| {
+            let sink = sink.clone();
+            async move {
+                sink.lock().unwrap().push((
+                    (*event).clone(),
+                    tenancy::key(),
+                    laravel::context::get_hidden::<String>("customer"),
+                ));
+                laravel::context::add_hidden("customer", event.tenant_key.clone());
+                Err::<(), _>(laravel::Error::msg("private listener details"))
+            }
+        });
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let a = common::tenant("first").await?;
+        let b = common::tenant("second").await?;
+        let c = common::tenant("last").await?;
+        let (logs, _guard) = common::capture_logs()?;
+        app.command(concat!(
+            "tenants:run projects:report --tenant first --tenant second --tenant last ",
+            "--stop-on-failure -- --add PrivateArgument --fail-for second"
+        ))
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("second: exited with 3.");
+        assert_eq!(a.run(common::names()).await?, ["PrivateArgument"]);
+        assert_eq!(b.run(common::names()).await?, ["PrivateArgument"]);
+        assert!(c.run(common::names()).await?.is_empty());
+        assert!(common::names().await?.is_empty());
+        assert_eq!(tenancy::key(), None);
+        app.command("tenants:run projects:report --tenant last")
+            .await
+            .assert_successful();
+        let events = seen.lock().unwrap();
+        assert_eq!(events.len(), 3);
+        let first = &events[0].0;
+        let second = &events[1].0;
+        assert_eq!(first.tenant_key, "first");
+        assert_eq!(first.tenant_id, a.id.to_string());
+        assert_eq!(first.outcome, CommandOutcome::Completed);
+        assert_eq!(second.tenant_key, "second");
+        assert_eq!(second.tenant_id, b.id.to_string());
+        assert_eq!(second.outcome, CommandOutcome::Failed);
+        assert_eq!(first.batch_id, second.batch_id);
+        assert_ne!(first.batch_id, events[2].0.batch_id);
+        assert!(events.iter().all(|(event, key, customer)| {
+            event.command == "projects:report" && key.is_none() && customer.is_none()
+        }));
+        let logs = std::fs::read_to_string(logs.path())?;
+        assert!(
+            logs.contains(&first.batch_id)
+                && logs.contains("outcome=Completed")
+                && logs.contains("outcome=Failed"),
+            "{logs}"
+        );
+        assert!(logs.contains("TenantCommandFinished listener failed"));
+        assert!(!logs.contains("PrivateArgument") && !logs.contains("private listener details"));
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test(app = common::create)]
+async fn a_disk_scan_reports_only_counts_for_the_selected_tenant(
+    app: Application,
+) -> laravel::Result<()> {
+    use tenancy::events::{DiskScanGap, DiskScanStatus, TenantDiskScanFinished};
+    app.command("migrate --force").await.assert_successful();
+    let _disk = laravel::storage::fake("local")?;
+    let tenant = common::tenant("sample").await?;
+    tenant
+        .run(async {
+            let disk = tenancy::storage::disk("local")?;
+            disk.put("private-name", "abc").await?;
+            disk.put("private-again", "xyz").await
+        })
+        .await?;
+    let (logs, _guard) = common::capture_logs()?;
+    let fake = laravel::event::fake();
+    app.command("tenants:check --resources")
+        .await
+        .assert_successful();
+    assert!(fake.dispatched::<TenantDiskScanFinished>().is_empty());
+    app.command("tenants:check --resources --disk local --disk-limit 1")
+        .await
+        .assert_successful();
+    app.command("tenants:check --resources --disk local")
+        .await
+        .assert_successful();
+    let seen = fake.dispatched::<TenantDiskScanFinished>();
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].status, DiskScanStatus::Incomplete);
+    assert_eq!(seen[0].reason, Some(DiskScanGap::FileLimit));
+    assert_eq!(seen[0].bytes, Some(3));
+    assert_eq!(seen[1].status, DiskScanStatus::Complete);
+    assert_eq!(seen[1].files, Some(2));
+    assert_eq!(seen[1].bytes, Some(6));
+    let logs = std::fs::read_to_string(logs.path())?;
+    let scans: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("tenancy::storage"))
+        .collect();
+    assert_eq!(scans.len(), 2, "{logs}");
+    assert!(scans[0].contains("Incomplete") && scans[0].contains("FileLimit"));
+    assert!(scans[1].contains("Complete") && scans[1].contains("bytes=6"));
+    assert!(
+        scans
+            .iter()
+            .all(|line| line.contains("disk_number=1") && !line.contains("private"))
+    );
+    for event in seen {
+        assert_eq!(event.tenant_id, tenant.id.to_string());
+        assert_eq!(event.tenant_key, "sample");
+        assert_eq!(event.disk, "local");
+        assert!(!format!("{:?}", *event).contains("private"));
+    }
+    Ok(())
+}

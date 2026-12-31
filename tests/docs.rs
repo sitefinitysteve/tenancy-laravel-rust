@@ -54,17 +54,41 @@ fn the_readme_and_parity_guide_have_the_same_rows() {
     let rows = |text: &str| -> Vec<String> {
         text.lines()
             .skip_while(|line| !line.starts_with("| Feature |"))
-            .take_while(|line| line.starts_with('|'))
+            .take_while(|line| !line.ends_with(" Coming from stancl/tenancy (PHP)"))
+            .filter(|line| line.starts_with('|'))
             .map(|line| line.replace(&format!("]({SITE}"), "](/guide/"))
             .collect()
     };
     let guide = rows(&guide);
     let readme = rows(&readme);
 
+    let mut features = 0;
+    for row in &guide {
+        let cells: Vec<_> = row.trim_matches('|').split('|').map(str::trim).collect();
+        assert_eq!(
+            cells.len(),
+            4,
+            "expected one feature and three Rust packages in {row}"
+        );
+        if matches!(cells[0], "Feature" | "---") {
+            continue;
+        }
+        features += 1;
+        for cell in &cells[1..] {
+            let (status, note) = cell.split_once("<br>").unwrap_or((cell, ""));
+            assert!(
+                matches!(status, "✅" | "🟡" | "❌" | "➖"),
+                "invalid status in {row}"
+            );
+            assert!(
+                !note.contains("<br>"),
+                "expected one note per package in {row}"
+            );
+        }
+    }
     assert!(
-        guide.len() > 50,
-        "only {} rows were found in the guide",
-        guide.len()
+        features >= 94,
+        "only {features} features were found in the guide"
     );
     for (number, (expected, found)) in guide.iter().zip(&readme).enumerate() {
         assert_eq!(

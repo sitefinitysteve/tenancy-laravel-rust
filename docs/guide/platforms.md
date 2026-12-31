@@ -23,6 +23,10 @@ The [CI suite](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main
 
 Schema dumps contain no application data and require the database CLI tools wherever you load them. Keep the migrations if the tools are unavailable. You can use [pending tenants](/guide/tenants#pending-tenants) or a provisioning recipe in one app. Enabling both stops the app at boot.
 
+## Saved migration rollouts
+
+Named [rollouts](/guide/commands#rolling-a-migration-out-in-stages) require a single Unix host with persistent, private storage, exclusive file locks and atomic replacement. Use database or PostgreSQL schema isolation. Shared rows use central migrations. Windows, ephemeral release directories and separate filesystems on multiple hosts cannot coordinate a saved rollout. Run ordinary migrations once from a deployment step in those environments.
+
 ## Laravel Cloud
 
 Enable [strict mode](/guide/central#strict-mode) so an unscoped query fails instead of using the default connection. Follow the [Laravel Rust deploy guide](https://laravel.com/cloud/docs/deploy-guides/laravel-rust) for the build, driver features and injected `DATABASE_URL`. CI tests the database engines directly. Verify the permissions on your Cloud plan separately.
@@ -58,6 +62,8 @@ For other managed PostgreSQL deployments, see [Neon](/guide/neon), [PlanetScale]
 ## Resource measurements
 
 [Resource reports](/guide/commands#resource-usage) are optional. Restricted database roles can make a measurement unavailable. Shared PostgreSQL rows have no per-tenant database size or session count. SQLite has no database server sessions. MySQL metadata describes the tables the current login can see. Use your provider's monitoring for server-wide figures.
+
+[Disk usage](/guide/commands#resource-usage) on a local disk covers only paths visible to this machine. Verify listing and metadata permissions on the deployed bucket. A partial count is unsuitable for quotas.
 
 [Scoped disks](/guide/files-and-urls#scoped-disks) use Laravel's configured driver. Local paths only work across workers that share a filesystem. A disk without a public base URL can't issue a public link. Signed links require driver support and signing configuration. Test the actual disk before deploying. This package doesn't provision buckets or make them private.
 

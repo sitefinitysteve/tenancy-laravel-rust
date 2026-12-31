@@ -24,6 +24,8 @@ It is not a port of stancl/tenancy. PHP handles one request at a time, so stancl
 | `src/storage.rs` | Tenant-prefixed storage paths. |
 | `src/impersonation.rs` | Single-use impersonation tokens. |
 | `src/commands.rs` | The `tenants:*`, `provisioning:*` and `make:tenant-migration` console commands. They're auto-discovered. |
+| `src/commands/rollout.rs` | Saved migration plans, local locks, progress and retry rules. Tests in `tests/rollouts.rs`. |
+| `src/events/operations.rs` | Best-effort notifications and structured logs for commands, disk scans and rollouts. |
 | `src/config.rs` | `TenancyConfig`. Every setting comes from a `TENANCY_*` env var. |
 | `src/framework.rs` | **The only file allowed to touch Laravel internals.** See below. |
 | `src/testing/` | Helpers the package ships for *applications'* tests (tenant databases of their own, `for_tenant`). |

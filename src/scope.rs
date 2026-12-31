@@ -445,6 +445,52 @@ pub(crate) fn same_id(recorded: &str, id: &str, ulid: bool) -> bool {
         || (ulid && is_ulid(recorded) && is_ulid(id) && recorded.eq_ignore_ascii_case(id))
 }
 
+/// An index for one command's snapshot. A recorded ID has no type information, so
+/// keep exact and ULID lookups separate. Only the current tenant can opt into folding.
+/// Keep the first match, just like a linear search with `same_id`.
+pub(crate) struct IdIndex<'a> {
+    exact: std::collections::HashMap<&'a str, usize>,
+    ulids: std::collections::HashMap<String, usize>,
+}
+
+impl<'a> IdIndex<'a> {
+    pub(crate) fn recorded(ids: impl Iterator<Item = &'a str>) -> Self {
+        Self::current(ids.map(|id| (id, true)))
+    }
+
+    pub(crate) fn current(ids: impl Iterator<Item = (&'a str, bool)>) -> Self {
+        let mut index = Self {
+            exact: std::collections::HashMap::new(),
+            ulids: std::collections::HashMap::new(),
+        };
+        for (position, (id, ulid)) in ids.enumerate() {
+            index.exact.entry(id).or_insert(position);
+            if ulid && is_ulid(id) {
+                index
+                    .ulids
+                    .entry(id.to_ascii_lowercase())
+                    .or_insert(position);
+            }
+        }
+        index
+    }
+
+    pub(crate) fn first(&self, id: &str, ulid: bool) -> Option<usize> {
+        if ulid && !self.ulids.is_empty() && is_ulid(id) {
+            self.ulids.get(&id.to_ascii_lowercase()).copied()
+        } else {
+            self.exact.get(id).copied()
+        }
+    }
+
+    pub(crate) fn contains_recorded(&self, recorded: &str) -> bool {
+        self.exact.contains_key(recorded)
+            || (!self.ulids.is_empty()
+                && is_ulid(recorded)
+                && self.ulids.contains_key(&recorded.to_ascii_lowercase()))
+    }
+}
+
 /// Whether `text` is a ULID, in either case: 26 characters of Crockford's base 32, the first no
 /// higher than `7`.
 pub(crate) fn is_ulid(text: &str) -> bool {
@@ -838,6 +884,34 @@ mod tests {
             long.as_str(),
         ] {
             assert!(!nameable(id), "{id}");
+        }
+    }
+
+    #[test]
+    fn indexed_teardowns_match_the_same_ids_in_both_directions() {
+        let ids = [
+            "01JD6QZ3K8Q4A5B6C7D8E9F0GH",
+            "01jd6qz3k8q4a5b6c7d8e9f0gh",
+            "01jD6Qz3k8Q4A5B6C7d8E9f0gH",
+            "01JD6QZ3K8Q4A5B6C7D8E9F0GI",
+            "01jd6qz3k8q4a5b6c7d8e9f0gi",
+            "01",
+            "1",
+            "A",
+            "a",
+            "",
+        ];
+        for start in 0..=ids.len() {
+            let records = &ids[start..];
+            let index = super::IdIndex::recorded(records.iter().copied());
+            for ulid in [false, true] {
+                let current = super::IdIndex::current(records.iter().map(|id| (*id, ulid)));
+                for id in ids {
+                    let expected = records.iter().position(|row| same_id(row, id, ulid));
+                    assert_eq!(index.first(id, ulid), expected);
+                    assert_eq!(current.contains_recorded(id), expected.is_some());
+                }
+            }
         }
     }
 

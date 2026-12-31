@@ -40,7 +40,10 @@ use crate::tenant::{TenantOperations as _, Tenantable};
 pub struct TenantNotFound;
 
 /// The error for a request to a tenant that's down for maintenance. It responds with a
-/// `503 Service Unavailable`, and isn't reported, since a tenant is put down on purpose.
+/// `503 Service Unavailable`, and isn't reported, since a tenant is put down on purpose. The
+/// response carries a `Retry-After` header when the tenant's
+/// [`maintenance_ends_at`](crate::MaintenanceMode::maintenance_ends_at) says when it's expected back
+/// up, however you render the error.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, laravel::errors::Status)]
 #[error("Service Unavailable")]
 #[status(503)]
@@ -211,7 +214,18 @@ impl Middleware for IdentifyTenant {
                         // tenant's domain doesn't get to act for another by setting a header.
                         (Some(key), Some(origin)) => {
                             let tenant = tenancy.find_or_404(key).await?;
-                            if !tenancy.find_by_host(&origin).await?.same_target(&tenant) {
+                            let by_origin =
+                                tenancy.find_by_host(&origin).await.map_err(|error| {
+                                    // The header's tenant is up, so this one is most likely
+                                    // another: a request that didn't settle on it isn't told when
+                                    // it's back.
+                                    if error.is::<TenantDownForMaintenance>() {
+                                        TenantDownForMaintenance.into()
+                                    } else {
+                                        error
+                                    }
+                                })?;
+                            if !by_origin.same_target(&tenant) {
                                 return Err(laravel::Error::from(TenantNotFound));
                             }
 
@@ -231,7 +245,9 @@ impl Middleware for IdentifyTenant {
                     let bound = tenancy.bound(&tenant).await?;
                     if let Some(slug) = public_slug {
                         // A claim can be retired or the tenant moved while waiting for a pool.
-                        let latest = crate::slugs::resolve(&tenancy, &slug).await?;
+                        let latest = crate::slugs::find(&tenancy, &slug)
+                            .await?
+                            .open_to_request()?;
                         if !latest.same_target(&tenant) {
                             return Err(TenantNotFound.into());
                         }

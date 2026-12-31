@@ -161,7 +161,12 @@ pub(crate) async fn url(entry: Entry, path: &str) -> Result<String> {
     ))
 }
 
-pub(crate) async fn resolve(tenancy: &Tenancy, slug: &str) -> Result<Entry> {
+async fn resolve(tenancy: &Tenancy, slug: &str) -> Result<Entry> {
+    find(tenancy, slug).await?.open()
+}
+
+/// The tenant that holds `slug`, whether or not it takes requests now: the caller opens it.
+pub(crate) async fn find(tenancy: &Tenancy, slug: &str) -> Result<Entry> {
     enabled(tenancy)?;
     if !label(slug) || tenancy.is_reserved(slug) {
         return Err(TenantNotFound.into());
@@ -191,5 +196,5 @@ pub(crate) async fn resolve(tenancy: &Tenancy, slug: &str) -> Result<Entry> {
         .filter(|entry| entry.key == key && scope::same_id(&id, &entry.id, entry.ulid))
         .ok_or_else(|| laravel::Error::from(TenantNotFound))?;
     crate::lifecycle::admit(tenancy, &current).await?;
-    current.open()
+    Ok(current)
 }

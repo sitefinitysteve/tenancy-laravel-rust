@@ -222,7 +222,12 @@ impl Tenantable for Tenant {
 
 impl MaintenanceMode for Tenant {
     fn is_down_for_maintenance(&self) -> bool {
-        self.name == "Down"
+        self.name == "Down" || self.name.starts_with("Down until ")
+    }
+
+    /// A tenant named `Down until 2030-01-01T00:00:00Z` is expected back then.
+    fn maintenance_ends_at(&self) -> Option<Timestamp> {
+        self.name.strip_prefix("Down until ")?.parse().ok()
     }
 
     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
@@ -334,6 +339,38 @@ pub struct User {
     pub remember_token: Option<RememberToken>,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
+}
+
+/// The user `1`, as an API key would name them. The application gives them no session guard, so
+/// Laravel can't sign them out.
+#[derive(Clone)]
+pub struct KeyUser;
+
+impl Authenticatable for KeyUser {
+    type Id = i64;
+
+    fn auth_id(&self) -> i64 {
+        1
+    }
+
+    fn auth_password(&self) -> Option<&PasswordHash> {
+        None
+    }
+
+    fn remember_token(&self) -> Option<&str> {
+        None
+    }
+}
+
+/// Authenticates every request as [`KeyUser`]. A test that uses it registers it.
+pub struct ByKey;
+
+impl laravel::auth::RequestGuard for ByKey {
+    type User = KeyUser;
+
+    async fn user(&self, _: &mut Request) -> laravel::Result<Option<KeyUser>> {
+        Ok(Some(KeyUser))
+    }
 }
 
 /// A user kept in the central database: not a tenant's, so it can't be impersonated at one.
@@ -920,6 +957,35 @@ fn routes(route: &mut Router) {
                 ))
             },
         );
+        // Ends the visit from work for another tenant than the request's.
+        route.get(
+            "/finish-visit/{slug}",
+            async |Params(slug): Params<String>, auth: Auth<User>, session: Session| {
+                let other = Tenant::query()
+                    .filter(Tenant::slug.eq(&slug))
+                    .first_or_fail()
+                    .await?;
+                other
+                    .run(async {
+                        tenancy::impersonation::finish::<i64, _>(&session, &auth)
+                            .await
+                            .map(|ended| format!("{ended:?}"))
+                    })
+                    .await
+            },
+        );
+        // Finds the visit, and fails to sign its user out.
+        route
+            .get(
+                "/finish-visit-by-key",
+                async |auth: Auth<KeyUser>, session: Session| -> laravel::Result<String> {
+                    Ok(format!(
+                        "{:?}",
+                        tenancy::impersonation::finish::<i64, _>(&session, &auth).await?
+                    ))
+                },
+            )
+            .middleware(laravel::auth::Authenticate::via::<ByKey>());
         route.get("/sign-in/{token}", tenancy::impersonation::sign_in::<User>);
         route.get(
             "/impersonator",
@@ -994,6 +1060,26 @@ fn routes(route: &mut Router) {
     });
     route.middleware(RequireCentral).group(|route| {
         route.get("/pricing", async || "Pricing");
+        route.get(
+            "/central/links/{slug}",
+            async |Params(slug): Params<String>| -> laravel::Result<String> {
+                Tenant::query()
+                    .filter(Tenant::slug.eq(&slug))
+                    .first_or_fail()
+                    .await?
+                    .public_url("/whoami")
+                    .await
+            },
+        );
+        route.get(
+            "/central/finish-visit",
+            async |auth: Auth<User>, session: Session| -> laravel::Result<String> {
+                Ok(format!(
+                    "{:?}",
+                    tenancy::impersonation::finish::<i64, _>(&session, &auth).await?
+                ))
+            },
+        );
         // A central route whose parameter happens to be called `{tenant}`.
         route.get("/central/tenants/{tenant}", async |session: Session| {
             session.get::<String>("secret").unwrap_or_default()
@@ -1297,4 +1383,22 @@ impl Replica {
         })
         .await
     }
+}
+
+/// Capture structured logs for the current test thread until the guard drops.
+pub fn capture_logs()
+-> laravel::Result<(tempfile::NamedTempFile, tracing::subscriber::DefaultGuard)> {
+    // With just one subscriber, tracing can cache the interest of whichever thread reaches
+    // a callsite first. Keep a second dispatch alive so a parallel test without a subscriber
+    // cannot turn off a line we're capturing. Neither dispatch changes the global default.
+    static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+    SECOND.get_or_init(|| tracing::Dispatch::new(tracing_subscriber::registry()));
+    let logs = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_writer(std::sync::Arc::new(logs.reopen()?))
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    Ok((logs, guard))
 }

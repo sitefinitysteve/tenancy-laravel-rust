@@ -2,6 +2,11 @@
 
 mod common;
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
+
 use common::{Tenant, tenant};
 use laravel::config::cache::StoreConfig;
 use laravel::db;
@@ -989,4 +994,380 @@ async fn resource_measurements_are_opt_in_and_do_not_create_missing_databases(
     assert!(!json["resources"].to_string().contains("://"));
     assert!(!findings(&app).await.0);
     Ok(())
+}
+
+/// The `disks` that `tenants:check` reports for the tenant, with `options` added.
+async fn disks_of(
+    app: &Application,
+    options: &str,
+    tenant: &str,
+) -> laravel::Result<serde_json::Value> {
+    let report = app
+        .command(&format!("tenants:check --resources --json {options}"))
+        .await;
+    let json: serde_json::Value = serde_json::from_str(report.output())?;
+    Ok(json["resources"]
+        .as_array()
+        .expect("resources")
+        .iter()
+        .find(|usage| usage["tenant"] == tenant)
+        .expect("the tenant")["disks"]
+        .clone())
+}
+
+fn read_through_app() -> Application {
+    common::create_from(common::configure().with_config(|config, _| {
+        config.filesystems.add_disk(
+            "archive",
+            laravel::config::filesystems::ReadThroughDisk::new("local", "public"),
+        );
+    }))
+}
+
+#[laravel::test(app = read_through_app)]
+async fn disks_are_measured_only_when_named_and_only_in_the_tenants_directory(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    let local = laravel::storage::fake("local")?;
+    let _public = laravel::storage::fake("public")?;
+    let acme = tenant("acme").await?;
+    tenant("globex").await?;
+    create!(Tenant {
+        slug: "absent",
+        name: "Missing"
+    })
+    .await?;
+    let id = acme.id;
+    // Three files of its own, one with a name only raw `storage::path` writes, among central's,
+    // and those of tenants whose directories start with the same text.
+    for path in ["a", "deep/er/b", "10:30"] {
+        local
+            .put(&format!("tenants/acme/{id}/{path}"), "12")
+            .await?;
+    }
+    for path in [
+        "a".to_owned(),
+        "tenants/acme/a".to_owned(),
+        format!("tenants/acme/{id}0/a"),
+        format!("tenants/acme/9{id}/a"),
+        format!("tenants/acme-two/{id}/a"),
+    ] {
+        local.put(&path, "somebody else's").await?;
+    }
+
+    let complete = serde_json::json!([{
+        "disk": "local", "status": "complete", "files": 3, "bytes": 6, "reason": null
+    }]);
+    // A disk named twice is measured once, and a tenant with exactly the limit is complete.
+    let twice = "--disk local --disk local --disk-limit 3";
+    assert_eq!(disks_of(&app, twice, "acme").await?, complete);
+    assert_eq!(
+        disks_of(&app, "--disk local --disk-limit 2", "acme").await?,
+        serde_json::json!([{
+            "disk": "local", "status": "incomplete", "files": 2, "bytes": 4,
+            "reason": "file-limit"
+        }])
+    );
+    assert_eq!(
+        disks_of(&app, "--disk public --disk local", "globex").await?,
+        serde_json::json!([
+            { "disk": "public", "status": "complete", "files": 0, "bytes": 0, "reason": null },
+            { "disk": "local", "status": "complete", "files": 0, "bytes": 0, "reason": null },
+        ])
+    );
+    // The fallback's files can't be listed, so its numbers are never passed off as all of them.
+    assert_eq!(
+        disks_of(&app, "--disk archive", "acme").await?[0]["reason"],
+        "read-through"
+    );
+    if mode() != "rows" {
+        assert_eq!(
+            disks_of(&app, "--disk local", "absent").await?,
+            serde_json::json!([{
+                "disk": "local", "status": "unavailable", "files": null, "bytes": null,
+                "reason": "not-checked"
+            }])
+        );
+        app.command("tenants:check --resources --disk local")
+            .await
+            .assert_output_contains("acme: disk local: 3 file(s), 6 bytes")
+            .assert_output_contains("absent: disk local: unavailable (not-checked)");
+    }
+
+    // Without a disk, neither report says anything of them.
+    assert!(disks_of(&app, "", "acme").await?.is_null());
+    app.command("tenants:check --resources")
+        .await
+        .assert_output_missing("disk");
+
+    for command in [
+        "tenants:check --disk local",
+        "tenants:check --resources --disk-limit 5",
+        "tenants:check --resources --disk local --disk-limit 0",
+        "tenants:check --resources --disk nowhere",
+    ] {
+        assert_ne!(app.command(command).await.exit_code(), 0, "{command}");
+    }
+
+    // A later tenant given the key starts from nothing.
+    acme.drop_database().await?;
+    acme.delete().await?;
+    tenant("acme").await?;
+    assert_eq!(disks_of(&app, "--disk local", "acme").await?[0]["files"], 0);
+    Ok(())
+}
+
+/// A bucket that answers by the key of the tenant whose directory a request is for, and records
+/// the path and query of each.
+async fn bucket(peak: Arc<AtomicUsize>) -> laravel::Result<(String, Arc<Mutex<Vec<String>>>)> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let in_flight = Arc::new(AtomicUsize::new(0));
+    let seen = requests.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            let peak = peak.clone();
+            let in_flight = in_flight.clone();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(byte) = stream.read_u8().await else {
+                        return;
+                    };
+                    head.push(byte);
+                }
+                let head = String::from_utf8_lossy(&head).into_owned();
+                let line = head.lines().next().unwrap_or_default().to_owned();
+                let line = line.replace("%2F", "/");
+                seen.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(line.clone());
+                let owner = line
+                    .split_once("tenants/")
+                    .map(|(_, rest)| {
+                        let mut parts = rest.split(['/', '&', ' ']);
+                        let key = parts.next().unwrap_or_default();
+                        let id = parts.next().unwrap_or_default();
+                        (key.to_owned(), id.to_owned())
+                    })
+                    .unwrap_or_default();
+                let (key, id) = owner;
+                if key == "hangs" {
+                    std::future::pending::<()>().await;
+                }
+                let root = format!("tenants/{key}/{id}");
+                let page = |keys: &[String], more: &str| {
+                    let keys: String = keys
+                        .iter()
+                        .map(|key| format!("<Contents><Key>{key}</Key></Contents>"))
+                        .collect();
+                    format!("<R>{keys}{more}</R>")
+                };
+                let (status, length, body) = if line.starts_with("HEAD") {
+                    if key == "many" {
+                        let active = in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+                        peak.fetch_max(active, Ordering::SeqCst);
+                        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                        in_flight.fetch_sub(1, Ordering::SeqCst);
+                    }
+                    if key == "partial" && line.contains("/first") {
+                        // The second lookup can fail before the first one completes.
+                        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+                    }
+                    if key == "partial" && line.contains("/second") {
+                        ("403 Forbidden", 0, String::new())
+                    } else {
+                        ("200 OK", 5, String::new())
+                    }
+                } else {
+                    let body = match key.as_str() {
+                        "many" => page(
+                            &(0..96).map(|i| format!("{root}/{i}")).collect::<Vec<_>>(),
+                            "",
+                        ),
+                        "denied" => "<Error><Code>AccessDenied</Code></Error>".to_owned(),
+                        "paged" if line.contains("continuation-token") => {
+                            page(&[format!("{root}/third")], "")
+                        }
+                        "paged" => page(
+                            &[format!("{root}/first"), format!("{root}/second")],
+                            "<NextContinuationToken>next</NextContinuationToken>",
+                        ),
+                        "strays" => page(
+                            &[
+                                format!("{root}/first"),
+                                format!("tenants/paged/{id}/first"),
+                                format!("{root}/after-stray"),
+                            ],
+                            "",
+                        ),
+                        "climbs" => page(&[format!("{root}/../../paged/1/first")], ""),
+                        _ => page(&[format!("{root}/first"), format!("{root}/second")], ""),
+                    };
+                    let status = if key == "denied" {
+                        "403 Forbidden"
+                    } else {
+                        "200 OK"
+                    };
+                    (status, body.len(), body)
+                };
+                let _ = stream
+                    .write_all(
+                        format!(
+                            "HTTP/1.1 {status}\r\ncontent-length: {length}\r\n\
+                             connection: close\r\n\r\n{body}"
+                        )
+                        .as_bytes(),
+                    )
+                    .await;
+            });
+        }
+    });
+    Ok((endpoint, requests))
+}
+
+#[laravel::test]
+async fn a_bucket_that_fails_partway_never_reports_a_whole_number() -> laravel::Result<()> {
+    let (endpoint, requests) = bucket(Arc::default()).await?;
+    let app = common::create_from(common::configure().with_config(move |config, _| {
+        config.filesystems.add_disk(
+            "documents",
+            laravel::config::filesystems::LaravelCloudDisk::new(
+                "bucket", &endpoint, "access", "s3cret",
+            ),
+        );
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        for slug in ["paged", "denied", "partial", "strays", "climbs"] {
+            tenant(slug).await?;
+        }
+        let run = async |options: &str| {
+            requests
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
+            let report = app
+                .command(&format!(
+                    "tenants:check --resources --json --disk documents {options}"
+                ))
+                .await;
+            let output = report.output().to_owned();
+            for secret in ["127.0.0.1", "s3cret", "AccessDenied"] {
+                assert!(!output.contains(secret), "{output}");
+            }
+            let json: serde_json::Value = serde_json::from_str(&output)?;
+            // A disk that can't be measured isn't a problem with the tenants.
+            assert_eq!(json["ok"], true, "{json}");
+            Ok::<_, laravel::Error>(json["resources"].clone())
+        };
+        let found = |resources: &serde_json::Value, slug: &str| {
+            let usage = resources
+                .as_array()
+                .expect("resources")
+                .iter()
+                .find(|usage| usage["tenant"] == slug)
+                .expect("the tenant");
+            let disk = &usage["disks"][0];
+            (
+                disk["status"].as_str().unwrap_or_default().to_owned(),
+                disk["files"].as_u64(),
+                disk["bytes"].as_u64(),
+                disk["reason"].as_str().map(str::to_owned),
+            )
+        };
+        let expect = |status: &str, files: Option<u64>, reason: Option<&str>| {
+            (
+                status.to_owned(),
+                files,
+                files.map(|files| files * 5),
+                reason.map(str::to_owned),
+            )
+        };
+
+        let all = run("").await?;
+        assert_eq!(found(&all, "paged"), expect("complete", Some(3), None));
+        for (slug, status, files) in [
+            ("denied", "unavailable", None),
+            ("partial", "incomplete", Some(1)),
+            ("strays", "incomplete", Some(1)),
+            ("climbs", "unavailable", None),
+        ] {
+            assert_eq!(found(&all, slug), expect(status, files, Some("error")));
+        }
+        {
+            let made = requests.lock().unwrap();
+            assert!(!made.iter().any(|line| line.contains("after-stray")));
+            assert_eq!(
+                made.iter()
+                    .filter(|line| line.starts_with("HEAD") && line.contains("tenants/paged/"))
+                    .count(),
+                3,
+                "{made:?}"
+            );
+        }
+        // The limit bounds the lookups, and so the pages.
+        let limited = run("--disk-limit 1").await?;
+        assert_eq!(
+            found(&limited, "paged"),
+            expect("incomplete", Some(1), Some("file-limit"))
+        );
+        let made: Vec<String> = requests
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .filter(|line| line.contains("tenants/paged/"))
+            .cloned()
+            .collect();
+        // One page and one lookup. Another tenant's listing never led to a third.
+        assert_eq!(made.len(), 2, "{made:?}");
+
+        // One tenant's slow bucket uses up the run's time, and the ones after it say so.
+        tenant("hangs").await?;
+        tenant("waits").await?;
+        let slow = run("--disk-timeout 3").await?;
+        assert_eq!(found(&slow, "paged"), expect("complete", Some(3), None));
+        for slug in ["hangs", "waits"] {
+            assert_eq!(
+                found(&slow, slug),
+                expect("unavailable", None, Some("timeout"))
+            );
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn disk_metadata_reads_overlap_within_one_tenant() -> laravel::Result<()> {
+    let peak = Arc::new(AtomicUsize::new(0));
+    let (endpoint, requests) = bucket(peak.clone()).await?;
+    let app = common::create_from(common::configure().with_config(move |config, _| {
+        config.filesystems.add_disk(
+            "documents",
+            laravel::config::filesystems::LaravelCloudDisk::new(
+                "bucket", &endpoint, "access", "s3cret",
+            ),
+        );
+    }));
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("many").await?;
+        let usage = disks_of(&app, "--disk documents --disk-limit 96", "many").await?;
+        assert_eq!(usage[0]["files"], 96, "{usage}");
+        assert_eq!(usage[0]["bytes"], 480);
+        assert_eq!(usage[0]["status"], "complete");
+        let high = peak.load(Ordering::SeqCst);
+        assert!((2..=16).contains(&high), "{high} concurrent reads");
+        let made = requests.lock().unwrap();
+        assert_eq!(made.len(), 97);
+        assert!(made.iter().all(|r| r.contains("tenants/many/")));
+        Ok(())
+    })
+    .await
 }

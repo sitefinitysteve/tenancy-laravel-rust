@@ -541,6 +541,7 @@ async fn a_failing_listener_is_retried_apart_from_on_ready(
     let first = recorded::<i64>("life-retried", "next_attempt_at").await? - now().await;
     assert!((9..=10).contains(&first), "{first}");
 
+    let (logs, _guard) = common::capture_logs()?;
     // Not due yet.
     app.command("tenants:dispatch-events")
         .await
@@ -567,6 +568,20 @@ async fn a_failing_listener_is_retried_apart_from_on_ready(
         ]
     );
     assert!(records("life-retried").await?[0].3);
+
+    let logs = std::fs::read_to_string(logs.path())?;
+    let deliveries: Vec<_> = logs
+        .lines()
+        .filter(|line| line.contains("tenancy::lifecycle") && line.contains(&id))
+        .collect();
+    assert_eq!(deliveries.len(), 2, "{logs}");
+    assert!(deliveries[0].contains("attempts=2") && deliveries[0].contains("outcome=Failed"));
+    assert!(deliveries[1].contains("attempts=3") && deliveries[1].contains("outcome=Delivered"));
+    assert!(
+        deliveries
+            .iter()
+            .all(|line| line.contains("life-retried") && !line.contains("://"))
+    );
 
     Ok(())
 }
@@ -617,10 +632,21 @@ async fn a_delivery_that_outlives_its_lease_leaves_the_record_to_its_successor(
         .push(pending.slug.clone());
     Tenant::pull_pending().await?.expect("the pending tenant");
 
+    let operation = recorded::<String>(&pending.slug, "operation_id").await?;
+    let (logs, _guard) = common::capture_logs()?;
     app.command("tenants:dispatch-events")
         .await
         .assert_successful()
         .assert_error_output_contains("Delivered 0 tenant event(s).");
+
+    let logs = std::fs::read_to_string(logs.path())?;
+    assert!(
+        logs.lines().any(|line| line.contains("tenancy::lifecycle")
+            && line.contains(&operation)
+            && line.contains(&pending.slug)
+            && line.contains("outcome=TakenOver")),
+        "{logs}"
+    );
 
     // The listener ran, but the record is the successor's to settle, and this sweep doesn't
     // count it as delivered.
@@ -1777,4 +1803,43 @@ async fn a_wakeup_that_cant_be_queued_leaves_the_event_to_the_sweep(
     assert!(records(&pending.slug).await?[0].3);
 
     Ok(())
+}
+
+#[laravel::test]
+async fn unready_work_is_reported_as_skipped_even_with_stop_on_failure() -> laravel::Result<()> {
+    use tenancy::events::{CommandOutcome, TenantCommandFinished};
+    let app = common::create_from(
+        common::configure_providing(
+            common::provisioning_provider()
+                .provision_with::<Welcome>()
+                .tenant_command::<common::projects_report>(),
+        )
+        .with_envs([
+            ("QUEUE_CONNECTION", "database"),
+            ("WORKFLOW_STORE", "database"),
+        ]),
+    );
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        for key in ["unready-a", "unready-b"] {
+            create!(Tenant {
+                slug: key,
+                name: key
+            })
+            .await?;
+        }
+        let fake = laravel::event::fake();
+        app.command("tenants:run projects:report --stop-on-failure")
+            .await
+            .assert_successful();
+        let events = fake.dispatched::<TenantCommandFinished>();
+        assert_eq!(events.len(), 2);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.outcome == CommandOutcome::Skipped)
+        );
+        Ok(())
+    })
+    .await
 }

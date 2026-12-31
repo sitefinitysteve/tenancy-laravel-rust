@@ -42,6 +42,12 @@ Laravel Rust 0.7 reads files attached from storage or a local path again when yo
 
 When storing chat history with `.for_user(...)`, run all reads, writes, resumes, and `ai::prune_conversations(..)` calls inside that tenant's scope: two tenants can share the same user type and numeric ID (`("users", 1)`). With [shared tables](/guide/isolation-modes#shared-tables) (`TENANCY_ISOLATION=rows`), `laravel::ai::tables!()` creates no tenant policies — protect both `agent_conversations` and `agent_conversation_messages` with `tenancy::rows::belongs_to_tenant` (and tenant-scoped keys/indexes) before enabling conversation history, and test resuming and pruning with an ordinary non-superuser PostgreSQL role and matching user IDs across two tenants.
 
+### Streaming replies
+
+Start the prompt and return the streamed response from inside the tenant request. Laravel Rust 0.7.0 keeps the context for tool calls and completion. The integration tests use a fake model and separate tenant records, including concurrent streams and HTTP responses.
+
+**Keep tenant work out of `on_abort`.** It runs where the stream is dropped. If the stream has left its original scope, that callback can see central or another tenant. Use it only for context-independent cleanup. Keep writes in scoped tool calls or the finish handler.
+
 ## Other engines
 
 Meilisearch, Typesense, and Turbopuffer store records in external indexes outside your database. Laravel Rust names each index after the model using one application-wide `SEARCH_PREFIX`, which means all tenants' records would be written into the same index and searches in one tenant would return other tenants' rows.

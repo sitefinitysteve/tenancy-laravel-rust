@@ -2,10 +2,12 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use laravel::console::clap;
 use laravel::db::{self, AssertSqlSafe, Connection, Driver};
 
 use crate::config::Isolation;
 use crate::database::driver_of;
+use crate::storage::{DiskScan, DiskUsage};
 use crate::tenancy::{Tenancy, is_key, tenant_url};
 use crate::tenant::Entry;
 
@@ -84,6 +86,36 @@ pub(crate) struct Usage {
     pub local_leases: usize,
     pub storage_bytes: Option<i64>,
     pub database_sessions: Option<i64>,
+    /// The tenant's files on each disk `--disk` names.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<DiskUsage>,
+}
+
+/// The disks `tenants:check --resources` measures. Only the ones named are read, since a bucket
+/// can charge for every listing and lookup.
+#[derive(Debug, clap::Args)]
+pub struct Disks {
+    /// Count each tenant's files and bytes on this disk. Repeat the option to name several.
+    #[arg(long = "disk", value_name = "NAME", requires = "resources")]
+    names: Vec<String>,
+    /// The most files to look up for each tenant on each disk.
+    #[arg(long, value_name = "FILES", default_value_t = 1000, requires = "names",
+          value_parser = clap::value_parser!(u32).range(1..))]
+    disk_limit: u32,
+    /// The most time to spend measuring disks in the whole run.
+    #[arg(long, value_name = "SECONDS", default_value_t = 60, requires = "names",
+          value_parser = clap::value_parser!(u32).range(1..=86_400))]
+    disk_timeout: u32,
+}
+
+impl Disks {
+    pub(crate) fn scan(self) -> laravel::Result<DiskScan> {
+        DiskScan::new(
+            self.names,
+            self.disk_limit.into(),
+            std::time::Duration::from_secs(self.disk_timeout.into()),
+        )
+    }
 }
 
 impl Usage {
@@ -127,7 +159,7 @@ pub(crate) struct Report {
 
 impl Tenancy {
     /// Looks over the application's tenants and their databases, and reports what's wrong.
-    pub(crate) async fn check(&self, resources: bool) -> Report {
+    pub(crate) async fn check(&self, resources: bool, mut scan: DiskScan) -> Report {
         let mut usage = Vec::new();
         let mut findings = Vec::new();
         if !self.config.strict {
@@ -247,6 +279,8 @@ impl Tenancy {
             }
         };
 
+        let closed_ids =
+            crate::scope::IdIndex::recorded(closed.iter().map(|row| row.tenant_id.as_str()));
         let mut keys: BTreeMap<&str, usize> = BTreeMap::new();
         for tenant in &tenants {
             *keys.entry(tenant.key.as_str()).or_default() += 1;
@@ -269,12 +303,13 @@ impl Tenancy {
         let mut claimed: BTreeMap<String, BTreeMap<String, Vec<&str>>> = BTreeMap::new();
         for tenant in &tenants {
             let key = tenant.key.as_str();
-            let sample = if resources && is_key(key) && keys[key] == 1 {
+            let mut sample = if resources && is_key(key) && keys[key] == 1 {
                 usage.push(Usage {
                     tenant: key.to_owned(),
                     local_leases: self.local_leases(tenant),
                     storage_bytes: None,
                     database_sessions: None,
+                    disks: scan.unmeasured(),
                 });
                 usage.last_mut()
             } else {
@@ -305,6 +340,15 @@ impl Tenancy {
                 continue;
             }
             if isolation == Isolation::Rows {
+                // Nothing else here runs as a tenant with shared tables. Binding refuses one
+                // that isn't ready, which leaves its disks unmeasured.
+                if let Some(sample) = &mut sample
+                    && !scan.is_empty()
+                    && let Ok(bound) = self.bound(tenant).await
+                {
+                    sample.disks = crate::scope::enter(bound, scan.measure()).await;
+                    crate::events::disk_scanned(tenant, &sample.disks).await;
+                }
                 continue;
             }
             let isolation = match self.isolation_of(tenant) {
@@ -317,10 +361,8 @@ impl Tenancy {
             // A torn-down tenant is closed for good, and isn't checked like an open one. A
             // finished teardown's database is checked to be gone, where the tenant still names
             // the database it dropped.
-            if let Some(teardown) = closed
-                .iter()
-                .find(|closed| crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid))
-            {
+            if let Some(position) = closed_ids.first(&tenant.id, tenant.ulid) {
+                let teardown = &closed[position];
                 let named = self.database(tenant).ok();
                 if teardown.completed
                     && teardown.isolation == isolation.as_str()
@@ -379,7 +421,7 @@ impl Tenancy {
                 .or_default()
                 .push(key);
 
-            self.check_tenant(tenant, &database, &mut findings, sample)
+            self.check_tenant(tenant, &database, &mut findings, sample, &mut scan)
                 .await;
         }
 
@@ -407,6 +449,14 @@ impl Tenancy {
                 ));
             }
         }
+        drop(closed_ids);
+        let current_ids = (!closed.is_empty()).then(|| {
+            crate::scope::IdIndex::current(
+                tenants
+                    .iter()
+                    .map(|tenant| (tenant.id.as_str(), tenant.ulid)),
+            )
+        });
         for isolation in [Isolation::Schema, Isolation::Database] {
             if !self.mixed() && isolation != self.config.isolation {
                 continue;
@@ -418,9 +468,9 @@ impl Tenancy {
                 .filter(|closed| {
                     closed.completed
                         && closed.isolation == isolation.as_str()
-                        && !tenants.iter().any(|tenant| {
-                            crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid)
-                        })
+                        && !current_ids
+                            .as_ref()
+                            .is_some_and(|ids| ids.contains_recorded(&closed.tenant_id))
                 })
                 .collect();
             self.find_orphans(isolation, &claimed, &deleted, &mut findings)
@@ -446,6 +496,7 @@ impl Tenancy {
         database: &str,
         findings: &mut Vec<Finding>,
         sample: Option<&mut Usage>,
+        scan: &mut DiskScan,
     ) {
         let key = tenant.key.as_str();
         // A tenant that isn't ready yet has no work running as it, and its database is its
@@ -501,8 +552,14 @@ impl Tenancy {
                     && let Ok(isolation) = self.isolation_of(tenant)
                 {
                     let connection = bound.connection.clone();
-                    let _ =
-                        crate::scope::enter(bound, sample.measure(&connection, isolation)).await;
+                    crate::scope::enter(bound, async {
+                        let _ = sample.measure(&connection, isolation).await;
+                        if !scan.is_empty() {
+                            sample.disks = scan.measure().await;
+                        }
+                    })
+                    .await;
+                    crate::events::disk_scanned(tenant, &sample.disks).await;
                 }
             }
             Err(error) => {

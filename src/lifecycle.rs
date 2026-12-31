@@ -557,21 +557,21 @@ async fn deliver(due: &Due) -> Result<Delivery> {
         "the tenant lifecycle event `{}` for the operation `{}`, attempt {attempts}",
         due.kind, due.operation
     );
-    match (delivered, settled) {
-        (Ok(()), Ok(0)) => Ok(Delivery::TakenOver),
-        (Ok(()), Ok(_)) => Ok(Delivery::Delivered),
+    let outcome = match (delivered, settled) {
+        (Ok(()), Ok(0)) => Delivery::TakenOver,
+        (Ok(()), Ok(_)) => Delivery::Delivered,
         (Ok(()), Err(error)) => {
             // Left with its lease, so it's delivered again once that runs out.
             laravel::report(error.context(format!(
                 "{about} was delivered, but that couldn't be recorded, so it will be delivered again"
             )));
-            Ok(Delivery::Failed)
+            Delivery::Failed
         }
         (Err(error), Ok(0)) => {
             laravel::report(error.context(format!(
                 "{about} failed after another delivery took it over, which records its outcome"
             )));
-            Ok(Delivery::TakenOver)
+            Delivery::TakenOver
         }
         (Err(error), settled) => {
             laravel::report(error.context(format!("{about} failed, and will be tried again")));
@@ -581,9 +581,24 @@ async fn deliver(due: &Due) -> Result<Delivery> {
                      its hold runs out"
                 )));
             }
-            Ok(Delivery::Failed)
+            Delivery::Failed
         }
+    };
+    // Report the settlement, not just a successful callback. A lost lease or a failed
+    // write can result in another delivery even after every listener returned.
+    // Treat a damaged outbox row as untrusted input even when logging a failed delivery.
+    let fact = due.fact.as_ref().ok();
+    let event = fact.map(|fact| fact.kind.as_str());
+    let operation_id = crate::scope::is_ulid(&due.operation).then_some(due.operation.as_str());
+    let tenant = fact
+        .map(|fact| fact.tenant_key.as_str())
+        .filter(|key| crate::tenancy::is_key(key));
+    if outcome == Delivery::Failed {
+        tracing::warn!(target: "tenancy::lifecycle", event, operation_id, tenant, attempts, ?outcome, "Tenant event will be retried");
+    } else {
+        tracing::info!(target: "tenancy::lifecycle", event, operation_id, tenant, attempts, ?outcome, "Tenant event delivery settled");
     }
+    Ok(outcome)
 }
 
 /// How long to wait before trying a delivery again, after `attempts` attempts.

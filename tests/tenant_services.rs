@@ -373,3 +373,189 @@ async fn public_address_changes_and_retirements_match_the_lean_model(
     }
     Ok(())
 }
+
+#[laravel::input]
+#[validate(anyone)]
+struct NewAttachment {
+    #[validate(required)]
+    file: laravel::http::UploadedFile,
+}
+
+/// The last upload the attachment route got, for a test to store outside the request.
+static UPLOADED: std::sync::Mutex<Option<laravel::http::UploadedFile>> =
+    std::sync::Mutex::new(None);
+
+async fn attach(
+    laravel::validation::Valid(form): laravel::validation::Valid<NewAttachment>,
+) -> laravel::Result<String> {
+    let name = disk("local")?.put_file("contracts", &form.file).await?;
+    *UPLOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(form.file);
+    Ok(name)
+}
+
+fn attachment_app() -> Application {
+    common::create_from(common::configure().with_routing(|routing, _| {
+        routing.web(|route: &mut laravel::routing::Router| {
+            route
+                .post("/attachments", attach)
+                .middleware(tenancy::http::RequireTenant);
+        });
+    }))
+}
+
+#[laravel::test(app = attachment_app)]
+async fn attachments_stay_with_the_tenant_that_stored_them(
+    app: Application,
+) -> laravel::Result<()> {
+    use laravel::http::client::Attachment;
+    use laravel::storage::{NotFound, TooLarge};
+
+    app.command("migrate --force").await.assert_successful();
+    let local = laravel::storage::fake("local")?;
+    let a = tenant("acme").await?;
+    let b = tenant("globex").await?;
+
+    // Through a real upload, the stored name is the tenant's own and says nothing of the disk.
+    let response = app
+        .post("/attachments")
+        .header("host", "acme.test")
+        .attach("file", Attachment::fake_image("../../evil.png", 2, 2))
+        .await;
+    response.assert_ok();
+    let stored = response.text().to_owned();
+    assert!(
+        stored.starts_with("contracts/") && stored.ends_with(".png"),
+        "{stored}"
+    );
+    assert_eq!(stored.split('/').count(), 2, "{stored}");
+    let upload = UPLOADED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take()
+        .expect("an upload");
+    let size = upload.size();
+    b.run(async {
+        let files = disk("local")?;
+        for error in [
+            files.size(&stored).await.map(drop),
+            files.metadata(&stored).await.map(drop),
+            files.get_with_limit(&stored, size).await.map(drop),
+        ] {
+            assert!(error.expect_err("another tenant's file").is::<NotFound>());
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+
+    // One name for two tenants and central is three files.
+    local.put("contracts/deal.png", "central").await?;
+    b.run(async { disk("local")?.put("contracts/deal.png", "globex").await })
+        .await?;
+    a.run(async {
+        let files = disk("local")?;
+        assert_eq!(
+            files.put_file_as("contracts", &upload, "deal.png").await?,
+            "contracts/deal.png"
+        );
+        assert_eq!(
+            files.put_file_as("", &upload, "2026/deal.png").await?,
+            "2026/deal.png"
+        );
+        let at_root = files.put_file("", &upload).await?;
+        assert!(!at_root.contains('/'), "{at_root}");
+        assert_eq!(files.size("contracts/deal.png").await?, size);
+        let metadata = files.metadata("contracts/deal.png").await?;
+        assert_eq!(metadata.size, size);
+        assert_eq!(metadata.content_type.as_deref(), Some("image/png"));
+        assert_eq!(
+            files
+                .get_with_limit("contracts/deal.png", size)
+                .await?
+                .len() as u64,
+            size
+        );
+        assert!(
+            files
+                .get_with_limit("contracts/deal.png", size - 1)
+                .await
+                .expect_err("over the limit")
+                .is::<TooLarge>()
+        );
+        for bad in ["..", "../deal.png", "/deal.png", "a//b", "a\\b", "./x", ""] {
+            assert!(files.put_file_as("contracts", &upload, bad).await.is_err());
+            assert!(files.size(bad).await.is_err());
+            assert!(files.metadata(bad).await.is_err());
+            assert!(files.get_with_limit(bad, 9).await.is_err());
+            if !bad.is_empty() {
+                assert!(files.put_file(bad, &upload).await.is_err(), "{bad}");
+                assert!(files.put_file_as(bad, &upload, "x").await.is_err());
+            }
+        }
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    local.assert_contents("contracts/deal.png", "central").await;
+    assert_eq!(
+        b.run(async { disk("local")?.get("contracts/deal.png").await })
+            .await?,
+        "globex"
+    );
+
+    // Started as `acme`, each operation stops where another scope polls it, even a new one of
+    // `acme`'s own, and an upload dropped partway stores nothing.
+    a.run(async {
+        let files = disk("local")?;
+        let mut storing = Box::pin(files.put_file_as("late", &upload, "one.png"));
+        assert!(futures_util::poll!(&mut storing).is_pending());
+        let mut naming = Box::pin(files.put_file("late", &upload));
+        assert!(futures_util::poll!(&mut naming).is_pending());
+        let mut reading = Box::pin(files.get_with_limit("contracts/deal.png", size));
+        assert!(futures_util::poll!(&mut reading).is_pending());
+        let mut sizing = Box::pin(files.size("contracts/deal.png"));
+        assert!(futures_util::poll!(&mut sizing).is_pending());
+        let mut describing = Box::pin(files.metadata("contracts/deal.png"));
+        assert!(futures_util::poll!(&mut describing).is_pending());
+        b.run(async {
+            assert!(storing.as_mut().await.is_err());
+            assert!(naming.as_mut().await.is_err());
+            assert!(reading.as_mut().await.is_err());
+            assert!(sizing.as_mut().await.is_err());
+            assert!(describing.as_mut().await.is_err());
+            // Nor does a handle work there from the start.
+            assert!(files.size("contracts/deal.png").await.is_err());
+            assert!(files.put_file("late", &upload).await.is_err());
+        })
+        .await;
+        drop((storing, naming));
+        assert!(files.files("late").await?.is_empty());
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    let kept = a.run(async { disk("local") }).await?;
+    assert!(
+        a.run(async { kept.size("contracts/deal.png").await })
+            .await
+            .is_err()
+    );
+
+    // A later tenant given the key finds none of the first one's files.
+    a.drop_database().await?;
+    a.delete().await?;
+    let next = tenant("acme").await?;
+    next.run(async {
+        let files = disk("local")?;
+        for name in [stored.as_str(), "contracts/deal.png"] {
+            assert!(
+                files
+                    .size(name)
+                    .await
+                    .expect_err("the first tenant's file")
+                    .is::<NotFound>()
+            );
+        }
+        Ok(())
+    })
+    .await
+}

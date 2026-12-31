@@ -8,7 +8,13 @@ Lists all tenants and the database name each one uses. In a [mixed PostgreSQL ap
 
 ```shell
 laravel tenants:list
+laravel tenants:list --tenant acme --tenant globex --json
+laravel tenants:list --pending --skip-tenant demo --json
 ```
+
+The list reads the central catalog, including closed records you kept. It opens no tenant database. Use `--pending` only with pending tenants enabled.
+
+`--json` prints an array, empty when nothing matches. Each object has `tenant`, `isolation`, `target`, `maintenance`, `pending` and `reserved`. The target is the database or schema name. It is `null` for shared rows or an invalid target. A disabled maintenance or pending feature gives `null`. Neither flag tells you whether provisioning finished. Use [tenants:check](#tenants-check) to check readiness. Server URLs and model attributes stay out of the report.
 
 ## `tenants:migrate`
 
@@ -44,6 +50,8 @@ Stage 3: umbrella
 ```
 
 A plan opens no tenant's database and runs no migrations, seeders or events. It checks the tenants you chose and the seeder, as the run does, so a `--first` key the command wouldn't migrate or a seeder that isn't registered is an error. Tenants come from your central database's writer. By default they're ordered by primary key, so the groups are the same from one run to the next while no tenant is added or removed. When you repeat `--tenant`, they run in the order you name them, and `--first` moves its tenants to the front. A plan describes the tenants as they are now: the run looks them up again, so without `--tenant`, a tenant created in between is migrated too. Tenants in one stage run at the same time, in no set order. With provisioning, a tenant that isn't ready is listed, but skipped when the command runs, except a `--first` tenant, which stops the rollout as above.
+
+Add `--rollout invoices` to save the plan and progress on a [single Unix host](/guide/platforms#saved-migration-rollouts). See [pausing and resuming a rollout](/guide/migrations#pausing-and-resuming-a-rollout) for `--status`, `--pause`, `--retry-failed` and `--resume`. [Events and logging](/guide/observability) explains how to track each run.
 
 ## `tenants:migrate-fresh`
 
@@ -138,10 +146,13 @@ TenancyServiceProvider::<Tenant>::new()
 
 ```shell
 laravel tenants:run reports:send
+laravel tenants:run reports:send --stop-on-failure
 laravel tenants:run reports:send --tenant acme -- --dry-run
 ```
 
-Its own arguments go after `--`. They're checked once, before any tenant runs. Each tenant's run is reported, a failure doesn't stop the others, and the command exits with `1` when any tenant failed. Accepts `--tenant` and `--skip-tenant`.
+Its own arguments go after `--`. They're checked once, before any tenant runs. Each tenant's run is reported, by default a failure doesn't stop the others, and the command exits with `1` when any tenant failed. Accepts `--tenant` and `--skip-tenant`.
+
+Add `--stop-on-failure` to leave the remaining tenants untouched after an error or nonzero exit. A tenant waiting for provisioning is skipped. Each attempt checks the selected identity and target again before running. [Command events](/guide/observability#following-a-batch) share a batch ID.
 
 A command that runs until it's stopped, such as a queue worker, can't be registered: the application refuses to boot. So can't a name that starts with `tenants:`.
 
@@ -193,6 +204,16 @@ Each entry names a tenant and reports the following measurements. Unavailable me
 - `database_sessions` reports PostgreSQL's database-wide session count for a dedicated database. It can include the checker itself and other processes. Schema and shared-table tenants share a database, so no session count is assigned to them.
 
 The checker uses its existing tenant connection. It never creates a missing tenant database for a measurement. Keep this command for trusted operators. [Platform limits](/guide/platforms#resource-measurements) apply.
+
+To include tenant files, name one or more [scoped disks](/guide/files-and-urls#scoped-disks).
+
+```shell
+laravel tenants:check --resources --disk local --disk archive --disk-limit 1000 --disk-timeout 60 --json
+```
+
+The defaults allow 1,000 file lookups per tenant per disk and 60 seconds of disk work across the run. The checker overlaps up to 16 metadata reads on one disk for one tenant. It validates each path before requesting metadata and counts results in listing order. Listings and size lookups can be billable. If a read fails, up to 15 later reads may already have started. The timeout drops pending reads and reports only the prefix counted so far.
+
+Each `disks` entry has `disk`, `status`, `files`, `bytes` and `reason`. A complete count has no reason. An incomplete count is a lower bound. Unavailable counts are `null`. Reasons include `not-checked`, `file-limit`, `timeout`, `read-through` and `error`. Only the primary of a read-through disk can be listed. Counts cover the current tenant prefix. An old key's files stay out of the result. A local scan can create a missing disk root.
 
 ### Holding a deploy until every tenant is migrated
 

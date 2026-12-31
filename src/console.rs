@@ -206,6 +206,16 @@ impl Tenants {
     }
 
     pub(crate) async fn entries(&self, tenancy: &Tenancy) -> Result<Vec<Entry>> {
+        self.select(tenancy, false).await
+    }
+
+    // Operators still need to see closed tenants. Commands that act on them retain the
+    // usual exclusion for implicit selections.
+    pub(crate) async fn inventory(&self, tenancy: &Tenancy) -> Result<Vec<Entry>> {
+        self.select(tenancy, true).await
+    }
+
+    async fn select(&self, tenancy: &Tenancy, include_closed: bool) -> Result<Vec<Entry>> {
         // A skipped key that names no tenant is refused. A typo would otherwise leave the tenant
         // it meant to protect in the run, which for `tenants:migrate-fresh` drops its database.
         // The tenants are skipped by the keys they were found with, since a database that
@@ -236,13 +246,12 @@ impl Tenants {
             // A torn-down tenant's row may be kept, but it's closed for good: a run for every
             // tenant leaves it out, as it has nothing to migrate or run. One named with
             // `--tenant` is kept, and refused where it would run.
-            if crate::lifecycle::turned_on(tenancy) {
+            if !include_closed && crate::lifecycle::turned_on(tenancy) {
                 let closed = crate::lifecycle::closed_ids().await?;
-                tenants.retain(|tenant| {
-                    !closed.iter().any(|closed| {
-                        crate::scope::same_id(&closed.tenant_id, &tenant.id, tenant.ulid)
-                    })
-                });
+                let ids = crate::scope::IdIndex::recorded(
+                    closed.iter().map(|row| row.tenant_id.as_str()),
+                );
+                tenants.retain(|tenant| ids.first(&tenant.id, tenant.ulid).is_none());
             }
         }
         for key in &self.keys {

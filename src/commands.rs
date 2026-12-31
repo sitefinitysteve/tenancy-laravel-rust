@@ -13,12 +13,52 @@ use crate::sync;
 use crate::tenancy::Tenancy;
 use crate::tenant::{Entry, Removal, not_turned_on};
 
+mod rollout;
+
 /// List your tenants and their databases.
 #[command("tenants:list")]
-pub async fn list(tenancy: Inject<Tenancy>, console: &mut Console) -> laravel::Result<()> {
-    let tenants = (tenancy.catalog.all)().await?;
+pub async fn list(
+    #[command(flatten)] selection: Tenants,
+    /// Only tenants marked pending in the central catalog.
+    #[arg(long)]
+    pending: bool,
+    /// Print a JSON array for scripts.
+    #[arg(long)]
+    json: bool,
+    tenancy: Inject<Tenancy>,
+    console: &mut Console,
+) -> laravel::Result<()> {
+    let catalog = &tenancy.catalog;
+    if pending && catalog.pending.is_none() {
+        return Err(not_turned_on("pending_tenants", "tenants:list --pending"));
+    }
+    let mut tenants = selection.inventory(&tenancy).await?;
+    if pending {
+        tenants.retain(|tenant| tenant.pending);
+    }
+    if json {
+        // Only catalog metadata. Never serialize an Entry (it can contain a server URL)
+        // or turn a missing capability into an assertion that a tenant is ready.
+        let rows: Vec<_> = tenants
+            .iter()
+            .map(|tenant| {
+                let mode = tenancy.isolation_of(tenant).ok();
+                serde_json::json!({
+                    "tenant": tenant.key,
+                    "isolation": mode.map(|value| value.to_string()),
+                    "target": mode.filter(|value| *value != crate::Isolation::Rows)
+                        .and_then(|_| tenancy.database(tenant).ok()),
+                    "maintenance": catalog.maintain.map(|_| tenant.down),
+                    "pending": catalog.pending.as_ref().map(|_| tenant.pending),
+                    "reserved": tenancy.is_reserved(&tenant.key),
+                })
+            })
+            .collect();
+        console.line(serde_json::to_string(&rows)?);
+        return Ok(());
+    }
     if tenants.is_empty() {
-        console.info("There are no tenants yet.");
+        console.info("No tenants match this selection.");
 
         return Ok(());
     }
@@ -124,6 +164,9 @@ fn migrated(ran: usize) -> String {
 /// the first stage that has a failure, and the tenants after it are left as they were.
 ///
 /// `--plan` prints the stages the same options would run, and changes nothing.
+///
+/// `--rollout release-42` keeps the rollout on disk under that name. `--pause`, `--resume`,
+/// `--retry-failed` and `--status` then act on it, from any process on the machine.
 #[command("tenants:migrate")]
 pub async fn migrate(
     #[command(flatten)] tenants: Tenants,
@@ -149,10 +192,23 @@ pub async fn migrate(
     /// Print the stages these options would run, in order, and change nothing.
     #[arg(long)]
     plan: bool,
+    #[command(flatten)] rollout: rollout::Options,
     tenancy: Inject<Tenancy>,
     seeders: Inject<Seeders>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
+    let rollout = match rollout.request(&tenancy)? {
+        rollout::Request::None => None,
+        rollout::Request::Start(rollout) => Some(rollout),
+        rollout::Request::Status(rollout) => return rollout.status(&tenancy, console).await,
+        rollout::Request::Pause(rollout) => return rollout.pause(console).await,
+        rollout::Request::Continue(rollout, work) => {
+            if !confirmed(force, console).await? {
+                return Ok(1);
+            }
+            return rollout.carry_on(&tenancy, work, concurrency, console).await;
+        }
+    };
     let seeding = seed || seeder.is_some();
     let seeder_name = seeder.clone();
     let seeder = seeding
@@ -172,6 +228,11 @@ pub async fn migrate(
     }
     if !confirmed(force, console).await? {
         return Ok(1);
+    }
+    if let Some(rollout) = rollout {
+        return rollout
+            .start(&tenancy, stages, canaries, concurrency, console)
+            .await;
     }
 
     let mut outcomes = Vec::new();
@@ -1014,6 +1075,9 @@ pub async fn run(
     #[arg(value_name = "COMMAND")]
     command: String,
     #[command(flatten)] tenants: Tenants,
+    /// Stop before the next tenant if this command fails.
+    #[arg(long)]
+    stop_on_failure: bool,
     /// The command's own arguments and options, after `--`.
     #[arg(last = true, value_name = "ARGS")]
     args: Vec<String>,
@@ -1047,21 +1111,44 @@ pub async fn run(
     (registered.check)(&args)?;
     let tenants = tenants.entries(&tenancy).await?;
 
+    use crate::events::CommandOutcome;
+    let batch = laravel::str::ulid().to_string();
     let mut outcomes = Vec::new();
     for tenant in tenants {
+        crate::events::command_starting(&tenant, &command, &batch).await;
+        let started = std::time::Instant::now();
         console.info(format!("{}: running `{command}`", tenant.key));
-        let outcome = async {
+        let result = async {
             if !crate::provisioning::is_ready(&tenancy, &tenant).await? {
-                return Ok(NOT_READY.to_owned());
+                return Ok(None);
             }
-            let bound = tenancy.bound(&tenant).await?;
-            match crate::scope::enter(bound, (registered.run)(args.clone(), console)).await? {
-                0 => Ok("done.".to_owned()),
-                code => Err(laravel::Error::msg(format!("exited with {code}."))),
+            let bound = tenancy.bound_checked(&tenant).await?;
+            let current = (tenancy.catalog.fresh_by_id)(tenant.id.clone())
+                .await?
+                .filter(|current| tenant.same_target(current))
+                .ok_or_else(|| laravel::Error::msg("the selected tenant changed or was deleted"))?;
+            if !crate::provisioning::is_ready(&tenancy, &current).await? {
+                return Ok(None);
             }
+            crate::scope::enter(bound, (registered.run)(args.clone(), console))
+                .await
+                .map(Some)
         }
         .await;
+        let (status, outcome) = match result {
+            Ok(None) => (CommandOutcome::Skipped, Ok(NOT_READY.to_owned())),
+            Ok(Some(0)) => (CommandOutcome::Completed, Ok("done.".to_owned())),
+            Ok(Some(code)) => (
+                CommandOutcome::Failed,
+                Err(laravel::Error::msg(format!("exited with {code}."))),
+            ),
+            Err(error) => (CommandOutcome::Failed, Err(error)),
+        };
+        crate::events::command_finished(&tenant, &command, &batch, status, started.elapsed()).await;
         outcomes.push((tenant.key, outcome));
+        if stop_on_failure && status == CommandOutcome::Failed {
+            break;
+        }
     }
 
     Ok(report(outcomes, console))
@@ -1085,10 +1172,11 @@ pub async fn check(
     /// Include local pool leases, storage bytes and database sessions where measurable.
     #[arg(long)]
     resources: bool,
+    #[command(flatten)] disks: crate::check::Disks,
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let mut report = tenancy.check(resources).await;
+    let mut report = tenancy.check(resources, disks.scan()?).await;
     if require_migrated {
         report.require_migrated(tenancy.config.isolation);
     }
@@ -1120,6 +1208,9 @@ pub async fn check(
             display(usage.storage_bytes),
             display(usage.database_sessions)
         ));
+        for disk in &usage.disks {
+            console.line(format!("{}: {disk}", usage.tenant));
+        }
     }
     for finding in &report.findings {
         let line = match &finding.tenant {
