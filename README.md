@@ -37,7 +37,7 @@ The package is on crates.io as [`tenancy-laravel-rust`](https://crates.io/crates
 ```toml
 # Cargo.toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.28" }
+tenancy = { package = "tenancy-laravel-rust", version = "0.29" }
 ```
 
 Running strict workers on Laravel Rust 0.7.0? See the [optional community queue component](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queue-cache) if `tenants:check` reports `cache-queue-signals`. Laravel merged a [queue cache selector](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. The ordinary installation uses stock Laravel.
