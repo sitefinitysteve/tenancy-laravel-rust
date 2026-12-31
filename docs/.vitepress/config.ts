@@ -2,7 +2,7 @@ import { defineConfig } from 'vitepress'
 
 export default defineConfig({
   title: 'Tenancy for Laravel Rust',
-  description: 'Multi-tenancy for Laravel Rust applications. A community package, inspired by Tenancy for Laravel.',
+  description: 'Multi-tenancy for Laravel Rust applications. A community package.',
   // The site is published at https://sitefinitysteve.github.io/tenancy-laravel-rust/.
   base: '/tenancy-laravel-rust/',
   cleanUrls: true,
@@ -20,8 +20,6 @@ export default defineConfig({
       text: 'Edit this page on GitHub',
     },
     sidebar: [
-      // Groups and order follow Tenancy for Laravel's v3 docs, so the sidebar feels familiar.
-      // The pages about stancl/tenancy itself come last.
       {
         text: 'Introduction',
         items: [
@@ -81,11 +79,10 @@ export default defineConfig({
         ],
       },
       {
-        // Last, so the docs read as their own package first. Only stancl/tenancy users need these.
-        text: 'stancl/tenancy',
+        text: 'Package comparisons',
         items: [
-          { text: 'Coming from stancl/tenancy', link: '/guide/coming-from-stancl' },
-          { text: 'Versus stancl/tenancy', link: '/guide/feature-parity' },
+          { text: 'Versus the competition', link: '/guide/feature-parity' },
+          { text: 'Coming from stancl/tenancy (PHP)', link: '/guide/coming-from-stancl' },
         ],
       },
     ],

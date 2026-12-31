@@ -359,7 +359,7 @@ laravel::db::transaction(async |tx| {
 .await?;
 ```
 
-Finish the pool's own setup, such as seeding, while the tenant is still pending, before any sign-up can claim it. Keep the claimed tenant's key unchanged, since its database is already named after it. To give it the customer's key instead, keep each tenant's database name in a [column](#the-tenants-database), set when the pending tenant is created: the name then stays the same when the key changes.
+Finish the pool's own setup, such as seeding, while the tenant is still pending, before any sign-up can claim it. Keep the claimed tenant's key unchanged, since its database is already named after it. To give it the customer's key instead, keep each tenant's database name in a [column](#the-tenant-s-database), set when the pending tenant is created: the name then stays the same when the key changes.
 
 `pull_pending()` and the `tenants:pending-*` commands find pending tenants with `only_pending()`. By default it reads every tenant from your central database's writer and filters them with `is_pending()`. Any non-pending tenant returned by a custom `only_pending()` is skipped, so it is never handed out or deleted. Without `.pending_tenants()` on `TenancyServiceProvider`, `Tenant::pull_pending()`, `tenants:pending-create`, and `tenants:pending-clear` return an error telling you to add it.
 

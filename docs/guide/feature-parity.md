@@ -1,14 +1,18 @@
-# Versus stancl/tenancy
+<div id="versus-stancl-tenancy"></div>
 
-Compared on 31 December 2026 using the source, documentation and tests for [stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2), [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0). The table compares built-in features, even where the commands have different names. For database and hosting requirements, see [Platform support](/guide/platforms). For API equivalents, see [Coming from stancl/tenancy](/guide/coming-from-stancl).
+# Versus the competition
+
+This package, jonobuilds and Tenantry run on Laravel Rust. **stancl/tenancy runs on Laravel PHP.**
+
+On 31 December 2026, we compared the source, documentation and tests for [stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2), [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0). The table compares built-in features, even where the commands have different names. For database and hosting requirements, see [Platform support](/guide/platforms). For API equivalents, see [Coming from stancl/tenancy (PHP)](/guide/coming-from-stancl).
 
 For the PostgreSQL routing row, the comparison covers a built-in setting that separates a generated SQL role from its connection username. [Stancl's PostgreSQL manager](https://github.com/archtechx/tenancy/blob/004886dfb32d388e2d56d30c9bcb52e74c568ed2/src/Database/Concerns/ManagesPostgresUsers.php#L28-L37) creates the user under the configured username. [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/src/postgres_roles.rs#L1056-L1062) uses the role as the username. [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/database.rs#L282-L305) changes the database in the URL. A shared provider login or custom adapter is outside this comparison.
 
 ✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here · — not compared
 
-| Feature | This package | [Stancl PHP v4](https://github.com/archtechx/tenancy) | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) | Notes |
+| Feature | This package (Rust) | [stancl/tenancy v4 (PHP)](https://github.com/archtechx/tenancy) | [jonobuilds (Rust)](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry (Rust)](https://github.com/redhaven-oss/tenantry) | Notes |
 | --- | :---: | :---: | :---: | :---: | --- |
-| **Beyond stancl/tenancy** | | | | | |
+| **Framework support and tenant management** | | | | | |
 | Laravel Rust 0.7 | ✅ | ➖ | ✅ | ✅ | This package and [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/Cargo.toml#L69) accept 0.7.x. [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/Cargo.toml#L56-L60) pins the framework and workflow crates to 0.7.0. |
 | Per-query tenant check | ✅ | ❌ | ✅ | 🟡 | This package [refuses a query](/guide/isolation#what-s-guaranteed) on a tenant connection outside its owner’s scope, even if another task kept the connection. Tenantry [checks the connection against the current tenant](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L367-L375) when one is present. |
 | Database ownership record | ✅ | ❌ | 🟡 | ❌ | Every tenant database or schema [records its tenant's id](/guide/tenants#whose-database-it-is) by default ([`tenants:adopt`](/guide/commands#tenants-adopt) for pre-0.17 DBs). jonobuilds [tracks database identity](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/database-identity.md#turning-it-on) on its built-in model. Custom models opt in. |

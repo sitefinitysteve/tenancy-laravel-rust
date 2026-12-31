@@ -321,7 +321,7 @@ Upgrade this application from tenancy-laravel-rust 0.14 to 0.15 and Laravel Rust
 1. Upgrade to Laravel Rust 0.3 first, and bump tenancy to 0.15.
    tenancy-laravel-rust 0.15 works with Laravel Rust 0.3 releases only, so the application must be on Laravel Rust 0.3 first.
    - In Cargo.toml, update laravel-rust to "0.3" (keeping its existing features) and update tenancy-laravel-rust to "0.15" (typically `tenancy = { package = "tenancy-laravel-rust", version = "0.15" }`), then update the lockfile (for example `cargo update -p laravel-rust -p tenancy-laravel-rust`).
-   - Follow Laravel Rust's own upgrade guide for the framework changes: read docs/upgrade.md bundled with the installed laravel-rust crate (also at https://laravel.com/rust/docs/upgrade) and apply every applicable step, including updating central migrations in database/migrations/.
+   - Follow Laravel Rust's own upgrade guide for the framework changes: read docs/upgrade.md bundled with the installed laravel-rust crate (also at https://laravel.com/rust/docs/upgrading) and apply every applicable step, including updating central migrations in database/migrations/.
    - Stop and ask the human if any framework upgrade step requires a decision or a change in deployment environments.
 
 2. Update tenant migrations.

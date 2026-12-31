@@ -9,9 +9,9 @@
   &nbsp;·&nbsp;
   <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/installation">Installation</a>
   &nbsp;·&nbsp;
-  <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl">Coming from stancl/tenancy</a>
+  <a href="https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl">Coming from stancl/tenancy (PHP)</a>
   &nbsp;·&nbsp;
-  <a href="#versus-stancltenancy">Feature parity</a>
+  <a href="#versus-the-competition">Versus the competition</a>
   &nbsp;·&nbsp;
   <a href="https://crates.io/crates/tenancy-laravel-rust">crates.io</a>
 </p>
@@ -121,7 +121,7 @@ acme.create_database().await?;
 let projects = acme.run(async { Project::query().count().await }).await?;
 ```
 
-Everything it does, next to `stancl/tenancy`, is in the [comparison below](#versus-stancltenancy). Tenants must never see each other's data, so [how tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) says what is guaranteed, what is left to you, and how each guarantee is tested.
+See [how the packages compare](#versus-the-competition). [How tenants are kept apart](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation) explains what the package guarantees, what you need to handle, and how each guarantee is tested.
 
 ## Documentation
 
@@ -132,23 +132,21 @@ The [full documentation](https://sitefinitysteve.github.io/tenancy-laravel-rust/
 - **Identifying tenants:** [Tenant identification](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/identification)
 - **Tenant data:** [Migrations](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/migrations), [Queues](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/queues), [Cache](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/cache), [Broadcasting](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/broadcasting), [Search](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/search), [Syncing resources](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/syncing), [Files and URLs](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/files-and-urls)
 - **Digging deeper:** [Testing](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/testing), [Console commands](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands)
-- **stancl/tenancy:** [Coming from stancl/tenancy](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl) (including [what isn't here yet](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl#not-here-yet)), [Versus stancl/tenancy](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/feature-parity)
+- **Package comparisons:** [Coming from stancl/tenancy (PHP)](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl) (including [what isn't here yet](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl#not-here-yet)), [Versus the competition](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/feature-parity)
 
-## Where the ideas come from
+<a name="versus-stancltenancy"></a>
 
-This package is inspired by [Tenancy for Laravel](https://tenancyforlaravel.com) ([stancl/tenancy](https://github.com/archtechx/tenancy)) by Samuel Štancl and its contributors, and in particular by the ideas in its version 4. That project has solved multi-tenancy for Laravel PHP for years, and the concepts here will be familiar if you have used it: tenants, tenant identification, central and tenant routes, tenant migrations.
+## Versus the competition
 
-It is not a port. A PHP process handles one request at a time, so Tenancy for Laravel can switch the application over to a tenant and switch it back afterwards. A Laravel Rust server handles many requests at once on the same threads, so there is nothing safe to switch. Here, tenancy is a scope around a piece of work: the work runs as a tenant, and when it finishes, however it finishes, the scope is gone.
+This package, jonobuilds and Tenantry run on Laravel Rust. **stancl/tenancy runs on Laravel PHP.**
 
-## Versus `stancl/tenancy`
-
-Compared on 31 December 2026 using the source, documentation and tests for [stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2), [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0). The table compares built-in features, even where the commands have different names. For database and hosting requirements, see [Platform support](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/platforms). For API equivalents, see [Coming from stancl/tenancy](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl).
+On 31 December 2026, we compared the source, documentation and tests for [stancl/tenancy v4](https://github.com/archtechx/tenancy/tree/004886dfb32d388e2d56d30c9bcb52e74c568ed2), [jonobuilds 0.7.0-beta.2](https://github.com/jonobuilds/laravel-rust-tenancy/tree/v0.7.0-beta.2) and [Tenantry 0.17.0](https://github.com/redhaven-oss/tenantry/tree/v0.17.0). The table compares built-in features, even where the commands have different names. For database and hosting requirements, see [Platform support](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/platforms). For API equivalents, see [Coming from stancl/tenancy (PHP)](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/coming-from-stancl).
 
 ✅ supported · 🟡 partial · ❌ not yet · ➖ not needed here · — not compared
 
-| Feature | This package | [Stancl PHP v4](https://github.com/archtechx/tenancy) | [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry](https://github.com/redhaven-oss/tenantry) | Notes |
+| Feature | This package (Rust) | [stancl/tenancy v4 (PHP)](https://github.com/archtechx/tenancy) | [jonobuilds (Rust)](https://github.com/jonobuilds/laravel-rust-tenancy) | [Tenantry (Rust)](https://github.com/redhaven-oss/tenantry) | Notes |
 | --- | :---: | :---: | :---: | :---: | --- |
-| **Beyond stancl/tenancy** | | | | | |
+| **Framework support and tenant management** | | | | | |
 | Laravel Rust 0.7 | ✅ | ➖ | ✅ | ✅ | This package and [Tenantry](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/Cargo.toml#L69) accept 0.7.x. [jonobuilds](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/Cargo.toml#L56-L60) pins the framework and workflow crates to 0.7.0. |
 | Per-query tenant check | ✅ | ❌ | ✅ | 🟡 | This package [refuses a query](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/isolation#what-s-guaranteed) on a tenant connection outside its owner’s scope, even if another task kept the connection. Tenantry [checks the connection against the current tenant](https://github.com/redhaven-oss/tenantry/blob/v0.17.0/src/tenant.rs#L367-L375) when one is present. |
 | Database ownership record | ✅ | ❌ | 🟡 | ❌ | Every tenant database or schema [records its tenant's id](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/tenants#whose-database-it-is) by default ([`tenants:adopt`](https://sitefinitysteve.github.io/tenancy-laravel-rust/guide/commands#tenants-adopt) for pre-0.17 DBs). jonobuilds [tracks database identity](https://github.com/jonobuilds/laravel-rust-tenancy/blob/v0.7.0-beta.2/docs/database/database-identity.md#turning-it-on) on its built-in model. Custom models opt in. |

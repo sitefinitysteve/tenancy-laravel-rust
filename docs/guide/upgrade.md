@@ -21,7 +21,7 @@ tenancy = { package = "tenancy-laravel-rust", version = "0.27" }
 
 If you use the [optional queue component](/guide/queue-cache), drain workers first. Pin Laravel Rust to `=0.7.0` and change the patch tag from `v0.26.0` to `v0.27.0`. Check that `cargo tree -i laravel-rust-queue` shows a single patched copy. Stock installations need no patch. To roll back, restore the previous application code and lockfile with Laravel Rust 0.6, tenancy 0.26 and the previous patch if used.
 
-Read [Laravel Rust's 0.7 upgrade guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md#v0-7-0). Check these changes before deployment.
+Read [Laravel Rust's 0.7 upgrade guide](https://github.com/laravel/rust-framework/blob/v0.7.0/docs/upgrade.md#v070). Check these changes before deployment.
 
 - Add `asset_url: None` to exhaustive `laravel::config::app::App` literals. An existing `ASSET_URL` now changes where Vite loads public assets. Keep private tenant files off that CDN.
 - [Provisioning](/guide/provisioning) still schedules recovery every five minutes. For a saved run missing its queued step, Laravel allows 15 minutes for the queue to catch up. Leave the tenant pending while you wait. If you run `workflow:recover` manually, run it again after that interval.
@@ -561,7 +561,7 @@ laravel-rust = { version = "0.4", features = ["database-postgres"] }
 tenancy = { package = "tenancy-laravel-rust", version = "0.18" }
 ```
 
-Then follow Laravel Rust's own [upgrade guide](https://github.com/laravel/rust-framework/blob/0.x/docs/upgrade.md#v0-4-0). Do the same to your tenant migrations as to your central ones, such as the validation rules that now take an array. Users who chose "remember me" sign in once more when their sessions end, as Laravel's guide says.
+Then follow Laravel Rust's own [upgrade guide](https://github.com/laravel/rust-framework/blob/0.x/docs/upgrade.md#v040). Do the same to your tenant migrations as to your central ones, such as the validation rules that now take an array. Users who chose "remember me" sign in once more when their sessions end, as Laravel's guide says.
 
 ### `run` and `try_run` need a `Send` result
 
@@ -710,7 +710,7 @@ Using a coding agent? See [Upgrading with a coding agent](/guide/upgrade-with-an
 
 **Impact:** High. 0.15 works with Laravel Rust `0.3` releases only.
 
-Upgrade your application to Laravel Rust `0.3` first, following its [upgrade guide](https://laravel.com/rust/docs/upgrade). Then change your tenant migrations the same way as your central ones: they take `&mut Transaction<'_>`, or `&Connection` when they run without a transaction.
+Upgrade your application to Laravel Rust `0.3` first, following its [upgrade guide](https://laravel.com/rust/docs/upgrading). Then change your tenant migrations the same way as your central ones: they take `&mut Transaction<'_>`, or `&Connection` when they run without a transaction.
 
 **What to search for:** `AnyTransaction` and `AnyConnection` in `database/migrations/tenant/`.
 

@@ -1,10 +1,10 @@
-# Coming from stancl/tenancy
+# Coming from stancl/tenancy (PHP) {#coming-from-stancl-tenancy}
 
-If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/tenancy`), this page maps its APIs onto this package and explains where the two intentionally differ.
+If you use [stancl/tenancy](https://tenancyforlaravel.com) in a PHP application, this guide maps its APIs to their Laravel Rust equivalents.
 
 ## What maps across
 
-| Tenancy for Laravel | Here |
+| stancl/tenancy (PHP) | This package (Rust) |
 | --- | --- |
 | `$tenant->run(fn () => ...)` | `tenant.run(async { ... }).await` |
 | `tenancy()->central(fn () => ...)` | `tenancy::central(async { ... }).await` |
@@ -65,7 +65,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 
 Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions take priority, and Tenancy for Laravel's names fill in the rest:
 
-| Tenancy for Laravel | Here | Why |
+| stancl/tenancy (PHP) | This package (Rust) | Why |
 | --- | --- | --- |
 | `tenancy()->initialize($tenant)`, `tenancy()->end()` | `tenant.run(..)` | A tenant is a scope around a piece of work, with nothing to end |
 | `tenant()`, `tenancy()->tenant` | `Tenant::current()`, `Current<Tenant>` | Matches Laravel Rust's `Authenticated<User>` |
@@ -125,7 +125,7 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 
 ## Not here yet
 
-These features from Tenancy for Laravel do not have a counterpart yet. See [Versus stancl/tenancy](/guide/feature-parity) for the complete v4 comparison.
+These features from Tenancy for Laravel do not have a counterpart yet. See [Versus the competition](/guide/feature-parity) for the complete v4 comparison.
 
 - Single-database tenancy on MySQL and SQLite: requires global model scopes, which Laravel Rust does not have. On PostgreSQL, [shared tables](/guide/isolation-modes#shared-tables) handle this at the database layer.
 - `tenants:rollback`: Laravel Rust migrations are forward-only.
