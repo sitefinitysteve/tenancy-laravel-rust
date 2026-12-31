@@ -395,20 +395,44 @@ async fn attach(
     Ok(name)
 }
 
-fn attachment_app() -> Application {
-    common::create_from(common::configure().with_routing(|routing, _| {
-        routing.web(|route: &mut laravel::routing::Router| {
-            route
-                .post("/attachments", attach)
-                .middleware(tenancy::http::RequireTenant);
-        });
-    }))
+#[laravel::test]
+async fn attachments_stay_with_the_tenant_that_stored_them() -> laravel::Result<()> {
+    // A local file can finish on the first poll. Keep a separate loopback bucket
+    // listening without ever replying so the scope change always occurs mid-operation.
+    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+    let endpoint = format!("http://{}", listener.local_addr()?);
+    let app = common::create_from(
+        common::configure()
+            .with_config(move |config, _| {
+                config.filesystems.add_disk(
+                    "held",
+                    laravel::config::filesystems::LaravelCloudDisk::new(
+                        "bucket", &endpoint, "access", "test",
+                    ),
+                );
+            })
+            .with_routing(|routing, _| {
+                routing.web(|route: &mut laravel::routing::Router| {
+                    route
+                        .post("/attachments", attach)
+                        .middleware(tenancy::http::RequireTenant);
+                });
+            }),
+    );
+    app.scope(async || check_attachments(&app).await).await
 }
 
-#[laravel::test(app = attachment_app)]
-async fn attachments_stay_with_the_tenant_that_stored_them(
-    app: Application,
-) -> laravel::Result<()> {
+fn assert_scope_refused<T>(result: std::task::Poll<laravel::Result<T>>) {
+    let std::task::Poll::Ready(Err(error)) = result else {
+        panic!("the first poll in another scope must refuse the operation");
+    };
+    assert!(
+        error.to_string().contains("original tenant scope"),
+        "{error}"
+    );
+}
+
+async fn check_attachments(app: &Application) -> laravel::Result<()> {
     use laravel::http::client::Attachment;
     use laravel::storage::{NotFound, TooLarge};
 
@@ -503,10 +527,10 @@ async fn attachments_stay_with_the_tenant_that_stored_them(
         "globex"
     );
 
-    // Started as `acme`, each operation stops where another scope polls it, even a new one of
-    // `acme`'s own, and an upload dropped partway stores nothing.
+    // Poll every suspended operation in another tenant. An unrelated I/O
+    // failure or timeout must not count as a scope refusal.
     a.run(async {
-        let files = disk("local")?;
+        let files = disk("held")?;
         let mut storing = Box::pin(files.put_file_as("late", &upload, "one.png"));
         assert!(futures_util::poll!(&mut storing).is_pending());
         let mut naming = Box::pin(files.put_file("late", &upload));
@@ -518,17 +542,24 @@ async fn attachments_stay_with_the_tenant_that_stored_them(
         let mut describing = Box::pin(files.metadata("contracts/deal.png"));
         assert!(futures_util::poll!(&mut describing).is_pending());
         b.run(async {
-            assert!(storing.as_mut().await.is_err());
-            assert!(naming.as_mut().await.is_err());
-            assert!(reading.as_mut().await.is_err());
-            assert!(sizing.as_mut().await.is_err());
-            assert!(describing.as_mut().await.is_err());
-            // Nor does a handle work there from the start.
+            assert_scope_refused(futures_util::poll!(&mut storing));
+            assert_scope_refused(futures_util::poll!(&mut naming));
+            assert_scope_refused(futures_util::poll!(&mut reading));
+            assert_scope_refused(futures_util::poll!(&mut sizing));
+            assert_scope_refused(futures_util::poll!(&mut describing));
+        })
+        .await;
+        Ok::<_, laravel::Error>(())
+    })
+    .await?;
+    a.run(async {
+        // The local disk must also refuse a handle used in the wrong scope from the start.
+        let files = disk("local")?;
+        b.run(async {
             assert!(files.size("contracts/deal.png").await.is_err());
             assert!(files.put_file("late", &upload).await.is_err());
         })
         .await;
-        drop((storing, naming));
         assert!(files.files("late").await?.is_empty());
         Ok::<_, laravel::Error>(())
     })
