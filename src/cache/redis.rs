@@ -7,6 +7,7 @@
 use std::sync::LazyLock;
 use std::time::Duration;
 
+use futures_util::future::try_join_all;
 use laravel::cache::Store;
 use laravel::redis::client::{ExistenceCheck, RedisError, Script, SetExpiry, SetOptions};
 use laravel::redis::{Commands, Connection};
@@ -254,12 +255,21 @@ impl Store for RedisStore {
         .map_err(self.failed())
     }
 
-    /// One `GET` for each key, in order, since keys in a cluster may be in different slots.
+    /// Keep individual `GET`s for cluster slots and Laravel's read retries. Clones share the
+    /// connection, so a bounded batch can be in flight together without spawning any work.
     async fn many(&self, keys: &[String]) -> laravel::Result<Vec<Option<String>>> {
         let mut connection = self.connection()?;
+        if let [key] = keys {
+            return Ok(vec![connection.get(key).await.map_err(self.failed())?]);
+        }
+
         let mut values = Vec::with_capacity(keys.len());
-        for key in keys {
-            values.push(connection.get(key).await.map_err(self.failed())?);
+        for batch in keys.chunks(64) {
+            let reads = batch.iter().map(|key| {
+                let mut connection = connection.clone();
+                async move { connection.get(key).await }
+            });
+            values.extend(try_join_all(reads).await.map_err(self.failed())?);
         }
 
         Ok(values)

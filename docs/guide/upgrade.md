@@ -2,6 +2,10 @@
 
 Using a coding agent? [Install the `upgrading-tenancy` skill](/guide/agent-skills#upgrade-tenancy). It checks your installed version and applies each upgrade below in order.
 
+## To 0.29 from 0.28
+
+Update `tenancy-laravel-rust` to `0.29`. Laravel Rust stays on `0.7`. The cache changes require no migration. The new APIs are opt-in. Before enabling [editable public slugs](/guide/identification#editable-public-slugs), migrate the central registry and configure wildcard DNS and TLS. [Tenant mail](/guide/tenants#mail-identity) uses the existing settings table and an application-owned approval rule.
+
 ## To 0.28 from 0.27
 
 Update `tenancy-laravel-rust` to `0.28`. No migration or configuration changes are required. For [PlanetScale](/guide/planetscale) PostgreSQL and other providers that route tenant logins by username, see [PostgreSQL connection usernames](/guide/isolation-modes#postgresql-connection-usernames). Laravel Rust stays on `0.7`.

@@ -1487,3 +1487,20 @@ async fn prune_never_deletes_a_successor_whose_id_differs_only_in_case() -> lara
     })
     .await
 }
+
+#[laravel::test]
+async fn tenant_names_match_the_lean_model_across_key_reuse() -> laravel::Result<()> {
+    let app = application();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        for line in include_str!("../proofs/tenant-names.tsv").lines() {
+            let [id, key, path, channel, token] =
+                line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+            let tenant = acme(id).await?;
+            assert_eq!(tenant.run(names()).await, [key, key, path, channel, token]);
+            delete(tenant).await?;
+        }
+        Ok(())
+    })
+    .await
+}

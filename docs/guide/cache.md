@@ -66,6 +66,10 @@ tenancy = { package = "tenancy-laravel-rust", version = "0.25", features = ["red
 
 It uses the value and lock connections of your `redis` cache store, so its entries go wherever your Redis cache settings send them. The application refuses to boot when `tenant-redis` is in use without the feature, without a `redis` cache store, or with a connection your Redis settings don't define.
 
+When you call `cache::many`, the store sends up to 64 individual `GET` commands at a time over Laravel's shared connection. You get the values in the order you asked for them, including duplicates and misses. An error fails the whole read. The commands can use different Redis Cluster slots. The batch is not an atomic snapshot.
+
+For large values or a slow connection, use smaller groups of keys so the replies fit within the connection's response timeout. Measure with your own payloads. The package still sends one command per key.
+
 A lifetime is kept to the millisecond. A lock held for good, as a [unique job's](/guide/queues#unique-jobs) is, gets no expiry. `tenant-redis` can't be [flushed](#flushing), even centrally, and pruning it does nothing, since Redis expires keys itself.
 
 Its keys sit in the same Redis databases as your `redis` store's. Laravel's `redis` store flushes with `FLUSHDB`, so `cache::store("redis")?.flush()` deletes every tenant's `tenant-redis` values, along with anything else in that database. When values and locks share a database, as they do with `REDIS_CACHE_LOCK_CONNECTION=cache`, it deletes every lock too. Give the `redis` cache connection a Redis database of its own with `REDIS_CACHE_DB` (database 1 by default), keep everything else out of it, and flush the `redis` store only when you mean to clear every tenant's values. A database number in `REDIS_URL`, such as `redis://redis.internal:6379/0`, overrides `REDIS_CACHE_DB` and puts both connections in that database, so leave it out of the URL:
@@ -171,7 +175,7 @@ Create the two tables in a central migration, with the same columns as Laravel's
 
 Stock Laravel Rust 0.7.0 reads queue signals from the default cache before it takes a job. Even with `QUEUE_CONNECTION=redis`, a worker can exit successfully after logging that it couldn't read the restart signal and paused queues. It can still take jobs from a queue you meant to pause.
 
-For working controls under strict mode, see our [community queue component](/guide/queue-cache). Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned**. The [reproduction steps](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md), table and lock workaround below describe stock Laravel.
+For working controls under strict mode, see our [community queue component](/guide/queue-cache). Laravel merged a [queue cache selector](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. The [reproduction steps](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/proposals/queue-cache.md), table and lock workaround below describe stock Laravel Rust 0.7.0.
 
 With [strict mode](/guide/central#strict-mode), a tenant store and Laravel's `database` store without a named value connection both refuse those reads. Run `tenants:check` before deploying workers. The warning `cache-queue-signals` covers both setups, including a failover store where every choice refuses the read.
 

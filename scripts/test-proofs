@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Keep compiled modules out of the checkout. The Rust tests consume the checked-in cases.
+set -euo pipefail
+cd "$(dirname "$0")/../proofs"
+out=$(mktemp -d)
+trap 'rm -rf "$out"' EXIT
+export LEAN_PATH="$out"
+for module in CacheNames Scope Namespaces StoreNames Target Lookup Rows Slugs; do
+    lean -DwarningAsError=true -o "$out/$module.olean" "$module.lean"
+done
+lean -DwarningAsError=true Check.lean
+for fixture in cache-names.tsv tenant-names.tsv stores.tsv scope.txt targets.txt lookup.txt rows.txt slugs.txt; do
+    lean -DwarningAsError=true --run Cases.lean "$fixture" | diff -u "$fixture" -
+done

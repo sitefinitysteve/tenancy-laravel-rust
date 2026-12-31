@@ -42,8 +42,13 @@ impl PostgresConfig {
 ///
 /// An application may change them in `with_config`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example(config: &mut laravel::config::Config) -> laravel::Result<()> {
 /// config.section_mut::<tenancy::TenancyConfig>().database_prefix = "customer_".into();
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Section)]
 pub struct TenancyConfig {

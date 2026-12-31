@@ -4,7 +4,12 @@
 //! there is the tenant's own. Instead it makes a single-use link to the tenant's domain, and a
 //! route there signs the admin in as the user:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+//! # async fn example(route: &mut Router, tenant: Tenant, user: User, admin: User) -> laravel::Result<Redirect> {
 //! // Tenant routes: one line.
 //! route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
 //!
@@ -14,27 +19,42 @@
 //!     .await?;
 //!
 //! Ok(Redirect::to(url))
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! To sign in yourself, make the token with [`token`] and redeem it in your own route:
 //!
-//! ```ignore
-//! route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Auth<User>| {
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+//! # async fn example(route: &mut Router) -> laravel::Result<()> {
+//! route.get("/impersonate/{token}", async |Params(token): Params<String>, auth: Auth<User>| -> laravel::Result<Redirect> {
 //!     let impersonation = tenancy::impersonation::redeem(&token).await?;
 //!     let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
 //!     auth.login(&user).await?;
 //!
 //!     Ok(impersonation.redirect())
 //! });
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! A token works once, for the tenant it was made for, and for a minute (set
 //! `TENANCY_IMPERSONATION_LIFETIME` to change that). Keep them in a table in your central
 //! database, with a migration that holds only [`table!`]:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
 //! // database/migrations/2026_12_01_000002_create_tenant_impersonation_tokens_table.rs
 //! tenancy::impersonation::table!();
+//! # fn main() {}
 //! ```
 //!
 //! The table keeps only a hash of each token, and a token only sends its bearer to a path on the
@@ -45,10 +65,18 @@
 //! them in the session, where [`impersonator`] reads them. In your own route, keep
 //! [`Impersonation::impersonator_id`] in the session yourself:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+//! # async fn example(tenant: Tenant, user_id: i64, admin: User) -> laravel::Result<()> {
 //! let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard")
 //!     .impersonator(admin.id)
 //!     .await?;
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 
 use std::future::{Future, IntoFuture};
@@ -135,8 +163,16 @@ pub struct Impersonation {
 impl Impersonation {
     /// The key of the tenant's user to sign in as, parsed as `K`:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+    /// # async fn example(impersonation: tenancy::impersonation::Impersonation) -> laravel::Result<()> {
     /// let user = User::find_or_fail(impersonation.user_id::<i64>()?).await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -150,10 +186,18 @@ impl Impersonation {
     /// `None` when it named nobody. Keep it in the session as you sign in, to know for the rest of
     /// the session that someone else is acting as the user:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+    /// # async fn example(impersonation: tenancy::impersonation::Impersonation, session: Session) -> laravel::Result<()> {
     /// if let Some(admin) = impersonation.impersonator_id::<i64>()? {
     ///     session.put("impersonator_id", admin);
     /// }
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -211,8 +255,16 @@ impl Token {
 /// it when awaited. It expires after `TENANCY_IMPERSONATION_LIFETIME` (a minute unless you change
 /// it).
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+/// # async fn example(tenant: Tenant, user_id: i64) -> laravel::Result<()> {
 /// let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard").await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Only make one for someone you've already authorized to act as that user. To say who that is,
@@ -243,10 +295,18 @@ impl PendingToken {
     /// Names who's impersonating: the key of your admin, which
     /// [`Impersonation::impersonator_id`] gives back when the token is redeemed.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+    /// # async fn example(tenant: Tenant, user_id: i64, admin: User) -> laravel::Result<()> {
     /// let token = tenancy::impersonation::token(&tenant, user_id, "/dashboard")
     ///     .impersonator(admin.id)
     ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A table of tokens made before 0.16 needs an `impersonator_id` column first: see the
@@ -376,9 +436,17 @@ const IMPERSONATOR: &str = "tenancy.impersonator";
 /// A route on the tenant's domain that redeems a token and signs its bearer in as the user it
 /// names, as `U`, then redirects them where the token says:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// // routes/web.rs, in the routes that run as a tenant
 /// route.get("/impersonate/{token}", tenancy::impersonation::sign_in::<User>);
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Make the link with [`url()`]. When the token named who's impersonating,
@@ -511,10 +579,18 @@ pub async fn finish<K: FromStr, U: laravel::auth::Authenticatable>(
 /// as `K`. `None` when nobody is: the session was signed in some other way, or as another user
 /// since.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+/// # async fn example(session: Session, auth: Auth<User>) -> laravel::Result<()> {
 /// if let Some(admin) = tenancy::impersonation::impersonator::<i64, _>(&session, &auth).await? {
 ///     // Show a banner, and keep them from what only the user should see.
 /// }
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors
@@ -547,13 +623,20 @@ where
 /// Makes a token, as [`token`] does, and returns the URL on the tenant's domain of the
 /// [`sign_in`] route for `U` that redeems it:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/user.rs"));
+/// # async fn example(tenant: Tenant, user: User, admin: User) -> laravel::Result<Redirect> {
 /// // Central: send the admin to the tenant, signed in as the user.
 /// let url = tenancy::impersonation::url::<User>(&tenant, user.id, "/dashboard")
 ///     .impersonator(admin.id)
 ///     .await?;
 ///
 /// Ok(Redirect::to(url))
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// The URL is on the tenant's domain, as [`TenantOperations::url`](crate::TenantOperations::url)

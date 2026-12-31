@@ -4,7 +4,10 @@
 //!
 //! Listen for them like any other event:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # struct Category;
+//! # impl Category { async fn seed_defaults() -> laravel::Result<()> { Ok(()) } }
 //! use laravel::event::{Event, listener};
 //! use tenancy::events::DatabaseCreated;
 //!
@@ -12,6 +15,7 @@
 //! pub async fn seed_new_tenant(event: Event<DatabaseCreated>) -> laravel::Result<()> {
 //!     event.run(async { Category::seed_defaults().await }).await
 //! }
+//! # fn main() {}
 //! ```
 //!
 //! An event names the tenant by its key and primary key, and records where its data was. It
@@ -58,10 +62,15 @@ use crate::tenant::Entry;
 ///
 /// Running again won't help, so a queued listener can stop retrying:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example(error: laravel::Error) -> laravel::Result<()> {
 /// if error.is::<tenancy::events::StaleTenantEvent>() {
 ///     return Ok(());
 /// }
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("the `{event}` event about the tenant `{key}` can't run as it: {why}")]
@@ -137,11 +146,19 @@ pub struct MaintenanceModeDisabled {
 /// that mustn't happen twice by [`id`](Self::id). Tenants that were ready before the upgrade,
 /// adopted with `provisioning:adopt`, or set up again elsewhere, get none.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::event::{Event, listener};
+/// # use tenancy::events::{TenantReady, TenantDeprovisioned};
+/// # struct WelcomeMail;
+/// # impl WelcomeMail { async fn send_once(_: &str) -> laravel::Result<()> { Ok(()) } }
+/// # struct Exports;
+/// # impl Exports { async fn delete_for(_: &str, _: &str) -> laravel::Result<()> { Ok(()) } }
 /// #[listener(queued)]
 /// pub async fn welcome(event: Event<TenantReady>) -> laravel::Result<()> {
 ///     event.run(async { WelcomeMail::send_once(event.id()).await }).await
 /// }
+/// # fn main() {}
 /// ```
 #[derive(Debug, laravel::queue::Queueable)]
 pub struct TenantReady {
@@ -251,11 +268,19 @@ impl From<Ready> for StoredReady {
 /// up what your application keeps elsewhere, such as files and accounts with other services, by
 /// the tenant's primary key, and key that work by [`id`](Self::id) so it happens once.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::event::{Event, listener};
+/// # use tenancy::events::{TenantReady, TenantDeprovisioned};
+/// # struct WelcomeMail;
+/// # impl WelcomeMail { async fn send_once(_: &str) -> laravel::Result<()> { Ok(()) } }
+/// # struct Exports;
+/// # impl Exports { async fn delete_for(_: &str, _: &str) -> laravel::Result<()> { Ok(()) } }
 /// #[listener(queued, retry_for = 1.hours())]
 /// pub async fn remove_exports(event: Event<TenantDeprovisioned>) -> laravel::Result<()> {
 ///     Exports::delete_for(event.tenant_id(), event.id()).await
 /// }
+/// # fn main() {}
 /// ```
 #[derive(Debug, laravel::queue::Queueable)]
 pub struct TenantDeprovisioned {

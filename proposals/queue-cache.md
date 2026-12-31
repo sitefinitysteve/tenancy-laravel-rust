@@ -2,7 +2,7 @@
 
 ## Upstream status
 
-Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned** on 23 December 2026. The issue has no explanation or suggested alternative. This proposal records the reproducer and the behavior any future replacement must preserve.
+Laravel addressed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) in [rust-framework#1679](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. Use the reproducer and acceptance tests below to check the first release that includes it.
 
 ## Community implementation
 

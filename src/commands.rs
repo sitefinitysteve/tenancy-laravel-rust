@@ -1082,10 +1082,13 @@ pub async fn check(
     /// history can't be read.
     #[arg(long)]
     require_migrated: bool,
+    /// Include local pool leases, storage bytes and database sessions where measurable.
+    #[arg(long)]
+    resources: bool,
     tenancy: Inject<Tenancy>,
     console: &mut Console,
 ) -> laravel::Result<u8> {
-    let mut report = tenancy.check().await;
+    let mut report = tenancy.check(resources).await;
     if require_migrated {
         report.require_migrated(tenancy.config.isolation);
     }
@@ -1094,16 +1097,30 @@ pub async fn check(
         .iter()
         .any(|finding| finding.level == crate::check::Level::Fail);
     if json {
-        let json = serde_json::json!({
+        let mut json = serde_json::json!({
             "ok": !failed,
             "tenants": report.tenants,
             "findings": report.findings,
         });
+        if resources {
+            json["resources"] = serde_json::to_value(&report.usage)?;
+        }
         console.line(serde_json::to_string_pretty(&json)?);
 
         return Ok(u8::from(failed));
     }
 
+    for usage in &report.usage {
+        let display =
+            |value: Option<i64>| value.map_or_else(|| "unavailable".to_owned(), |v| v.to_string());
+        console.line(format!(
+            "{}: {} local leases, storage bytes {}, database sessions {}",
+            usage.tenant,
+            usage.local_leases,
+            display(usage.storage_bytes),
+            display(usage.database_sessions)
+        ));
+    }
     for finding in &report.findings {
         let line = match &finding.tenant {
             Some(tenant) => format!("{tenant}: {} [{}]", finding.message, finding.code),

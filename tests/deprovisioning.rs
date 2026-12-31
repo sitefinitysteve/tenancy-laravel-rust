@@ -1320,9 +1320,8 @@ impl Shared {
             std::process::Command::new(std::env::current_exe().expect("the test binary"));
         command
             .args([
-                "a_teardown_worker_process",
+                "a_worker_killed_right_after_claiming_leaves_a_teardown_to_resume",
                 "--exact",
-                "--ignored",
                 "--nocapture",
             ])
             .env(SHARED, self.encode())
@@ -1336,12 +1335,8 @@ impl Shared {
     }
 }
 
-#[laravel::test]
-#[ignore = "a worker process that the crash tests start"]
 async fn a_teardown_worker_process() -> laravel::Result<()> {
-    let Ok(shared) = std::env::var(SHARED) else {
-        return Ok(());
-    };
+    let shared = std::env::var(SHARED)?;
     let crash = std::env::var(CRASH).expect("a crash point");
     let (slug, point) = crash.split_once(':').expect("slug:point");
     let point = point.to_owned();
@@ -1527,6 +1522,10 @@ async fn crash_and_resume(
 
 #[laravel::test]
 async fn a_worker_killed_right_after_claiming_leaves_a_teardown_to_resume() -> laravel::Result<()> {
+    // The child runs only the worker half against the parent's disposable installation.
+    if std::env::var_os(SHARED).is_some() {
+        return a_teardown_worker_process().await;
+    }
     // Killed before it takes the claimed teardown up.
     crash_and_resume("d20-acme", "take", "drain", 0).await
 }

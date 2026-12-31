@@ -1292,3 +1292,87 @@ async fn strict_workers_cannot_fail_over_to_shared_memory_in_rows_mode() -> lara
     );
     Ok(())
 }
+
+#[laravel::test]
+async fn row_visibility_and_reassignment_match_the_lean_model() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = application(&server, "sync");
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+
+        for line in include_str!("../proofs/rows.txt").lines() {
+            let [actor, owner, visible, moved] = line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let (value, sql) = match owner {
+                "acme" => (
+                    "Rocket",
+                    "update projects set tenant_id = 'globex' where name = 'Rocket'",
+                ),
+                "globex" => (
+                    "Reactor",
+                    "update projects set tenant_id = 'acme' where name = 'Reactor'",
+                ),
+                _ => panic!("unknown row owner"),
+            };
+            let check = async {
+                let seen = names().await?.iter().any(|name| name == value);
+                assert_eq!(seen, visible.parse::<bool>().unwrap(), "{line}");
+                let changed = execute(sql).await;
+                // A visible row must fail WITH CHECK. An invisible one cannot even be selected.
+                if seen {
+                    assert!(changed.is_err(), "{line}");
+                } else {
+                    assert_eq!(changed.as_ref().unwrap(), &0, "{line}");
+                }
+                assert_eq!(changed.is_ok_and(|n| n > 0), moved.parse::<bool>().unwrap());
+                Ok::<_, laravel::Error>(())
+            };
+            match actor {
+                "central" => tenancy::central(check).await?,
+                "acme" => acme.run(check).await?,
+                "globex" => globex.run(check).await?,
+                _ => panic!("unknown actor"),
+            }
+        }
+        assert_eq!(acme.run(names()).await?, ["Rocket"]);
+        assert_eq!(globex.run(names()).await?, ["Reactor"]);
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn resource_checks_do_not_charge_shared_database_bytes_to_each_tenant() -> laravel::Result<()>
+{
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure(&server, "sync").create();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        tenant("acme").await?;
+        tenant("globex").await?;
+        let output = app.command("tenants:check --resources --json").await;
+        let json: serde_json::Value = serde_json::from_str(output.output())?;
+        let samples = json["resources"].as_array().expect("tenant resources");
+        assert_eq!(samples.len(), 2);
+        for sample in samples {
+            assert!(sample["storage_bytes"].is_null());
+            assert!(sample["database_sessions"].is_null());
+        }
+        Ok(())
+    })
+    .await
+}

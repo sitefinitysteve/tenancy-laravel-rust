@@ -1024,7 +1024,6 @@ async fn a_tenant_sweep_reports_skips_and_failures_and_restores_central(
 
 /// Compare the same independent seed work on warm tenant databases, excluding setup.
 #[laravel::test(app = common::create)]
-#[ignore = "local timing experiment"]
 async fn compare_serial_and_bounded_seed_work(app: Application) -> laravel::Result<()> {
     use futures_util::{StreamExt, stream};
     app.command("migrate --force").await.assert_successful();
@@ -1053,4 +1052,142 @@ async fn compare_serial_and_bounded_seed_work(app: Application) -> laravel::Resu
         eprintln!("seed width {width} took {elapsed:?}");
     }
     Ok(())
+}
+
+#[laravel::test(app = common::create)]
+async fn open_sweeps_skip_unavailable_tenants_before_touching_their_databases(
+    app: Application,
+) -> laravel::Result<()> {
+    use tenancy::console::{Outcome, Tenants};
+    app.command("migrate --force").await.assert_successful();
+    // Neither unavailable tenant has a database. Trying to bind first would fail.
+    create!(Tenant {
+        slug: "away",
+        name: "Down"
+    })
+    .await?;
+    create!(Tenant {
+        slug: "waiting",
+        name: "Pending"
+    })
+    .await?;
+    common::tenant("ready").await?;
+    let report = Tenants::default()
+        .only_open()
+        .for_each(
+            |_: &Tenant| true,
+            |t| async move {
+                assert_eq!(t.slug, "ready");
+                assert_eq!(tenancy::id(), Some(t.id.to_string()));
+                Ok(())
+            },
+        )
+        .await?;
+    assert_eq!(report.exit_code(), 0);
+    assert_eq!(report.outcomes.len(), 3);
+    assert_eq!(
+        report
+            .outcomes
+            .iter()
+            .filter(|o| matches!(o, Outcome::Skipped(_)))
+            .count(),
+        2
+    );
+    assert_eq!(tenancy::id(), None);
+    Ok(())
+}
+
+#[laravel::test]
+async fn an_open_sweep_checks_again_after_the_only_pool_comes_free() -> laravel::Result<()> {
+    use laravel::console::clap::{self, Parser as _};
+    use tenancy::console::{Outcome, Tenants};
+    #[derive(clap::Parser)]
+    struct Reports {
+        #[command(flatten)]
+        tenants: Tenants,
+    }
+    let app = common::configure_with([
+        ("TENANCY_MAX_OPEN_TENANTS", "1"),
+        ("TENANCY_OPEN_TENANT_WAIT", "30"),
+    ]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let a = common::tenant("acme").await?;
+        let b = common::tenant("globex").await?;
+        let (held, holding) = tokio::sync::oneshot::channel();
+        let (release, released) = tokio::sync::oneshot::channel();
+        let busy = laravel::task::spawn(async move {
+            b.run(async move {
+                held.send(()).expect("signal the sweep");
+                released.await.expect("release the pool");
+            })
+            .await;
+        });
+        holding.await.expect("globex owns the pool");
+        let named = Reports::parse_from(["reports", "--tenant", "acme"]);
+        let selection = named.tenants.only_open();
+        let mut sweep = Box::pin(selection.for_each(
+            |_: &Tenant| true,
+            |_| async { Err(laravel::Error::msg("the callback should have been skipped")) },
+        ));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(250), &mut sweep)
+                .await
+                .is_err()
+        );
+        Tenant::query()
+            .filter(Tenant::id.eq(a.id))
+            .update()
+            .name("Down")
+            .await?;
+        release.send(()).expect("globex is waiting");
+        busy.await.expect("no panic");
+        let report = sweep.await?;
+        assert!(
+            matches!(&report.outcomes[..], [Outcome::Skipped(key)] if key=="acme"),
+            "{report:?}"
+        );
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn an_explicit_hold_skips_an_open_sweep_while_other_tenants_continue() -> laravel::Result<()>
+{
+    let directory = tempfile::tempdir()?;
+    let app = common::create_from(common::configure_providing(
+        common::provider().coordinate_migrations(directory.path()),
+    ));
+    app.scope(async || {
+    use laravel::console::clap::{self, Parser as _};
+    use tenancy::console::{Outcome, Tenants};
+    #[derive(clap::Parser)]
+    struct Reports {
+        #[command(flatten)]
+        tenants: Tenants,
+    }
+    app.command("migrate --force").await.assert_successful();
+    let held = common::tenant("held").await?;
+    let hold = held.hold("export").await?;
+    common::tenant("ready").await?;
+    let command = Reports::parse_from(["reports", "--tenant", "held", "--tenant", "ready"]);
+    let report = command
+        .tenants
+        .only_open()
+        .for_each(
+            |_: &Tenant| true,
+            |t| async move {
+                assert_eq!(t.slug, "ready");
+                Ok(())
+            },
+        )
+        .await?;
+    assert!(
+        matches!(&report.outcomes[..], [Outcome::Skipped(a),Outcome::Completed(b)] if a=="held" && b=="ready"),
+        "{report:?}"
+    );
+    hold.resume().await?;
+    Ok(())
+    }).await
 }

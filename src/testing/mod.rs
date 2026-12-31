@@ -1,17 +1,21 @@
 //! Helpers for testing a tenant-aware application.
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
 //! use tenancy::testing::prelude::*;
 //!
 //! #[laravel::test]
 //! async fn tenants_only_see_their_own_projects(app: Application) -> laravel::Result<()> {
-//!     let acme = Tenant::factory().create().await?;
+//!     let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
 //!     acme.create_database().await?;
 //!
 //!     app.get("/projects").for_tenant(&acme).await.assert_ok();
 //!
 //!     Ok(())
 //! }
+//! # fn main() {}
 //! ```
 
 pub(crate) mod databases;
@@ -72,11 +76,20 @@ pub trait ForTenant {
 
     /// Seeds the request's session with `values`, as a session that began at `tenant`:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::testing::prelude::*;
+    /// # use serde_json::json;
+    /// # async fn example(app: Application, acme: Tenant) -> laravel::Result<()> {
     /// app.get("/projects")
     ///     .for_tenant(&acme)
     ///     .with_tenant_session(&acme, json!({ "locale": "fr" }))
     ///     .await;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A session seeded with Laravel's `with_session` began nowhere, so a tenant's request starts

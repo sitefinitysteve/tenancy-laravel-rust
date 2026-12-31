@@ -38,7 +38,7 @@ The prototype's SHA-256 was `c3ebe475a6f61d278a90a9acd1c197a98c597ae2d0b91295e0d
 
 ## Maintenance and retirement
 
-Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned** on 23 December 2026. Plan upgrades on the assumption that we maintain this component. Check for equivalent behavior even if Laravel chooses a different API.
+Laravel merged [rust-framework#1679](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. Keep the component for 0.7.0 and verify the first release with the selector against the worker tests before retiring it.
 
 On **every** Laravel release check the [proposal](../proposals/queue-cache.md), framework upgrade guide, queue/cache source and dependency pins. Look for new cache calls, ownership or payload changes, fixes and security updates. If core covers part of this, shrink the patch against the new published source. Never widen its dependency versions to force a match. Publish a new tested tag and notify pinned users in the upgrade guide and release notes. Keep old tags immutable.
 

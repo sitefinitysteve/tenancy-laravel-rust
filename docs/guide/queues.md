@@ -37,7 +37,7 @@ With [strict mode](/guide/central#strict-mode) enabled, an unscoped query in a j
 
 Before starting workers, run `tenants:check`. If it reports `cache-queue-signals`, check [worker controls and error counts](/guide/cache#strict-mode) before relying on them, even on Redis.
 
-On Laravel Rust 0.7.0 our optional [community queue component](/guide/queue-cache) lets you choose Redis just for queue infrastructure. Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned**. Keep `TenantAware` on each tenant job.
+On Laravel Rust 0.7.0 our optional [community queue component](/guide/queue-cache) lets you choose Redis just for queue infrastructure. Laravel merged a [queue cache selector](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. Keep `TenantAware` on each tenant job.
 
 A job queued for a tenant that's [torn down](/guide/tenants#tearing-a-tenant-down-now) before it runs fails without running. So does a workflow step that runs as the tenant with `as_tenant`, and `tenancy::workflow::start` returns an error for a run that would belong to a torn-down tenant, even from a job that only carries the tenant.
 

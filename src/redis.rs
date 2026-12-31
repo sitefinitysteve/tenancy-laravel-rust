@@ -8,10 +8,16 @@ use crate::scope;
 /// Every tenant shares your Redis server, which holds one value for each key, so two tenants
 /// that store `"visits"` would share it. Name the tenant in the key:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[cfg(feature = "redis")]
+/// # async fn example() -> laravel::Result<()> {
 /// use laravel::redis;
 ///
 /// redis::incr(&tenancy::redis::key("visits"), 1).await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Inside the `acme` tenant whose primary key is `7`, the key is `tenant:acme:7:visits`, as [`cache::key`](crate::cache::key)

@@ -17,9 +17,14 @@ use crate::tenancy::{Tenancy, central_domains, host_of};
 /// [`TenantOperations::url`](crate::TenantOperations::url) builds it, or on the central domain
 /// in the central context:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example() -> laravel::Result<()> {
 /// // In a `TenantAware` job, for whichever tenant dispatched it.
 /// let link = tenancy::url::to("/invoices/42").await?; // https://acme.example.com/invoices/42
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Unlike `laravel::url::to`, it's async and can fail: the tenant is read from the central
@@ -55,8 +60,14 @@ pub(crate) const TENANT: &str = "_tenant";
 /// A signed URL to the route `handler` handles, as `laravel::url::signed_route` builds it, that
 /// only the tenant the current work runs as can use:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # mod invoices { pub async fn download() -> String {String::new()} }
+/// # async fn example() -> laravel::Result<()> {
 /// let link = tenancy::url::signed_route(invoices::download, [("invoice", 42)])?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// The URL carries the tenant's primary key in a `_tenant` parameter, inside the signature. A

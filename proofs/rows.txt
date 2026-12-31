@@ -1,0 +1,6 @@
+central acme false false
+central globex false false
+acme acme true false
+acme globex false false
+globex acme false false
+globex globex true false

@@ -182,6 +182,18 @@ It looks for:
 
 A problem that could let one tenant reach another's data, or keeps a tenant from working, exits with `1`. A warning, such as pending migrations, a leftover database, or a role that may connect to central, doesn't change the exit code. Run it in CI or after a deploy. `--json` prints `{ "ok", "tenants", "findings" }`, with a `level`, `code`, `tenant` and `message` for each finding. Passwords in URLs are hidden.
 
+### Resource usage
+
+Run `laravel tenants:check --resources --json` for a `resources` array alongside the usual findings. Leave off `--json` for a text report. Without `--resources` the output stays the same.
+
+Each entry names a tenant and reports the following measurements. Unavailable measurements are `null` in JSON. A missing measurement alone doesn't fail the command.
+
+- `local_leases` counts work holding that tenant's registered pool in this process, sampled before the check binds it. A separate CLI process normally sees zero. This cannot count web or queue workers.
+- `storage_bytes` measures SQLite pages, PostgreSQL database size, the tables and materialized views in a PostgreSQL schema including their indexes, or MySQL's estimated data and index bytes for visible tables. It excludes object storage. These numbers have different meanings across engines.
+- `database_sessions` reports PostgreSQL's database-wide session count for a dedicated database. It can include the checker itself and other processes. Schema and shared-table tenants share a database, so no session count is assigned to them.
+
+The checker uses its existing tenant connection. It never creates a missing tenant database for a measurement. Keep this command for trusted operators. [Platform limits](/guide/platforms#resource-measurements) apply.
+
 ### Holding a deploy until every tenant is migrated
 
 `--require-migrated` makes `migrations-pending` and `migrations-unverified` problems, so the check exits with `1` and `--json` prints `"ok": false` until every ready tenant has run every tenant migration. Other warnings stay warnings. Run it after `tenants:migrate`, before you send traffic to the new version:
@@ -285,6 +297,22 @@ laravel reports:send --skip-tenant acme
 ```
 
 `tenants.get::<Tenant>().await?` returns every tenant when no `--tenant` is given, minus any skipped. Passing a `--tenant` or `--skip-tenant` key that matches no tenant returns an error, so a typo in `--skip-tenant` never runs against the tenant you meant to leave out.
+
+### Scheduled work for open tenants
+
+For a weekly digest, skip tenants that can't take requests. Keep the ordinary `for_each` for administrative work.
+
+```rust
+let report = tenants.only_open().for_each(
+    |tenant: &Tenant| tenant.wants_digest,
+    |tenant| async move { send_digest(tenant).await },
+).await?;
+Ok(report.exit_code())
+```
+
+With the corresponding provider features enabled, this checks maintenance, pending status, holds, teardown and provisioning before binding and again before the callback. The ordinary selection still omits closed tenants from an all-tenant sweep. An explicitly named unavailable tenant is reported as skipped. A changed destination, an unreadable status or a binding error fails that tenant and the sweep continues. An unknown selection still fails the command.
+
+If the callback dispatches a job, use [tenant queue middleware](/guide/queues) and check any application-specific eligibility again in the job. A sweep doesn't reserve future access.
 
 ## Coordinating deploys and commands
 

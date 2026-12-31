@@ -5,7 +5,11 @@
 //! copy, and the copies follow the user's changes. Changes only ever flow from the central
 //! database to the tenants, never back, so no tenant can change what another tenant sees.
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
 //! impl tenancy::Synced for User {
 //!     type TenantModel = Member;
 //!
@@ -16,7 +20,11 @@
 //!     }
 //! }
 //!
+//! # async fn attach(user: User, acme: Tenant) -> laravel::Result<()> {
 //! user.attach(&acme).await?;
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! Each tenant's copy is kept by a job that runs for that tenant alone, so a tenant whose
@@ -53,7 +61,9 @@ type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 ///
 /// Name the model the copies are kept in, and which of its columns hold what:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
 /// impl tenancy::Synced for User {
 ///     type TenantModel = Member;
 ///
@@ -63,6 +73,7 @@ type Boxed<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
 ///             .column(User::email, Member::email)
 ///     }
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// Then register it with [`TenancyServiceProvider::sync`](crate::TenancyServiceProvider::sync).
@@ -79,10 +90,20 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
     /// The default deletes the copy's row. Override it to keep the row, such as to mark it
     /// inactive so the tenant's records that refer to it keep their history:
     ///
-    /// ```ignore
-    /// async fn remove(copy: Member) -> laravel::Result<()> {
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+    /// # impl Synced for User {
+    /// #     type TenantModel = Member;
+    /// #     fn columns() -> Columns<Self, Member> {
+    /// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+    /// #     }
+    /// # }
+    /// # use laravel::model::update;
+    /// async fn remove(mut copy: Member) -> laravel::Result<()> {
     ///     update!(copy { active: false }).await
     /// }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -99,10 +120,20 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
     /// make it, and `remove`, safe to run more than once. The default does nothing, which is right
     /// when `remove` deletes the row:
     ///
-    /// ```ignore
-    /// async fn restore(copy: Member) -> laravel::Result<()> {
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+    /// # impl Synced for User {
+    /// #     type TenantModel = Member;
+    /// #     fn columns() -> Columns<Self, Member> {
+    /// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+    /// #     }
+    /// # }
+    /// # use laravel::model::update;
+    /// async fn restore(mut copy: Member) -> laravel::Result<()> {
     ///     update!(copy { active: true }).await
     /// }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -324,8 +355,22 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
 
     /// Returns the tenants this record is attached to.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+    /// # impl Synced for User {
+    /// #     type TenantModel = Member;
+    /// #     fn columns() -> Columns<Self, Member> {
+    /// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+    /// #     }
+    /// # }
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(user: User) -> laravel::Result<()> {
     /// let tenants: Vec<Tenant> = user.attached_tenants().await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -384,10 +429,15 @@ pub trait Synced: Model + FromRow + Send + Sync + 'static {
 
 /// Which column of a tenant's copy holds the central record's key, and which columns are copied.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+/// # fn example() -> Columns<User, Member> {
 /// Columns::linked_by(Member::user_id)
 ///     .column(User::name, Member::name)
 ///     .column(User::email, Member::email)
+/// # }
+/// # fn main() {}
 /// ```
 pub struct Columns<M: Model, N> {
     link: &'static str,
@@ -418,9 +468,11 @@ impl<M: Model, N> Columns<M, N> {
 /// Defines the migration that creates the table recording which tenants each synced record
 /// belongs to. Put it in a central migration of its own:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
 /// // database/migrations/2026_12_02_000000_create_tenant_resources_table.rs
 /// tenancy::sync::tables!();
+/// # fn main() {}
 /// ```
 #[doc(hidden)]
 #[macro_export]
@@ -484,10 +536,22 @@ fn refused<M: Synced>(what: &str) -> laravel::Error {
 /// Refuses to create a copy outside syncing. Call it from the copy model's `Hooks::creating`, with
 /// the central model as `M`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+/// # impl Synced for User {
+/// #     type TenantModel = Member;
+/// #     fn columns() -> Columns<Self, Member> {
+/// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+/// #     }
+/// # }
+/// # use laravel::model::{Draft, Changes};
+/// # impl Member {
 /// async fn creating(_: &mut Draft<Self>) -> laravel::Result<()> {
 ///     tenancy::sync::creating::<User>()
 /// }
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors
@@ -507,10 +571,22 @@ pub fn creating<M: Synced>() -> Result<()> {
 /// Refuses to change a copy's synced columns outside syncing. Call it from the copy model's
 /// `Hooks::updating`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+/// # impl Synced for User {
+/// #     type TenantModel = Member;
+/// #     fn columns() -> Columns<Self, Member> {
+/// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+/// #     }
+/// # }
+/// # use laravel::model::{Draft, Changes};
+/// # impl Member {
 /// async fn updating(&mut self, changes: &Changes<Self>) -> laravel::Result<()> {
 ///     tenancy::sync::updating::<User>(changes)
 /// }
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// The copy's other columns, such as a tenant's own `role`, stay the tenant's to change.
@@ -539,10 +615,22 @@ pub fn updating<M: Synced>(changes: &Changes<M::TenantModel>) -> Result<()> {
 
 /// Refuses to delete a copy outside syncing. Call it from the copy model's `Hooks::deleting`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+/// # impl Synced for User {
+/// #     type TenantModel = Member;
+/// #     fn columns() -> Columns<Self, Member> {
+/// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+/// #     }
+/// # }
+/// # use laravel::model::{Draft, Changes};
+/// # impl Member {
 /// async fn deleting(&self) -> laravel::Result<()> {
 ///     tenancy::sync::deleting::<User>()
 /// }
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors
@@ -607,10 +695,22 @@ impl<M: Synced> IntoResync<M> for Builder<M> {
 /// Copies `rows` to the tenants they're attached to again, after a write that fired no model
 /// events: a query's `update` or `delete`, `update().quietly()`, `delete_quietly`, or raw SQL.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+/// # impl Synced for User {
+/// #     type TenantModel = Member;
+/// #     fn columns() -> Columns<Self, Member> {
+/// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+/// #     }
+/// # }
+/// # async fn example() -> laravel::Result<()> {
 /// User::query().filter(User::team_id.eq(7)).update().plan("pro").await?;
 ///
 /// tenancy::sync::resync(User::query().filter(User::team_id.eq(7))).await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// A record that no longer exists has its copies removed.

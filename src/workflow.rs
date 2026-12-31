@@ -4,15 +4,21 @@
 //! would find another tenant's run there. These helpers tag each run with the tenant that starts
 //! it, or as central, and find only the current tenant's:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/workflow.rs"));
+//! # async fn example(expense_id: i64, run: &laravel::workflow::Run) -> laravel::Result<()> {
 //! // A tenant's request: start the run, tagged with the tenant.
 //! let run_id = tenancy::workflow::start(ApproveExpense { expense_id }).await?;
 //!
 //! // In the workflow: wait for a token only this tenant's requests resume.
-//! let decision = run.wait_for(tenancy::workflow::token(format!("expenses.{expense_id}"))).await?;
+//! let decision: bool = run.wait_for(tenancy::workflow::token(format!("expenses.{expense_id}"))).await?;
 //!
 //! // A tenant's request: find the run, which is `None` for another tenant's.
 //! let run = tenancy::workflow::find(run_id).await?.or_abort(404)?;
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 
 use std::future::IntoFuture;
@@ -51,10 +57,25 @@ type Owner = Option<(String, String)>;
 ///
 /// Chain the rest of the start as you would on `Workflow::start`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[derive(laravel::queue::Queueable)]
+/// # pub struct OnboardUser {
+/// #     pub user_id: i64,
+/// # }
+/// # #[laravel::workflow::workflow(name = "approve-expense")]
+/// # impl OnboardUser {
+/// #     async fn handle(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
+/// #         Ok(())
+/// #     }
+/// # }
+/// # async fn example(user_id: i64) -> laravel::Result<()> {
 /// tenancy::workflow::start(OnboardUser { user_id })
 ///     .on_queue("workflows")
 ///     .await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Await the start as the tenant that built it, or centrally for a central start. A start built
@@ -100,11 +121,17 @@ impl<W: Workflow> PendingStart<W> {
     /// Start the run only if no unfinished run holds `key`. The key is the tenant's own, as
     /// [`token`] makes it, so one tenant's key never blocks or returns another tenant's run:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/workflow.rs"));
+    /// # async fn example(expense_id: i64) -> laravel::Result<()> {
     /// let started = tenancy::workflow::start(ApproveExpense { expense_id })
     ///     .unique(format!("expenses.{expense_id}"))
     ///     .await?;
     /// let run_id = started.id();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     pub fn unique(self, key: impl Into<String>) -> PendingStart<W, Started> {
         let key = scoped(self.owner.as_ref(), key.into());
@@ -283,10 +310,17 @@ impl<T> Future for Guarded<T> {
 /// that one tenant can't resume another's run. [`PendingStart::unique`] and
 /// [`PendingStart::claim`] apply it themselves:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/workflow.rs"));
+/// # type Decision = bool;
+/// # impl ApproveExpense { async fn decide(self, run: &laravel::workflow::Run) -> laravel::Result<()> {
 /// let decision: Decision = run
 ///     .wait_for(tenancy::workflow::token(format!("expenses.{}", self.expense_id)))
 ///     .await?;
+/// # Ok(())
+/// # } }
+/// # fn main() {}
 /// ```
 ///
 /// # Panics

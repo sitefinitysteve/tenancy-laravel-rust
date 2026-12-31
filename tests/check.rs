@@ -939,3 +939,54 @@ async fn a_worker_signal_warning_follows_the_default_through_failover() -> larav
     );
     Ok(())
 }
+
+#[laravel::test(app = common::create)]
+async fn resource_measurements_are_opt_in_and_do_not_create_missing_databases(
+    app: Application,
+) -> laravel::Result<()> {
+    app.command("migrate --force").await.assert_successful();
+    tenant("ready").await?;
+    create!(Tenant {
+        slug: "absent",
+        name: "Missing"
+    })
+    .await?;
+    let ordinary = app.command("tenants:check --json").await;
+    assert!(
+        serde_json::from_str::<serde_json::Value>(ordinary.output())?
+            .get("resources")
+            .is_none()
+    );
+    let report = app.command("tenants:check --resources --json").await;
+    let json: serde_json::Value = serde_json::from_str(report.output())?;
+    let samples = json["resources"]
+        .as_array()
+        .expect("resources for each tenant");
+    assert_eq!(samples.len(), 2);
+    let ready = samples
+        .iter()
+        .find(|s| s["tenant"] == "ready")
+        .expect("ready");
+    assert!(
+        ready["storage_bytes"].as_i64().is_some_and(|size| size > 0),
+        "{ready}"
+    );
+    assert_eq!(ready["local_leases"], 0);
+    if mode() == "schema"
+        || !std::env::var("TENANCY_TEST_SERVER")
+            .unwrap_or_default()
+            .starts_with("postgres")
+    {
+        assert!(ready["database_sessions"].is_null());
+    } else {
+        assert!(ready["database_sessions"].as_i64().is_some());
+    }
+    let absent = samples
+        .iter()
+        .find(|s| s["tenant"] == "absent")
+        .expect("missing");
+    assert!(absent["storage_bytes"].is_null());
+    assert!(!json["resources"].to_string().contains("://"));
+    assert!(!findings(&app).await.0);
+    Ok(())
+}

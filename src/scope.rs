@@ -227,10 +227,15 @@ pub(crate) fn ever_bound() -> bool {
 
 /// Returns the key of the tenant the current work runs as, or `None` in the central context.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example() -> laravel::Result<()> {
 /// if let Some(tenant) = tenancy::key() {
 ///     tracing::info!(%tenant, "Exporting projects");
 /// }
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[must_use]
 pub fn key() -> Option<String> {
@@ -246,8 +251,16 @@ pub fn id() -> Option<String> {
 
 /// Builds the future on first poll, so the factory sees the connection of the enclosing scope.
 ///
-/// ```ignore
-/// tenant.try_run(tenancy::defer(|| db::transaction(async |tx| { /* ... */ }))).await??;
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # use laravel::db;
+/// # async fn example(tenant: Tenant) -> laravel::Result<()> {
+/// tenant.try_run(tenancy::defer(|| db::transaction(async |tx| { Ok(()) }))).await??;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 pub async fn defer<F: Future>(factory: impl FnOnce() -> F) -> F::Output {
     factory().await
@@ -543,8 +556,16 @@ fn clear_tenant(
 ///
 /// Inside a tenant's request or job, this is how you reach the central database:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # type Plan = Project;
+/// # async fn example() -> laravel::Result<()> {
 /// let plans = tenancy::central(async { Plan::query().get().await }).await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// The future runs in a context of its own, as [`TenantOperations::run`](crate::TenantOperations::run)
@@ -732,6 +753,43 @@ async fn run_rest_on(connection: String, next: Next, request: Request) -> Respon
         framework::read_body_in_current_context(response)
     })
     .await
+}
+
+/// File and mail operations must never outlive the scope that authorized them. A weak
+/// reference neither holds a tenant pool open nor matches a later binding of the same key.
+pub(crate) struct Guard(std::sync::Weak<Bound>);
+
+impl Guard {
+    pub(crate) fn capture() -> laravel::Result<Self> {
+        let bound = current().ok_or_else(Self::outside)?;
+        let guard = Self(Arc::downgrade(&bound));
+        guard.check()?;
+        Ok(guard)
+    }
+
+    fn outside() -> laravel::Error {
+        laravel::Error::msg("this operation requires its original tenant scope")
+    }
+
+    fn check(&self) -> laravel::Result<()> {
+        let bound = current().ok_or_else(Self::outside)?;
+        if !self.0.ptr_eq(&Arc::downgrade(&bound)) || !matches!(owner()?, Owner::Tenant { .. }) {
+            return Err(Self::outside());
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn run<T>(
+        &self,
+        future: impl Future<Output = laravel::Result<T>>,
+    ) -> laravel::Result<T> {
+        let mut future = std::pin::pin!(future);
+        std::future::poll_fn(|cx| {
+            self.check()?;
+            future.as_mut().poll(cx)
+        })
+        .await
+    }
 }
 
 #[cfg(test)]

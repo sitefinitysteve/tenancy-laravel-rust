@@ -9,7 +9,12 @@ use crate::tenant::{Entry, Tenantable, find_fresh};
 /// The `--tenant` and `--skip-tenant` options the `tenants:*` commands take, for a command of
 /// your own:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # struct WeeklyReport;
+/// # impl WeeklyReport { async fn send() -> laravel::Result<()> { Ok(()) } }
 /// use laravel::console::command;
 /// use tenancy::console::Tenants;
 ///
@@ -22,6 +27,7 @@ use crate::tenant::{Entry, Tenantable, find_fresh};
 ///
 ///     Ok(())
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// `laravel reports:send` runs for every tenant, `--tenant acme --tenant globex` for those two,
@@ -64,12 +70,53 @@ impl Report {
     }
 }
 
+/// Scheduled work that skips tenants which cannot take ordinary requests.
+#[must_use]
+pub struct OpenTenants<'a>(&'a Tenants);
+
+impl OpenTenants<'_> {
+    /// Checks admission before opening a pool and again after waiting for it.
+    pub async fn for_each<T: Tenantable, F: Future<Output = Result<()>> + Send>(
+        &self,
+        eligible: impl Fn(&T) -> bool,
+        work: impl FnMut(T) -> F + Send,
+    ) -> Result<Report> {
+        self.0.sweep(true, eligible, work).await
+    }
+}
+
+async fn open(tenancy: &Tenancy, selected: &Entry) -> Result<bool> {
+    let current = (tenancy.catalog.fresh_by_id)(selected.id.clone())
+        .await?
+        .filter(|current| selected.same_target(current))
+        .ok_or_else(|| laravel::Error::msg("the selected tenant changed or was deleted"))?;
+    Ok(!current.down
+        && !current.pending
+        && !crate::lifecycle::is_closed(tenancy, &current).await?
+        && crate::provisioning::is_ready(tenancy, &current).await?)
+}
+
 impl Tenants {
+    /// Skip pending, down, held, retired and unready tenants during a sweep.
+    /// An unavailable tenant selected explicitly is reported as skipped.
+    pub fn only_open(&self) -> OpenTenants<'_> {
+        OpenTenants(self)
+    }
+
     /// Runs eligible tenants in selection order. Selection errors stop the command.
     /// Bind failures, callback errors and unwinding panics are recorded and work continues.
     /// Dropping the future cancels the sweep.
     pub async fn for_each<T: Tenantable, F: Future<Output = Result<()>> + Send>(
         &self,
+        eligible: impl Fn(&T) -> bool,
+        work: impl FnMut(T) -> F + Send,
+    ) -> Result<Report> {
+        self.sweep(false, eligible, work).await
+    }
+
+    async fn sweep<T: Tenantable, F: Future<Output = Result<()>> + Send>(
+        &self,
+        only_open: bool,
         eligible: impl Fn(&T) -> bool,
         mut work: impl FnMut(T) -> F + Send,
     ) -> Result<Report> {
@@ -83,6 +130,9 @@ impl Tenants {
         let mut report = Vec::new();
         for entry in self.entries(&tenancy).await? {
             let result = async {
+                if only_open && !open(&tenancy, &entry).await? {
+                    return Ok(false);
+                }
                 let bound = tenancy.bound_checked(&entry).await?;
                 let model = find_fresh::<T>(entry.key.clone())
                     .await?
@@ -90,7 +140,7 @@ impl Tenants {
                     .ok_or_else(|| {
                         laravel::Error::msg("the selected tenant changed or was deleted")
                     })?;
-                if !eligible(&model) {
+                if !eligible(&model) || (only_open && !open(&tenancy, &entry).await?) {
                     return Ok(false);
                 }
                 crate::scope::enter(bound, async { work(model).await }).await?;

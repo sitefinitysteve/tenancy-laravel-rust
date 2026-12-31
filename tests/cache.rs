@@ -4,7 +4,8 @@
 //! Each test sets `CACHE_STORE` to one of the package's tenant stores and uses the ordinary
 //! `laravel::cache` calls, with no prefix of its own. `TENANCY_TEST_CACHE` picks the store, so
 //! the same tests run on each: `tenant-memory` by default, `tenant-database`, or `tenant-redis`
-//! with the `redis` feature.
+//! with the `redis` feature. Set `TENANCY_TEST_REDIS` to a dedicated test server's URL
+//! or `TENANCY_TEST_REDIS_CLUSTER` to a test cluster's seed URL.
 
 mod common;
 
@@ -48,7 +49,19 @@ fn unique_prefix(start: &str) -> &'static str {
 
 /// The test application's builder, with a cache prefix of its own.
 fn configure() -> laravel::foundation::ApplicationBuilder {
-    common::configure().with_env("CACHE_PREFIX", unique_prefix(""))
+    let app = common::configure().with_env("CACHE_PREFIX", unique_prefix(""));
+    #[cfg(feature = "redis")]
+    if let Ok(seed) = std::env::var("TENANCY_TEST_REDIS_CLUSTER") {
+        return app.with_config(move |config, _| {
+            let cluster = laravel::config::redis::ConnectionConfig::cluster([seed.clone()]);
+            config.redis.add_connection("cache", cluster.clone());
+            config.redis.add_connection("default", cluster);
+        });
+    }
+    match std::env::var("TENANCY_TEST_REDIS") {
+        Ok(url) => app.with_env("REDIS_URL", url),
+        Err(_) => app,
+    }
 }
 
 /// An application whose default cache store is the tenant store under test.
@@ -1162,6 +1175,53 @@ async fn batch_reads_keep_duplicates_misses_and_order() -> laravel::Result<()> {
 }
 
 #[laravel::test]
+async fn large_batch_reads_keep_each_owners_values_in_order() -> laravel::Result<()> {
+    let app = scoped_app();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+
+        // Each owner misses a different key. Repeat one key across both batch boundaries.
+        let mut keys = (0..129).map(|i| format!("key-{i}")).collect::<Vec<_>>();
+        keys[64] = keys[0].clone();
+        keys[128] = keys[0].clone();
+        let write = |owner: &'static str, missing: &'static str| {
+            let values = keys
+                .iter()
+                .filter(move |k| *k != missing)
+                .map(move |key| (key, format!("{owner}-{key}")));
+            cache::put_many(values, HOUR)
+        };
+        futures_util::try_join!(
+            acme.run(write("acme", "key-63")),
+            globex.run(write("globex", "key-65")),
+            tenancy::central(write("central", "key-127")),
+        )?;
+
+        for count in [0, 1, 63, 64, 65, 128, 129] {
+            let batch = &keys[..count];
+            let (a, b, c) = futures_util::try_join!(
+                acme.run(cache::many::<String>(batch)),
+                globex.run(cache::many::<String>(batch)),
+                tenancy::central(cache::many::<String>(batch)),
+            )?;
+            let expected = |owner: &str, missing: &str| {
+                batch
+                    .iter()
+                    .map(|key| (key != missing).then(|| format!("{owner}-{key}")))
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(a, expected("acme", "key-63"));
+            assert_eq!(b, expected("globex", "key-65"));
+            assert_eq!(c, expected("central", "key-127"));
+        }
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn an_expired_owner_cannot_release_a_reacquired_lock() -> laravel::Result<()> {
     let app = scoped_app();
     app.scope(async || {
@@ -1722,6 +1782,47 @@ async fn redis_requires_its_feature_and_known_connections() -> laravel::Result<(
     }
 
     Ok(())
+}
+
+#[cfg(feature = "redis")]
+#[laravel::test]
+async fn an_error_in_a_later_redis_batch_fails_the_whole_read() -> laravel::Result<()> {
+    if store() != "tenant-redis" {
+        return Ok(());
+    }
+    let app = scoped_app();
+    app.scope(async || {
+        let config = laravel::config();
+        let Some(StoreConfig::Redis(store)) = config.cache.stores.get("redis") else {
+            panic!("the test application has a `redis` cache store");
+        };
+        let mut redis = laravel::redis::connection(&store.connection)?;
+        let bad = format!("{}:tenant-redis:central:value:bad", config.cache.prefix);
+        // GET on a list must stay an error, even when the first batch succeeded.
+        laravel::redis::client::cmd("LPUSH")
+            .arg(&bad)
+            .arg("item")
+            .query_async::<i64>(&mut redis)
+            .await?;
+        let result = tenancy::central(async {
+            cache::put("good", true, HOUR).await?;
+            let mut keys = ["good"; 66];
+            keys[64] = "bad";
+            cache::many::<bool>(keys).await
+        })
+        .await;
+        laravel::redis::client::cmd("DEL")
+            .arg(&bad)
+            .query_async::<i64>(&mut redis)
+            .await?;
+        assert!(result.is_err());
+        assert_eq!(
+            tenancy::central(cache::get::<bool>("good")).await?,
+            Some(true)
+        );
+        Ok(())
+    })
+    .await
 }
 
 #[cfg(feature = "redis")]
@@ -2841,7 +2942,11 @@ impl SharedInstall {
         let mut command =
             std::process::Command::new(std::env::current_exe().expect("the test binary"));
         command
-            .args(["a_cache_process", "--exact", "--ignored", "--nocapture"])
+            .args([
+                "two_apps_share_only_the_same_tenants_values_and_locks",
+                "--exact",
+                "--nocapture",
+            ])
             .env(
                 SHARED_INSTALL,
                 [&self.url, &self.prefix, &self.cache_prefix]
@@ -2859,6 +2964,10 @@ impl SharedInstall {
 
 #[laravel::test]
 async fn two_apps_share_only_the_same_tenants_values_and_locks() -> laravel::Result<()> {
+    // The child runs only the worker half against the parent's disposable installation.
+    if std::env::var_os(SHARED_INSTALL).is_some() {
+        return a_cache_process().await;
+    }
     // A process's own memory isn't shared, so only the persistent stores are.
     if store() == "tenant-memory" {
         return Ok(());
@@ -2903,12 +3012,8 @@ async fn two_apps_share_only_the_same_tenants_values_and_locks() -> laravel::Res
     .await
 }
 
-#[laravel::test]
-#[ignore = "the other process the cross-process cache test starts"]
 async fn a_cache_process() -> laravel::Result<()> {
-    let Ok(shared) = std::env::var(SHARED_INSTALL) else {
-        return Ok(());
-    };
+    let shared = std::env::var(SHARED_INSTALL)?;
     let app = SharedInstall::decode(&shared).app();
     app.scope(async || {
         let find = |slug: &'static str| async move {
@@ -3123,4 +3228,85 @@ async fn strict_workers_cannot_trigger_shared_failover_through_a_nested_store()
     );
     app.boot().await?;
     Ok(())
+}
+
+#[laravel::test]
+async fn queue_and_cache_ownership_match_the_lean_model() -> laravel::Result<()> {
+    use laravel::context::{add_hidden, forget_hidden};
+    use tenancy::queue::{as_tenant, require_tenant};
+
+    let app = scoped_app();
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        let globex = tenant("globex").await?;
+        tenancy::central(cache::put("owner", "central", HOUR)).await?;
+        acme.run(cache::put("owner", "acme", HOUR)).await?;
+        globex.run(cache::put("owner", "globex", HOUR)).await?;
+
+        // The Lean table names two distinct keys and IDs symbolically. Use the
+        // actual primary keys assigned by this backend, including on a shared CI server.
+        let field = |name: &str, kind: &str, first: &str, second: &str| match kind {
+            "0" => forget_hidden(name),
+            "1" => add_hidden(name, 7),
+            "2" => add_hidden(name, first),
+            "3" => add_hidden(name, second),
+            _ => panic!("unknown field"),
+        };
+        let check = |actual: laravel::Result<Option<String>>, expected: &str| {
+            if expected == "deny" {
+                assert!(actual.is_err(), "unexpected owner {actual:?}");
+            } else {
+                assert_eq!(actual.unwrap().as_deref(), Some(expected));
+            }
+        };
+        for line in include_str!("../proofs/scope.txt").lines() {
+            let [key, id, job, required, unbound, bound] = line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let carry = || {
+                field("tenancy.tenant", key, "acme", "globex");
+                field(
+                    "tenancy.tenant_id",
+                    id,
+                    &acme.id.to_string(),
+                    &globex.id.to_string(),
+                );
+            };
+            acme.run(async {
+                carry();
+                check(cache::get::<String>("owner").await, bound);
+            })
+            .await;
+
+            carry();
+            check(cache::get::<String>("owner").await, unbound);
+            let identify = |expected: &str| {
+                assert_ne!(expected, "deny", "a refused job entered its handler");
+                assert_eq!(tenancy::key().as_deref().unwrap_or("central"), expected);
+            };
+            check(
+                as_tenant(async {
+                    identify(job);
+                    cache::get::<String>("owner").await
+                })
+                .await,
+                job,
+            );
+            check(
+                require_tenant(async {
+                    identify(required);
+                    cache::get::<String>("owner").await
+                })
+                .await,
+                required,
+            );
+            forget_hidden("tenancy.tenant");
+            forget_hidden("tenancy.tenant_id");
+        }
+        Ok(())
+    })
+    .await
 }

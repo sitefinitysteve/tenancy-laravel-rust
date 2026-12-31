@@ -1,0 +1,10 @@
+acme north true acme - - -
+acme north true acme - - -
+globex south true acme globex - -
+globex north false acme globex - -
+acme south false acme globex - -
+acme west true - globex acme -
+globex north false - globex acme -
+acme north false - globex acme -
+globex east true - - acme globex
+acme south false - - acme globex

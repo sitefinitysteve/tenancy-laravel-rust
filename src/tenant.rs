@@ -31,7 +31,8 @@ pub(crate) fn route_key_text(value: &Value<'_>) -> Option<String> {
 /// Implement it for the model you keep your tenants in. That model lives in the central database,
 /// so pin it to your default connection:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
 /// use laravel::model::model;
 /// use tenancy::Tenantable;
 ///
@@ -43,6 +44,7 @@ pub(crate) fn route_key_text(value: &Value<'_>) -> Option<String> {
 /// }
 ///
 /// impl Tenantable for Tenant {}
+/// # fn main() {}
 /// ```
 ///
 /// A tenant is known by its key, which is its route key unless you say otherwise: the `slug` above,
@@ -91,10 +93,17 @@ pub trait Tenantable: Model {
     ///
     /// To name a tenant's database yourself, keep the name in a column of the tenant:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # use tenancy::Database;
+    /// # use laravel::model::Column;
+    /// # impl Tenantable for Tenant {
     /// fn database() -> Database<Self> {
     ///     Database::column(Tenant::database)
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A tenant whose column is `NULL` is named after its key. Because the name is a column,
@@ -112,10 +121,19 @@ pub trait Tenantable: Model {
     /// Return the column added by [`crate::add_isolation_column`]. Its value is fixed at signup.
     /// Without a column, every tenant uses `TENANCY_ISOLATION`.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # #[laravel::model::model(connection = "central", route_key = "slug")]
+    /// # pub struct Tenant { pub id: i64, pub slug: String, pub isolation: String, pub domain: String }
+    /// # use tenancy::Tenantable;
+    /// # use tenancy::Database;
+    /// # use laravel::model::Column;
+    /// # impl Tenantable for Tenant {
     /// fn isolation_column() -> Option<Column<Self, String>> {
     ///     Some(Tenant::isolation)
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     #[must_use]
     fn isolation_column() -> Option<Column<Self, String>> {
@@ -125,10 +143,17 @@ pub trait Tenantable: Model {
     /// The URL of the database server the tenant's database is on, for a tenant that isn't on your
     /// central database's server, or that connects with credentials of its own:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # use tenancy::Database;
+    /// # use laravel::model::Column;
+    /// # impl Tenantable for Tenant {
     /// fn database_server(&self) -> Option<String> {
     ///     self.database_server.clone()   // postgres://acme:secret@db2.internal:5432
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// The tenant's database is still named by [`database`](Self::database), or after the tenant's
@@ -150,10 +175,19 @@ pub trait Tenantable: Model {
     /// matched with this. By default no tenant has a domain of its own. Implement it for the way
     /// you store domains, such as a column on the tenant:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # #[laravel::model::model(connection = "central", route_key = "slug")]
+    /// # pub struct Tenant { pub id: i64, pub slug: String, pub isolation: String, pub domain: String }
+    /// # use tenancy::Tenantable;
+    /// # use tenancy::Database;
+    /// # use laravel::model::Column;
+    /// # impl Tenantable for Tenant {
     /// async fn find_by_domain(domain: &str) -> laravel::Result<Option<Self>> {
     ///     Tenant::query().filter(Tenant::domain.eq(domain)).first().await
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// The query runs on your central database. In production, add those domains to your
@@ -225,7 +259,11 @@ fn text_of<T: Model>(tenant: &T, column: &str) -> Option<String> {
 /// Implement it for the way you record it, such as a nullable timestamp, and turn it on with
 /// [`maintenance_mode`](crate::TenancyServiceProvider::maintenance_mode):
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # use tenancy::MaintenanceMode;
 /// impl MaintenanceMode for Tenant {
 ///     fn is_down_for_maintenance(&self) -> bool {
 ///         self.down_since.is_some()
@@ -239,6 +277,7 @@ fn text_of<T: Model>(tenant: &T, column: &str) -> Option<String> {
 ///         update!(self { down_since: None }).await
 ///     }
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// A tenant that's down answers its requests with a `503`, and its jobs and your commands still
@@ -271,17 +310,31 @@ pub trait MaintenanceMode: Tenantable {
 pub trait HasPending: Tenantable {
     /// Whether the tenant is pending:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # impl HasPending for Tenant {
+    /// # async fn create_pending() -> laravel::Result<Self> { Err(laravel::abort(500)) }
+    /// # async fn claim_pending(&mut self) -> laravel::Result<bool> { Ok(false) }
     /// fn is_pending(&self) -> bool {
     ///     self.pending_since.is_some()
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     fn is_pending(&self) -> bool;
 
     /// Creates a pending tenant, for `tenants:pending-create`: a row that
     /// [`is_pending`](Self::is_pending) says is pending. The command builds its database.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # impl HasPending for Tenant {
+    /// # fn is_pending(&self) -> bool { self.pending_since.is_some() }
+    /// # async fn claim_pending(&mut self) -> laravel::Result<bool> { Ok(false) }
     /// async fn create_pending() -> laravel::Result<Self> {
     ///     create!(Tenant {
     ///         slug: laravel::str::random(12).to_lowercase(),
@@ -290,6 +343,8 @@ pub trait HasPending: Tenantable {
     ///     })
     ///     .await
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     fn create_pending() -> impl Future<Output = Result<Self>> + Send;
 
@@ -300,18 +355,26 @@ pub trait HasPending: Tenantable {
     /// the same tenant at once then can't both have it, which would put two customers in one
     /// database:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # impl HasPending for Tenant {
+    /// # fn is_pending(&self) -> bool { self.pending_since.is_some() }
+    /// # async fn create_pending() -> laravel::Result<Self> { Err(laravel::abort(500)) }
     /// async fn claim_pending(&mut self) -> laravel::Result<bool> {
     ///     let claimed = Tenant::query()
     ///         .filter(Tenant::id.eq(self.id))
     ///         .filter(Tenant::pending_since.is_not_null())
     ///         .update()
-    ///         .pending_since(None)
+    ///         .pending_since(None::<Timestamp>)
     ///         .await?;
     ///     self.pending_since = None;
     ///
     ///     Ok(claimed == 1)
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Make the update on the model's own connection, as above, with nothing else: no other
@@ -332,7 +395,14 @@ pub trait HasPending: Tenantable {
     /// query that reads only those. Read from the writer too, so a tenant made a moment ago isn't
     /// missed while a replica catches up:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # impl HasPending for Tenant {
+    /// # fn is_pending(&self) -> bool { self.pending_since.is_some() }
+    /// # async fn create_pending() -> laravel::Result<Self> { Err(laravel::abort(500)) }
+    /// # async fn claim_pending(&mut self) -> laravel::Result<bool> { Ok(false) }
     /// async fn only_pending() -> laravel::Result<Vec<Self>> {
     ///     Tenant::query()
     ///         .filter(Tenant::pending_since.is_not_null())
@@ -340,6 +410,8 @@ pub trait HasPending: Tenantable {
     ///         .get()
     ///         .await
     /// }
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// The package calls it in the central context. Tenants it returns that aren't pending are
@@ -360,8 +432,17 @@ pub trait TenantOperations: Tenantable {
     /// Runs `future` as this tenant: its queries, and its models', go to the tenant's database, its
     /// log lines carry the tenant's key, and the jobs it dispatches run as the tenant.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # #[laravel::model::model]
+    /// # pub struct Project { pub id: i64, pub name: String }
+    /// # async fn example(acme: Tenant) -> laravel::Result<()> {
     /// let projects = acme.run(async { Project::query().count().await }).await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Pass an `async` block, so everything inside it is worked out as the tenant. Running as the
@@ -397,12 +478,20 @@ pub trait TenantOperations: Tenantable {
     /// would panic. Use it where one bad tenant mustn't stop the rest, such as in a loop over all
     /// of them:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn send_digest() -> laravel::Result<()> { Ok(()) }
+    /// # async fn example() -> laravel::Result<()> {
     /// for tenant in Tenant::query().get().await? {
     ///     if let Err(error) = tenant.try_run(send_digest()).await {
     ///         laravel::report(error);
     ///     }
     /// }
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -426,10 +515,17 @@ pub trait TenantOperations: Tenantable {
     ///
     /// Call it after you create the tenant:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example() -> laravel::Result<()> {
     /// let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
     ///
     /// acme.create_database().await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A database that already exists is kept, and only the migrations it hasn't run yet run, so
@@ -488,11 +584,28 @@ pub trait TenantOperations: Tenantable {
     /// The tenant's own [settings](crate::settings()), which you can read and write from anywhere,
     /// without running as the tenant:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(acme: Tenant) -> laravel::Result<()> {
     /// acme.settings().put("plan", "pro").await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     fn settings(&self) -> crate::settings::Settings {
         crate::settings::Settings::of(Some(framework::key_text(self)))
+    }
+
+    /// Assign a public address from central work. A replaced address stays retired.
+    fn set_public_slug(&self, slug: &str) -> impl Future<Output = Result<()>> + Send {
+        crate::slugs::set::<Self>(Entry::of(self), slug)
+    }
+
+    /// Build a link using the active public slug on the first central domain.
+    fn public_url(&self, path: &str) -> impl Future<Output = Result<String>> + Send {
+        crate::slugs::url(Entry::of(self), path)
     }
 
     /// Sets the tenant up in the background with your [recipe](crate::provisioning::Provision):
@@ -502,7 +615,12 @@ pub trait TenantOperations: Tenantable {
     /// Call it centrally, ideally in the transaction that creates the tenant, so a rollback
     /// leaves neither:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use laravel::db;
+    /// # async fn example() -> laravel::Result<()> {
     /// let provisioning = tenancy::central(async {
     ///     db::transaction(async |_| {
     ///         let acme = create!(Tenant { slug: "acme", name: "Acme" }).await?;
@@ -512,6 +630,9 @@ pub trait TenantOperations: Tenantable {
     ///     .await
     /// })
     /// .await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A tenant has one provisioning in its life. Calling this again returns it, and starts it
@@ -521,9 +642,16 @@ pub trait TenantOperations: Tenantable {
     /// A value kept past its tenant's deletion gets an error here, where
     /// [`provisioning`](Self::provisioning) answers `None`:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// assert!(tenant.provision().await.is_err());
     /// assert!(tenant.provisioning().await?.is_none());
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -550,8 +678,15 @@ pub trait TenantOperations: Tenantable {
     /// The tenant's provisioning, or `None` for a tenant that has none, as one made before
     /// provisioning was turned on, or one deleted since this value was loaded.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(acme: Tenant) -> laravel::Result<()> {
     /// let ready = acme.provisioning().await?.is_some_and(|provisioning| provisioning.is_ready());
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -570,8 +705,15 @@ pub trait TenantOperations: Tenantable {
     /// Gives the tenant the key `key`, and takes what's recorded under its old key with it: its
     /// provisioning, and its attachments of synced records.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// tenant.rename("acme-corp").await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// The tenant's row stays locked until the rename is done, and the rename is refused unless
@@ -593,12 +735,21 @@ pub trait TenantOperations: Tenantable {
     /// again), and a listener that runs after commit fails when your transaction commits, which
     /// then returns its error.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use laravel::db;
+    /// # async fn update_billing(_: &Tenant) -> laravel::Result<()> {Ok(())}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// db::transaction(async |_| {
     ///     tenant.rename("acme-corp").await?;
     ///     update_billing(&tenant).await
     /// })
     /// .await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Rename tenants only this way. An update that changes the route key, such as
@@ -635,8 +786,15 @@ pub trait TenantOperations: Tenantable {
     /// A job or a command has no request, so its URLs start with `APP_URL`. Use this there, such as
     /// for a link in an email:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// let link = tenant.url("/invoices/42");   // https://acme.example.com/invoices/42
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// If `APP_URL` includes a port, tenant URLs keep it unless [`domain`](Tenantable::domain)
@@ -692,10 +850,17 @@ pub trait TenantOperations: Tenantable {
     /// Closes the tenant once `after` has passed: `tenants:prune` then deletes its row and drops
     /// its database. Until then it works as before, and [`reopen`](Self::reopen) keeps it.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// use laravel::time::ToSpan;
     ///
     /// let closes_at = tenant.close_in(30.days()).await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Closing a tenant that's already closing moves the time. It returns when the tenant
@@ -721,10 +886,17 @@ pub trait TenantOperations: Tenantable {
 
     /// Stops the tenant from closing, and returns whether it was closing.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(mut tenant: Tenant) -> laravel::Result<()> {
     /// if !tenant.reopen().await? {
     ///     // It wasn't closing, or `tenants:prune` got to it first.
     /// }
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// It waits for a `tenants:prune` that's deleting the tenant at that moment, and then
@@ -755,11 +927,18 @@ pub trait TenantOperations: Tenantable {
     /// attempt fails, or another process is working on it at that moment: then it's returned
     /// as it is, and that process finishes it.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(acme: Tenant) -> laravel::Result<()> {
     /// let teardown = acme.deprovision().await?;
     /// if !teardown.is_complete() {
     ///     // Another process, such as `tenants:prune`, is tearing it down now.
     /// }
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Calling it again returns the same teardown, and never starts another. A teardown that
@@ -809,11 +988,19 @@ pub trait TenantOperations: Tenantable {
     /// lock on, such as another sign-up's, is passed over rather than waited for, so `None` can
     /// mean the free ones are all being claimed right now.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # impl HasPending for Tenant { fn is_pending(&self) -> bool {self.pending_since.is_some()} async fn create_pending() -> laravel::Result<Self> { Err(laravel::abort(500)) } async fn claim_pending(&mut self) -> laravel::Result<bool> {Ok(false)} }
+    /// # async fn example() -> laravel::Result<()> {
     /// let tenant = match Tenant::pull_pending().await? {
     ///     Some(tenant) => tenant,
-    ///     None => create!(Tenant { /* .. */ }).await?,   // and create its database
+    ///     None => create!(Tenant { slug: "acme", name: "Acme" }).await?,   // and create its database
     /// };
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Then give it the customer's name. Keep its key: the key names the database that was built
@@ -1314,7 +1501,7 @@ pub(crate) async fn find_fresh<T: Tenantable>(key: String) -> Result<Option<T>> 
 
 /// The URL of `path` on `host`, with the scheme of `app`, the application's URL, and its port
 /// when `host` doesn't name one.
-fn url_on(app: &str, host: &str, path: &str) -> String {
+pub(crate) fn url_on(app: &str, host: &str, path: &str) -> String {
     let scheme = app.split_once("://").map_or("https", |(scheme, _)| scheme);
     let port = match crate::tenancy::port_of(app) {
         Some(port) if crate::tenancy::port_of(host).is_none() => format!(":{port}"),
@@ -1861,6 +2048,53 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::url_on;
+
+    #[test]
+    fn post_wait_target_checks_match_the_lean_model() {
+        use super::{Entry, Selection};
+
+        for line in include_str!("../proofs/targets.txt").lines() {
+            let [typed, recorded, current, expected] = line
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .try_into()
+                .unwrap();
+            let before = Entry {
+                key: "acme".into(),
+                id: recorded.into(),
+                ulid: typed.parse().unwrap(),
+                database: None,
+                server: None,
+                isolation: Selection::Stored(crate::Isolation::Database),
+                down: false,
+                pending: false,
+                permit: None,
+            };
+            // Exercise every subset of the four routing fields for each identity pair.
+            assert_eq!(expected.len(), 16);
+            for (mask, result) in expected.bytes().enumerate() {
+                let mut after = before.clone();
+                after.id = current.into();
+                if mask & 1 != 0 {
+                    after.key = "globex".into();
+                }
+                if mask & 2 != 0 {
+                    after.isolation = Selection::Stored(crate::Isolation::Schema);
+                }
+                if mask & 4 != 0 {
+                    after.database = Some("moved".into());
+                }
+                if mask & 8 != 0 {
+                    after.server = Some("other".into());
+                }
+                assert_eq!(
+                    before.same_target(&after),
+                    result == b'1',
+                    "{line}, mask {mask}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn a_tenants_url_keeps_the_applications_port() {

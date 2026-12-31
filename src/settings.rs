@@ -4,22 +4,36 @@
 //! Turn them on with [`settings`](crate::TenancyServiceProvider::settings), and keep them in a
 //! table made by a central migration that holds only [`table!`]:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
 //! // database/migrations/2026_12_14_000000_create_tenant_settings_table.rs
 //! tenancy::settings::table!();
+//! # fn main() {}
 //! ```
 //!
 //! Then read and write a tenant's settings from anywhere, through the tenant:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # async fn example(acme: Tenant) -> laravel::Result<()> {
 //! acme.settings().put("plan", "pro").await?;
 //! let plan: Option<String> = acme.settings().get("plan").await?;
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! or, in work that runs as a tenant, through [`tenancy::settings()`](crate::settings()):
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # async fn example() -> laravel::Result<()> {
 //! let seats = tenancy::settings().get::<u32>("seats").await?.unwrap_or(5);
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! A setting belongs to the tenant's primary key, so a later tenant given a deleted tenant's key
@@ -92,8 +106,15 @@ impl Settings {
 
     /// The setting `name`, or `None` when it isn't set:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # async fn example(tenant: Tenant) -> laravel::Result<()> {
     /// let plan: Option<String> = tenant.settings().get("plan").await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// # Errors
@@ -101,15 +122,27 @@ impl Settings {
     /// Returns an error when the provider doesn't turn settings on, in the central context, and
     /// when the value can't be read as a `V`.
     pub async fn get<V: DeserializeOwned>(&self, name: &str) -> Result<Option<V>> {
+        self.read(name, false).await
+    }
+
+    pub(crate) async fn read<V: DeserializeOwned>(
+        &self,
+        name: &str,
+        writer: bool,
+    ) -> Result<Option<V>> {
         let tenant = self.tenant(name).await?;
         let exact = Tenancy::resolve().await.is_tenant_id(&tenant);
         let rows = scope::central(async {
-            db::table(TABLE)
+            let query = db::table(TABLE)
                 .filter(exact)
                 .filter(col("name").eq(name))
-                .into_query()
-                .select()
-                .await
+                .into_query();
+            let query = if writer {
+                query.use_write_connection()
+            } else {
+                query
+            };
+            query.select().await
         })
         .await?;
         let Some(row) = rows.first() else {
@@ -270,8 +303,13 @@ async fn delete_exactly(tenant: &str, name: Option<&str>) -> Result<u64> {
 
 /// The settings of the tenant the current work runs as:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example() -> laravel::Result<()> {
 /// let seats = tenancy::settings().get::<u32>("seats").await?.unwrap_or(5);
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// In the central context they're no tenant's, and reading or writing them is an error.

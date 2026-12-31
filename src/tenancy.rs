@@ -85,6 +85,34 @@ pub async fn pool_counts() -> PoolCounts {
     }
 }
 
+/// Expiry is checked on every read. Sweeping the whole map on every insertion would make
+/// filling the cache quadratic and hold up every other request trying to identify a tenant.
+#[derive(Default)]
+struct Lookups {
+    entries: HashMap<String, (Entry, Instant)>,
+    swept: Option<Instant>,
+}
+
+impl Lookups {
+    fn insert(&mut self, name: &str, tenant: &Entry, lifetime: Duration) {
+        let now = Instant::now();
+        if self.entries.len() >= REMEMBERED
+            || self
+                .swept
+                .is_none_or(|at| now.duration_since(at) >= lifetime)
+        {
+            self.entries
+                .retain(|_, (_, at)| now.duration_since(*at) < lifetime);
+            self.swept = Some(now);
+            // Even if every host is still fresh, the cache has to stay bounded.
+            if self.entries.len() >= REMEMBERED {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(name.to_owned(), (tenant.clone(), now));
+    }
+}
+
 /// The package's service: the application's tenants, and the database connection of each.
 pub struct Tenancy {
     pub(crate) config: TenancyConfig,
@@ -117,7 +145,7 @@ pub struct Tenancy {
     /// `TENANCY_OPEN_TENANT_WAIT`. Raised only with `connected` locked.
     reserved: Arc<AtomicUsize>,
     /// The tenants that requests named lately, for `TENANCY_LOOKUP_CACHE`.
-    found: Mutex<HashMap<String, (Entry, Instant)>>,
+    found: Mutex<Lookups>,
     /// Counts the times a tenant was forgotten, so a lookup that was under way meanwhile isn't
     /// remembered: it may have read a tenant that's gone now. Written with `found` locked.
     forgotten: AtomicU64,
@@ -149,6 +177,7 @@ pub struct Tenancy {
     pub(crate) tenant_commands: Vec<crate::run::TenantCommand>,
     /// Whether tenants have settings, from `TenancyServiceProvider::settings`.
     pub(crate) settings: bool,
+    pub(crate) public_slugs: Option<String>,
     /// How new tenants are set up, from `TenancyServiceProvider::provision_with`. With one, no
     /// tenant runs until its provisioning has made it ready.
     pub(crate) provisioning: Option<crate::provisioning::Recipe>,
@@ -211,6 +240,7 @@ impl Tenancy {
             linked: Mutex::default(),
             tenant_commands: Vec::new(),
             settings: false,
+            public_slugs: None,
             provisioning: None,
             pool_events: crate::events::PoolEvents::default(),
             lifecycle_checked: Mutex::default(),
@@ -244,6 +274,15 @@ impl Tenancy {
                 "tenancy isn't installed: add `tenancy::TenancyServiceProvider` to `with_providers` in `src/app.rs`"
             ),
         }
+    }
+
+    pub(crate) fn local_leases(&self, tenant: &Entry) -> usize {
+        self.connected
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&tenant.key)
+            .filter(|pool| pool.id == tenant.id)
+            .map_or(0, |pool| pool.leased.load(Ordering::SeqCst))
     }
 
     pub(crate) fn central_domains(&self) -> Vec<String> {
@@ -320,6 +359,9 @@ impl Tenancy {
     /// never falls through to the central application. Ask about a host only once it's known not
     /// to be central.
     pub(crate) async fn find_by_host(&self, host: &str) -> Result<Entry> {
+        if let Some(slug) = crate::slugs::from_host(self, host) {
+            return crate::slugs::resolve(self, &slug).await;
+        }
         match self.subdomain(host) {
             Some(key) => self.find_or_404(&key).await,
             None => self
@@ -361,6 +403,7 @@ impl Tenancy {
         let found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
 
         found
+            .entries
             .get(name)
             .filter(|(_, at)| at.elapsed() < lifetime)
             .map(|(tenant, _)| tenant.clone())
@@ -377,13 +420,7 @@ impl Tenancy {
         if self.forgotten.load(Ordering::SeqCst) != since {
             return;
         }
-        // Requests can name any number of hosts, so what's out of date goes before more comes in.
-        found.retain(|_, (_, at)| at.elapsed() < lifetime);
-        // Any host can be asked for, so there's a limit to how many are remembered at once.
-        if found.len() >= REMEMBERED {
-            found.clear();
-        }
-        found.insert(name.to_owned(), (tenant.clone(), Instant::now()));
+        found.insert(name, tenant, lifetime);
     }
 
     /// The name of the tenant's database.
@@ -2113,7 +2150,7 @@ impl Tenancy {
     /// and a lookup under way now isn't remembered. Its pools stay, for a drop to wait on.
     pub(crate) fn forget_lookups(&self, key: &str) {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        found.retain(|_, (tenant, _)| tenant.key != key);
+        found.entries.retain(|_, (tenant, _)| tenant.key != key);
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -2121,7 +2158,7 @@ impl Tenancy {
     /// under whatever key it was found: one renamed since is still remembered under its old one.
     pub(crate) fn forget_lookups_of(&self, id: &str) {
         let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-        found.retain(|_, (tenant, _)| tenant.id != id);
+        found.entries.retain(|_, (tenant, _)| tenant.id != id);
         self.forgotten.fetch_add(1, Ordering::SeqCst);
     }
 }
@@ -2245,10 +2282,17 @@ pub(crate) fn central_domains(config: &TenancyConfig) -> Vec<String> {
 ///
 /// Check a key a customer picks at sign-up before you create the tenant:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::validation::invalid;
+/// # struct Form {slug: String}
+/// # async fn example(form: Form) -> laravel::Result<()> {
 /// if tenancy::is_reserved(&form.slug) {
 ///     invalid!(slug => "That name is taken.");
 /// }
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// The [`TenantKey`](crate::validation::TenantKey) rule checks this, and that the key is one a
@@ -2695,6 +2739,39 @@ fn without_password(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::{central_database, connection_budget, is_database, is_key, tenant_url};
+
+    #[test]
+    fn a_full_lookup_cache_makes_room_for_new_hosts_without_losing_fresh_entries_unnecessarily() {
+        use super::{Entry, Lookups, REMEMBERED, Selection};
+        use std::time::{Duration, Instant};
+
+        let tenant = Entry {
+            key: "acme".to_owned(),
+            id: "1".to_owned(),
+            ulid: false,
+            database: None,
+            server: None,
+            isolation: Selection::Configured,
+            down: false,
+            pending: false,
+            permit: None,
+        };
+        let mut cache = Lookups::default();
+        let lifetime = Duration::from_secs(60);
+        for i in 0..REMEMBERED {
+            cache.insert(&i.to_string(), &tenant, lifetime);
+        }
+        // Only one has expired. Reclaim it even though a sweep isn't due yet.
+        cache.entries.get_mut("0").unwrap().1 = Instant::now() - lifetime;
+        cache.insert("new", &tenant, lifetime);
+        assert!(!cache.entries.contains_key("0"));
+        assert!(cache.entries.contains_key("new"));
+        assert_eq!(cache.entries.len(), REMEMBERED);
+
+        cache.insert("next", &tenant, lifetime);
+        assert!(cache.entries.contains_key("next"));
+        assert!(cache.entries.len() <= REMEMBERED);
+    }
 
     #[test]
     fn routing_changes_only_the_connection_username() {

@@ -5,14 +5,20 @@
 //! and keep the record of each tenant's setup in a table made by a central migration that holds
 //! only [`table!`]:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
 //! // database/migrations/2026_12_18_000000_create_tenant_provisions_table.rs
 //! tenancy::provisioning::table!();
+//! # fn main() {}
 //! ```
 //!
 //! The recipe says what a new tenant needs once its database is built and migrated:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
+//! # async fn seed_defaults() -> laravel::Result<()> { Ok(()) }
+//! # async fn create_owner() -> laravel::Result<()> { Ok(()) }
+//! # async fn send_welcome_mail(_: &str, _: &str) -> laravel::Result<()> { Ok(()) }
 //! use tenancy::provisioning::{Provision, Provisioned, Setup};
 //!
 //! pub struct Onboard;
@@ -31,13 +37,16 @@
 //!         send_welcome_mail(provisioned.tenant_key(), provisioned.id()).await
 //!     }
 //! }
+//! # fn main() {}
 //! ```
 //!
 //! Then provision each new tenant, centrally, ideally in the transaction that creates it:
 //!
-//! ```ignore
+//! ```no_run
+//! # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+//! # impl Tenantable for Tenant {}
+//! # async fn example() -> laravel::Result<()> {
 //! use laravel::db;
-//! use laravel::model::create;
 //! use tenancy::prelude::*;
 //!
 //! let provisioning = tenancy::central(async {
@@ -49,6 +58,9 @@
 //!     .await
 //! })
 //! .await?;
+//! # Ok(())
+//! # }
+//! # fn main() {}
 //! ```
 //!
 //! Until its provisioning is done, the tenant answers `404`, and work that would run as it is
@@ -147,7 +159,12 @@ pub async fn __create_table(tx: &mut Transaction<'_>) -> Result<()> {
 /// what happens once it's ready. Register it with
 /// [`provision_with`](crate::TenancyServiceProvider::provision_with).
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use tenancy::provisioning::{Provision, Provisioned, Setup};
+/// # async fn seed_defaults() -> laravel::Result<()> { Ok(()) }
+/// # async fn create_owner() -> laravel::Result<()> { Ok(()) }
+/// # async fn send_welcome_mail(_: &str, _: &str) -> laravel::Result<()> { Ok(()) }
 /// pub struct Onboard;
 ///
 /// impl Provision for Onboard {
@@ -159,6 +176,7 @@ pub async fn __create_table(tx: &mut Transaction<'_>) -> Result<()> {
 ///         Ok(())
 ///     }
 /// }
+/// # fn main() {}
 /// ```
 pub trait Provision: Send + Sync + 'static {
     /// The recipe's name, recorded with each tenant it provisions. A provisioning recorded under
@@ -1784,10 +1802,19 @@ impl<'a> Setup<'a> {
     /// kept, so a provisioning that's retried doesn't run it again. It returns Laravel's
     /// [`Step`], so chain `.tries`, `.backoff` and `.timeout` as on any workflow step:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # use tenancy::provisioning::{Provision, Provisioned, Setup};
+    /// # async fn seed_defaults() -> laravel::Result<()> { Ok(()) }
+    /// # async fn create_owner() -> laravel::Result<()> { Ok(()) }
+    /// # async fn send_welcome_mail(_: &str, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// # async fn example(setup: &Setup<'_>) -> laravel::Result<()> {
     /// setup.step("administrator", || async { create_owner().await })
     ///     .tries(5)
     ///     .await?;
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Before `work` runs, the package checks that the tenant is still the one being set up, at

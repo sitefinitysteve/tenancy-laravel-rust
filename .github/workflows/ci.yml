@@ -49,6 +49,21 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo clippy --all-targets --features redis -- -D warnings
 
+  proofs:
+    name: Check tenant isolation proofs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the pinned Lean release
+        run: |
+          version=$(cut -d: -f2 proofs/lean-toolchain)
+          file="lean-${version#v}-linux.tar.zst"
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/$version/$file" -o "$RUNNER_TEMP/$file"
+          echo "dd354d8f12414de3ca9c53290c70c38f4272bd6d6c9b659da24fd3438873bea1  $RUNNER_TEMP/$file" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/${file%.tar.zst}/bin" >> "$GITHUB_PATH"
+      - run: scripts/test-proofs
+
   sqlite:
     name: Tests (SQLite, Laravel Rust ${{ matrix.laravel }})
     runs-on: ubuntu-latest

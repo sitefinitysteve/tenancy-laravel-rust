@@ -10,8 +10,13 @@ use crate::tenant::Entry;
 /// Add a PostgreSQL isolation column to the central tenants table. Existing tenants and new
 /// tenants created without an explicit choice get `default`. Once inserted, the mode can't change.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::db::Transaction;
+/// # async fn example(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 /// tenancy::add_isolation_column(tx, "tenants", "isolation", tenancy::Isolation::Schema).await
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors

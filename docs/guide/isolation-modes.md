@@ -12,6 +12,8 @@ Choose an isolation mode for the application with `TENANCY_ISOLATION`. On Postgr
 TENANCY_ISOLATION=rows
 ```
 
+See [platform support](/guide/platforms) for a feature matrix by database and [Laravel Cloud deployment checks](/guide/platforms#laravel-cloud).
+
 ## Mixing schemas and databases
 
 On PostgreSQL you can give most tenants a schema in the central database and give an enterprise tenant a database of its own. Both use the same model, routes, jobs, tenant migrations and connection budget. The choice lives on your central tenant row. Reading that row already tells the package where to connect.

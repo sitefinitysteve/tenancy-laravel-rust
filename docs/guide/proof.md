@@ -4,6 +4,18 @@
 
 Every test here runs in CI on every push and once a day: on SQLite, PostgreSQL (a database per tenant, a schema per tenant, and shared tables with row-level security), and MySQL, against both the oldest and the newest Laravel Rust release the package supports. A test that names a backend in its section runs only there.
 
+## What Lean proves
+
+[Lean checks isolation rules](/guide/isolation#isolation-proofs) for every input to the models. The [proof guide](https://github.com/sitefinitysteve/tenancy-laravel-rust/tree/main/proofs) lists the assumptions and theorems. CI also compares examples from those models with the package and database.
+
+- [`queue_and_cache_ownership_match_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) tries every combination of a missing field, a non-text field and two different tenants' keys and IDs. A refused job must never reach its handler.
+- [`tenant_names_match_the_lean_model_across_key_reuse`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/text_keys.rs) reuses one tenant key with different text IDs. It compares cache keys, Redis keys, file paths, broadcast channels and workflow tokens.
+- [`lookup_invalidation_matches_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs) checks which cached names remain after one tenant is forgotten.
+- [`public_address_changes_and_retirements_match_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/tenant_services.rs) applies ten claims by two tenants. After each attempt it requests all four addresses, including retired names and names that were never assigned.
+- [`row_visibility_and_reassignment_match_the_lean_model`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs) checks two tenants and central work against live PostgreSQL row policies.
+
+Unit tests compare [cache names and prefixes](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/src/cache/store.rs) and [post-wait destination checks](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/src/tenant.rs) with Lean. Passing the examples doesn't prove that Rust and Lean agree for every input.
+
 ## How a test catches a leak
 
 A test that only checks the happy path can pass while tenants leak. These tests are built so a leak fails them.
@@ -241,6 +253,8 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 
 ## Requests find the right tenant, and only it
 
+An expired lookup must stop answering for a deleted tenant even if no other request has triggered cleanup. [`expired_lookups_stop_answering_even_without_another_insertion`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs) checks both a tenant subdomain and a custom domain.
+
 - [`a_request_runs_as_the_tenant_its_subdomain_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_subdomain_that_isnt_a_tenant_reaches_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_tenants_domain_cant_be_asked_for_another_tenants_path`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -273,6 +287,8 @@ These run on PostgreSQL with `TENANCY_TEST_ROWS_SERVER`, as an ordinary role.
 - [`a_sign_in_event_names_the_user_as_the_user_model_does`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 
 ## Cache, files, channels, search, and throttles
+
+[`large_batch_reads_keep_each_owners_values_in_order`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) checks exact values and different misses across batch boundaries for two tenants and central work. On Redis, [`an_error_in_a_later_redis_batch_fails_the_whole_read`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/cache.rs) checks that a later error cannot return a partial result.
 
 - [`workers_read_signals_outside_jobs`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)
 - [`losing_signals_drains_running_jobs_and_stops_reservations`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/worker/controls.rs)

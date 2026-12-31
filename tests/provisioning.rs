@@ -1555,9 +1555,8 @@ impl Shared {
             std::process::Command::new(std::env::current_exe().expect("the test binary"));
         command
             .args([
-                "a_provisioning_worker_process",
+                "a_crash_after_a_hand_out_commits_cannot_lose_its_ready_event",
                 "--exact",
-                "--ignored",
                 "--nocapture",
             ])
             .env(SHARED, self.encode())
@@ -1581,12 +1580,8 @@ async fn wait_out_a_dead_workers_lease() {
     tokio::time::sleep(std::time::Duration::from_secs(62)).await;
 }
 
-#[laravel::test]
-#[ignore = "a worker process that the crash tests start"]
 async fn a_provisioning_worker_process() -> laravel::Result<()> {
-    let Ok(shared) = std::env::var(SHARED) else {
-        return Ok(());
-    };
+    let shared = std::env::var(SHARED)?;
     let mode = std::env::var(MODE).unwrap_or_default();
     let shared = Shared::decode(&shared);
     let app = if mode.starts_with("pool-") {
@@ -1718,6 +1713,10 @@ async fn the_pool_tenant() -> laravel::Result<Tenant> {
 
 #[laravel::test]
 async fn a_crash_after_a_hand_out_commits_cannot_lose_its_ready_event() -> laravel::Result<()> {
+    // The child runs only the worker half against the parent's disposable installation.
+    if std::env::var_os(SHARED).is_some() {
+        return a_provisioning_worker_process().await;
+    }
     let shared = Shared::new();
     let app = shared.pool_app();
     app.scope(async || {
@@ -7567,5 +7566,27 @@ async fn ordinary_admission_reads_the_tenant_and_provisioning_together(
             .iter()
             .all(|query| query.contains("tenant_provisions") && query.contains("tenants"))
     );
+    Ok(())
+}
+
+#[laravel::test(app = app)]
+async fn an_open_sweep_does_not_open_an_unprovisioned_tenants_database(
+    app: Application,
+) -> laravel::Result<()> {
+    use tenancy::console::{Outcome, Tenants};
+    app.command("migrate --force").await.assert_successful();
+    sign_up("notready").await?;
+    let report = Tenants::default()
+        .only_open()
+        .for_each(
+            |_: &Tenant| true,
+            |_| async { Err(laravel::Error::msg("the callback ran before provisioning")) },
+        )
+        .await?;
+    assert!(
+        matches!(&report.outcomes[..],[Outcome::Skipped(key)] if key=="notready"),
+        "{report:?}"
+    );
+    assert!(places_named("notready").await?.is_empty());
     Ok(())
 }

@@ -190,13 +190,14 @@ https://github.com/laravel/framework/blob/13.x/src/Illuminate/Cache/RateLimiter.
 
 ### 19. A cache store for queue workers
 
-<!-- tier: blocker · status: not_planned -->
+<!-- tier: blocker · status: planned -->
 
 Laravel Rust 0.7.0 uses the application's default cache for worker signals, error counts, unique locks and debounce markers. A tenant's store needs a tenant. An idle worker has none. A shared default would also share password resets, login throttles and two-factor throttles.
 
-Laravel closed rust-framework#1430 as **not planned** on 23 December 2026. Our optional community component provides `app.queue().use_cache("redis")` for Laravel Rust 0.7.0. Run `scripts/test-worker` to reproduce the problem and check the implementation in `compat/`. Keep the acceptance tests in `proposals/queue-cache.md` for any future Laravel solution.
+Laravel merged rust-framework#1679 after 0.7.0. Our optional community component provides `app.queue().use_cache("redis")` for Laravel Rust 0.7.0. Run `scripts/test-worker` to reproduce the problem and check the implementation in `compat/`. Check the first release with the selector against the acceptance tests in `proposals/queue-cache.md`.
 
 https://github.com/laravel/rust-framework/issues/1430
+https://github.com/laravel/rust-framework/pull/1679
 
 ---
 

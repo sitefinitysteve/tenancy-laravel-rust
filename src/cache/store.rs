@@ -19,10 +19,16 @@ use crate::scope::{self, Owner};
 ///
 /// Wrap a store of your own to do the same:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::cache::MemoryStore as ReportsStore;
+/// # async fn example(app: &mut laravel::container::Registrar) -> laravel::Result<()> {
 /// app.cache().extend("tenant-reports", |_app, _definition| async {
 ///     Ok(tenancy::cache::TenantStore::new(ReportsStore::default()))
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Whose entry an operation reads is asked again on every operation: a tenant's, while the work
@@ -323,4 +329,56 @@ pub(crate) fn head(prefix: &str, store: &str) -> String {
 /// `text` with `%` and `:` escaped, so a prefix or store name can't run into the owner after it.
 fn escape(text: &str) -> String {
     text.replace('%', "%25").replace(':', "%3A")
+}
+
+#[test]
+fn cache_names_match_the_lean_model() {
+    use laravel::cache::MemoryStore;
+
+    let wrapped = TenantStore::new(MemoryStore::default());
+    let packaged = TenantStore::packaged(MemoryStore::default(), "app:", "tenant-memory");
+    for line in include_str!("../../proofs/cache-names.tsv").lines() {
+        let [key, id, kind, logical, expected] =
+            line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        let owner = if key.is_empty() {
+            Owner::Central
+        } else {
+            assert!(crate::tenancy::is_key(key) && scope::nameable(id));
+            Owner::Tenant {
+                key: key.to_owned(),
+                id: scope::name_id(id),
+            }
+        };
+        let kind = match kind {
+            "value" => Kind::Value,
+            "lock" => Kind::Lock,
+            _ => panic!("unknown cache namespace"),
+        };
+        assert_eq!(wrapped.name(&owner, kind, logical).unwrap(), expected);
+        assert_eq!(
+            packaged
+                .name(&owner, kind, &format!("app:{logical}"))
+                .unwrap(),
+            format!("app%3A:tenant-memory:{expected}")
+        );
+    }
+
+    // These delimiters are exactly the assumptions made by CacheNames.Valid.
+    for byte in 0..=u8::MAX {
+        let text = char::from(byte).to_string();
+        if crate::tenancy::is_key(&text) {
+            assert_ne!(byte, b':');
+        }
+        if scope::nameable(&text) {
+            assert!(!matches!(byte, b':' | b'='));
+        }
+    }
+}
+
+#[test]
+fn store_prefixes_match_the_lean_model() {
+    for line in include_str!("../../proofs/stores.tsv").lines() {
+        let [prefix, store, expected] = line.split('\t').collect::<Vec<_>>().try_into().unwrap();
+        assert_eq!(head(prefix, store), expected);
+    }
 }

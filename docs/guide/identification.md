@@ -112,6 +112,8 @@ TENANCY_LOOKUP_CACHE=30
 
 Each server process caches the tenants it sees, so changes to a tenant (such as putting it [down for maintenance](/guide/tenants#maintenance-mode), renaming it, or deleting it) can take up to that many seconds to reach every process. Queued jobs always load their tenant fresh from the database. (`TENANCY_CACHE_SECONDS`, its name before 0.11, is still read as a fallback.)
 
+The cache holds up to 10,000 names per process. Each read checks expiry. An insertion sweeps expired entries when a cache lifetime has elapsed since the last sweep or when the cache is full. If every entry is still fresh at capacity, the process clears the cache. An expired entry may stay in memory until cleanup, but a request can't use it.
+
 With provisioning enabled, a cached lookup still goes through [admission](/guide/provisioning). The writer reads the current tenant and its provisioning together on an ordinary request. Identification and checks after a wait can still issue separate queries.
 
 ## Custom error pages
@@ -168,6 +170,28 @@ route.middleware(RequireTenant).group(|route| {
 ```
 
 `RequireTenant` returns `404` in the central context, and `RequireCentral` returns `404` on a tenant's domain. Routes with neither middleware are accessible in both, which is useful for shared pages like a login form; take `Option<Current<Tenant>>` in their handlers to tell whether a request came from a tenant or a central domain.
+
+## Editable public slugs
+
+Give a tenant a public address that can change without renaming its internal key. Add a central migration containing `tenancy::slugs::table!();` and run it before deploying the provider change.
+
+```rust
+TenancyServiceProvider::<Tenant>::new()
+    .migrations(tenant_migrations())
+    .public_slugs("sites")
+```
+
+Configure DNS, TLS and the hosts your application accepts for `*.sites.example.com` under your chosen [subdomain roots](#choosing-tenant-subdomains). Reserve this namespace for these addresses. Use a lowercase DNS label of up to 48 characters. Slugs accept letters, digits and interior hyphens. Reserved names are refused.
+
+```rust
+// From a central route or command, after authorizing the change.
+tenant.set_public_slug("north").await?;
+let link = tenant.public_url("/orders").await?;
+```
+
+With `example.com` as the first root this builds a link to `north.sites.example.com/orders`. Assigning another slug retires `north` permanently. A competing claim fails and leaves the old address in place. Keep the registry, including retired rows, through backups and restores. Never reuse a primary key.
+
+Public addresses resolve on the central writer even when tenant lookup caching is on. The request checks the address again after waiting for a pool. Requests already admitted keep their original scope. The original key-based host, custom domains and `tenant.url()` still work. Paths, API headers, queue identities and file names keep the internal key. Changing a slug doesn't revoke those routes. Authorize users separately, and keep cookies host-only or [scope sessions](#sessions).
 
 ## A domain of the tenant's own
 

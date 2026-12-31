@@ -5,7 +5,7 @@ With strict mode on, a worker has no tenant while it waits. Stock Laravel Rust 0
 Tenancy 0.27 offers an optional queue component for Laravel Rust 0.7.0 (use tag `v0.27.0`; use `v0.26.0` for Laravel Rust 0.6.0). Tag `v0.23.0` remains the component for Laravel Rust 0.5.0. The [ordinary installation](/guide/installation) still uses stock Laravel Rust 0.7.x.
 
 ::: info Community maintained
-Laravel closed [rust-framework#1430](https://github.com/laravel/rust-framework/issues/1430) as **not planned** on 23 December 2026. We maintain `app.queue().use_cache("redis")` in this component. If you already use the 0.26.0 patch on Laravel Rust 0.6.0, move the patch tag to `v0.27.0` when upgrading to Laravel Rust 0.7.0; no configuration change is needed.
+Laravel merged `app.queue().use_cache("redis")` in [rust-framework#1679](https://github.com/laravel/rust-framework/pull/1679) after 0.7.0. On 0.7.0 you still need the community component to use it. If you already use the 0.26.0 patch on Laravel Rust 0.6.0, move the patch tag to `v0.27.0` when upgrading to Laravel Rust 0.7.0; no configuration change is needed.
 :::
 
 ## Install
@@ -14,7 +14,7 @@ Keep your existing Laravel features and pin `laravel-rust` to `=0.7.0` while you
 
 ```toml
 [dependencies]
-tenancy = { package = "tenancy-laravel-rust", version = "0.27", features = ["redis"] }
+tenancy = { package = "tenancy-laravel-rust", version = "0.29", features = ["redis"] }
 ```
 
 Add the following to the **workspace root** Cargo.toml. In a single-package app this is the same file. Merge the line into an existing patch table if you have one. Cargo ignores patches declared by dependencies.
@@ -128,4 +128,4 @@ Repeat the drain and stop procedure. Remove the workspace patch and the queue ca
 
 Keep your existing pins and check [the maintenance notes](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/compat/README.md) and release notes before updating Laravel.
 
-If Laravel adds equivalent support, we'll document the migration after verifying it against the worker tests. Follow those instructions to remove the patch and update the Laravel pin. Repeat the same checks before resuming work.
+We’ll document the migration once a Laravel release includes the selector and passes the worker tests. Follow those instructions to remove the patch and update the Laravel pin. Repeat the same checks before resuming work.

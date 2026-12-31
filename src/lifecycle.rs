@@ -8,9 +8,11 @@
 //!
 //! Applications that use provisioning, pending tenants or closing add one central migration:
 //!
-//! ```ignore
+//! ```no_run
+//! # use laravel::prelude::*;
 //! // database/migrations/2026_12_19_000000_create_tenant_lifecycle_tables.rs
 //! tenancy::lifecycle::tables!();
+//! # fn main() {}
 //! ```
 
 use std::sync::PoisonError;
@@ -110,9 +112,11 @@ macro_rules! __lifecycle_tables {
 /// in. Applications that use provisioning, pending tenants or closing need it: tenants can't be
 /// entered until it has run.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
 /// // database/migrations/2026_12_19_000000_create_tenant_lifecycle_tables.rs
 /// tenancy::lifecycle::tables!();
+/// # fn main() {}
 /// ```
 #[doc(inline)]
 pub use crate::__lifecycle_tables as tables;

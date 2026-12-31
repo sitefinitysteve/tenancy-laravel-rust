@@ -15,7 +15,11 @@ use crate::tenant::{TenantOperations as _, Tenantable};
 /// Every tenant shares your Reverb server, so two tenants that broadcast on `orders` would hear
 /// each other. Name the tenant in the channel:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[derive(laravel::event::Event)]
+/// # #[event(broadcast)]
+/// # pub struct OrderShipped;
 /// use laravel::broadcast::{Broadcast, Channel};
 ///
 /// impl Broadcast for OrderShipped {
@@ -23,6 +27,7 @@ use crate::tenant::{TenantOperations as _, Tenantable};
 ///         Ok(vec![Channel::private(tenancy::broadcast::channel("orders"))?])
 ///     }
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// Inside the `acme` tenant whose primary key is `7`, the channel is `acme@7.orders`. The primary
@@ -74,7 +79,11 @@ fn segment(key: &str, id: &str) -> String {
 /// key and primary key, so a user on `acme.example.com` can't join `globex@8.orders`, nor one
 /// left over from a deleted tenant that had the key `acme`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # fn routes(routing: &mut laravel::routing::Routing) {
 /// use tenancy::broadcast::TenantChannel;
 ///
 /// routing.channels(|channel| {
@@ -82,6 +91,8 @@ fn segment(key: &str, id: &str) -> String {
 ///         true   // and check the user, as for any private channel
 ///     });
 /// });
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// A subscription from a central domain is refused too, since it has no tenant. A pattern

@@ -1,5 +1,24 @@
 # Files and URLs
 
+## Scoped disks
+
+Open a configured Laravel disk inside the tenant's request or job. Use relative paths. The disk keeps the same directory as `tenancy::storage::path`.
+
+```rust
+let files = tenancy::storage::disk("local")?;
+files.put("offers/today.txt", "Two for one").await?;
+files.copy("offers/today.txt", "archive/offer.txt").await?;
+let offers = files.files("offers").await?;
+let body = files.get("offers/today.txt").await?;
+files.delete("offers/today.txt").await?;
+```
+
+`files("")` lists the root. Listings contain tenant-relative names. You can also use `exists`, `write_stream`, `url` and `temporary_url`. The underlying Laravel disk must support the operation. A public URL is public, and anyone with a temporary URL can use it until it expires. Use an authorized download route for private files that need revocation.
+
+Every poll checks the original scope. Opening a disk centrally, carrying it into another tenant, or resuming a suspended operation outside its scope fails. Dropping the future stops polling it. A storage provider may have already accepted an upload. Use a new handle for each piece of work.
+
+Keep the storage root trusted. Don't create links between tenant directories, point other disks into them, or accept untrusted disk names. The wrapper rejects absolute paths, dot segments, backslashes and control characters. It doesn't intercept raw Laravel storage calls.
+
 ## Files
 
 All tenants share your application's storage disks. If two tenants both save `logo.png`, one overwrites the other. Give each tenant its own folder with `tenancy::storage::path`:

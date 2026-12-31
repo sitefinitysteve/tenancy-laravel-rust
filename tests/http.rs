@@ -812,6 +812,39 @@ async fn a_requests_tenant_can_be_remembered_for_a_while() -> laravel::Result<()
 }
 
 #[laravel::test]
+async fn expired_lookups_stop_answering_even_without_another_insertion() -> laravel::Result<()> {
+    let app = common::configure_with([("TENANCY_LOOKUP_CACHE", "1")]);
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = tenant("acme").await?;
+        app.get("/whoami")
+            .for_tenant(&acme)
+            .await
+            .assert_ok()
+            .assert_see("acme");
+        app.get("/whoami")
+            .header("host", "acme.test")
+            .await
+            .assert_ok()
+            .assert_see("acme");
+
+        // A change in another process wouldn't invalidate this process's cached entries.
+        Tenant::query().delete().await?;
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        app.get("/whoami")
+            .for_tenant(&acme)
+            .await
+            .assert_not_found();
+        app.get("/whoami")
+            .header("host", "acme.test")
+            .await
+            .assert_not_found();
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
 async fn a_throttle_counts_each_tenants_requests_apart() -> laravel::Result<()> {
     // The store every tenant shares, where a count under a user's ID alone would be shared too.
     let app = common::configure_with([("CACHE_STORE", "memory")]);
@@ -1473,5 +1506,44 @@ async fn only_the_initiating_tenant_browser_can_claim_a_central_result_once(
         .await;
     response.assert_ok();
     assert_eq!(response.text(), "");
+    Ok(())
+}
+
+#[laravel::test]
+async fn lookup_invalidation_matches_the_lean_model() -> laravel::Result<()> {
+    for line in include_str!("../proofs/lookup.txt").lines() {
+        let [ttl, first, second] = line
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .try_into()
+            .unwrap();
+        let app = common::configure_with([("TENANCY_LOOKUP_CACHE", ttl)]);
+        app.scope(async || {
+            app.command("migrate --force").await.assert_successful();
+            let acme = tenant("acme").await?;
+            let globex = tenant("globex").await?;
+            for t in [&acme, &globex] {
+                app.get("/whoami")
+                    .for_tenant(t)
+                    .await
+                    .assert_ok()
+                    .assert_see(&t.slug);
+            }
+            // Only acme is invalidated in this process. Remove both catalog rows
+            // directly so that another lookup cannot silently refill the cache.
+            acme.drop_database().await?;
+            Tenant::query().delete().await?;
+            for (t, cached) in [(&acme, first), (&globex, second)] {
+                let response = app.get("/projects").for_tenant(t).await;
+                if cached.parse::<bool>().unwrap() {
+                    response.assert_ok();
+                } else {
+                    response.assert_not_found();
+                }
+            }
+            Ok::<_, laravel::Error>(())
+        })
+        .await?;
+    }
     Ok(())
 }

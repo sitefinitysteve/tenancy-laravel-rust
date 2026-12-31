@@ -17,6 +17,7 @@ pub mod http;
 mod identity;
 pub mod impersonation;
 pub mod lifecycle;
+pub mod mail;
 mod mixed;
 mod provider;
 pub mod provisioning;
@@ -26,6 +27,7 @@ pub mod rows;
 mod run;
 mod scope;
 pub mod settings;
+pub mod slugs;
 mod sqlite_guard;
 pub mod storage;
 pub mod sync;
@@ -50,13 +52,20 @@ pub use self::tenant::{
 
 /// The traits and types a handler or a route file uses most, in one import:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # type Settings = String;
 /// use tenancy::prelude::*;
 ///
 /// pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 ///     let count = tenant.run(async { Project::query().count().await }).await?;
-///     // ...
+///     Ok(Json("configured".to_owned()))
 /// }
+/// # fn main() {}
 /// ```
 pub mod prelude {
     pub use crate::TenantOperations as _;

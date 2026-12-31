@@ -1,0 +1,15 @@
+app	tenant-memory	app:tenant-memory:
+app	tenant:memory	app:tenant%3Amemory:
+app	tenant%3Amemory	app:tenant%253Amemory:
+app:	tenant-memory	app%3A:tenant-memory:
+app:	tenant:memory	app%3A:tenant%3Amemory:
+app:	tenant%3Amemory	app%3A:tenant%253Amemory:
+app%3A	tenant-memory	app%253A:tenant-memory:
+app%3A	tenant:memory	app%253A:tenant%3Amemory:
+app%3A	tenant%3Amemory	app%253A:tenant%253Amemory:
+app:tenant	tenant-memory	app%3Atenant:tenant-memory:
+app:tenant	tenant:memory	app%3Atenant:tenant%3Amemory:
+app:tenant	tenant%3Amemory	app%3Atenant:tenant%253Amemory:
+%:%%	tenant-memory	%25%3A%25%25:tenant-memory:
+%:%%	tenant:memory	%25%3A%25%25:tenant%3Amemory:
+%:%%	tenant%3Amemory	%25%3A%25%25:tenant%253Amemory:

@@ -1,0 +1,16 @@
+0 0 central deny central acme
+0 1 deny deny deny deny
+0 2 deny deny deny deny
+0 3 deny deny deny deny
+1 0 deny deny deny deny
+1 1 deny deny deny deny
+1 2 deny deny deny deny
+1 3 deny deny deny deny
+2 0 deny deny deny deny
+2 1 deny deny deny deny
+2 2 acme acme deny acme
+2 3 deny deny deny deny
+3 0 deny deny deny deny
+3 1 deny deny deny deny
+3 2 deny deny deny deny
+3 3 globex globex deny deny

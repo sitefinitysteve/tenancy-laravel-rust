@@ -140,10 +140,16 @@ pub(crate) fn persistent_prefix(prefix: &str, store: &str) -> laravel::Result<()
 /// A cache store that every tenant shares, such as Redis, holds one value for each key, so two
 /// tenants that cache `"report"` would share it. Name the tenant in the key:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # type Report = String;
+/// # async fn example() -> laravel::Result<()> {
 /// use laravel::cache;
 ///
 /// let report: Option<Report> = cache::get(&tenancy::cache::key("report")).await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// Inside the `acme` tenant whose primary key is `7`, the key is `tenant:acme:7:report`. The

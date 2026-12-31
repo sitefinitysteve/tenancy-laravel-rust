@@ -23,10 +23,16 @@ use crate::tenant::{TenantOperations as _, Tenantable};
 /// two tenants all get this same error, so a response never says which it was. Render your own
 /// page for it in `with_errors`:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::{view,view::data};
+/// # async fn example(errors: &mut laravel::errors::Errors) -> laravel::Result<()> {
 /// errors.render(|_: &tenancy::http::TenantNotFound, _request, status| {
 ///     Some((status, view("errors/no-workspace", data! {})).into_response())
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error, laravel::errors::Status)]
 #[error("Not Found")]
@@ -42,13 +48,20 @@ pub struct TenantDownForMaintenance;
 
 /// The request's tenant, as a handler argument.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # type Settings = String;
 /// use tenancy::http::Current;
 ///
 /// pub async fn show(tenant: Current<Tenant>) -> laravel::Result<Json<Settings>> {
 ///     tracing::info!(tenant = %tenant.slug, "Showing settings");
-///     // ...
+///     Ok(Json("configured".to_owned()))
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// A request that belongs to no tenant gets a `404`, so a handler that takes this needs no
@@ -162,6 +175,7 @@ impl Middleware for IdentifyTenant {
         let vary = vary.join(", ");
 
         let responded = async {
+            let mut public_slug = crate::slugs::from_host(&tenancy, &host);
             let tenant = match self.by {
                 // On a tenant's own host, the host has already named the tenant.
                 By::Header if !central => None,
@@ -189,12 +203,15 @@ impl Middleware for IdentifyTenant {
                         return Err(laravel::abort(403));
                     }
 
+                    public_slug = origin
+                        .as_deref()
+                        .and_then(|host| crate::slugs::from_host(&tenancy, host));
                     match (named, origin) {
                         // When both name a tenant, they must name the same one. A page on one
                         // tenant's domain doesn't get to act for another by setting a header.
                         (Some(key), Some(origin)) => {
                             let tenant = tenancy.find_or_404(key).await?;
-                            if tenancy.find_by_host(&origin).await?.key != tenant.key {
+                            if !tenancy.find_by_host(&origin).await?.same_target(&tenant) {
                                 return Err(laravel::Error::from(TenantNotFound));
                             }
 
@@ -210,7 +227,19 @@ impl Middleware for IdentifyTenant {
             };
 
             match tenant {
-                Some(tenant) => scope::bind(tenancy.bound(&tenant).await?, next, request).await,
+                Some(tenant) => {
+                    let bound = tenancy.bound(&tenant).await?;
+                    if let Some(slug) = public_slug {
+                        // A claim can be retired or the tenant moved while waiting for a pool.
+                        let latest = crate::slugs::resolve(&tenancy, &slug).await?;
+                        if !latest.same_target(&tenant) {
+                            return Err(TenantNotFound.into());
+                        }
+                        scope::central_read(crate::provisioning::admit(&tenancy, &latest))
+                            .await??;
+                    }
+                    scope::bind(bound, next, request).await
+                }
                 // With `TENANCY_STRICT`, nothing is central unless it's put there, and a request
                 // to a central domain is.
                 // An `api` request on a central domain that names no tenant runs centrally, so a
@@ -563,12 +592,18 @@ fn origin_host(origin: &str) -> laravel::Result<Option<String>> {
 /// Unlike [`IdentifyTenant`], this one is yours to add, to the routes that carry the tenant in
 /// their path:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # mod projects { pub async fn index() -> String { String::new() } }
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// use tenancy::http::IdentifyTenantByPath;
 ///
 /// route.prefix("/{tenant}").middleware(IdentifyTenantByPath).group(|route| {
 ///     route.get("/projects", projects::index);
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// A path that names no tenant gets a `404`. Every tenant shares your central domain this way, so
@@ -592,12 +627,18 @@ impl Middleware for IdentifyTenantByPath {
 
 /// Lets a request through only when it belongs to a tenant, and answers `404` otherwise.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # mod projects { pub async fn index() -> String { String::new() } }
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// use tenancy::http::RequireTenant;
 ///
 /// route.middleware(RequireTenant).group(|route| {
 ///     route.get("/projects", projects::index);
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct RequireTenant;
@@ -614,12 +655,18 @@ impl Middleware for RequireTenant {
 
 /// Lets a request through only in the central context, and answers `404` on a tenant's domain.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # mod pricing { pub async fn show() -> String { String::new() } }
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// use tenancy::http::RequireCentral;
 ///
 /// route.middleware(RequireCentral).group(|route| {
 ///     route.get("/pricing", pricing::show);
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct RequireCentral;
@@ -859,12 +906,17 @@ impl Middleware for ReadSessionsCentrally {
 /// the middleware that identifies the tenant, and a session that began under another tenant's path
 /// is replaced with a new, empty one:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// use tenancy::http::{IdentifyTenantByPath, ScopeSessions};
 ///
 /// route.prefix("/{tenant}").middleware((IdentifyTenantByPath, ScopeSessions)).group(|route| {
 ///     // ...
 /// });
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 #[derive(Debug, Clone, Copy)]
 pub struct ScopeSessions;
@@ -892,10 +944,16 @@ impl Middleware for ScopeSessions {
 /// On a cache every tenant shares, the user with ID `1` at one tenant and the user with ID `1` at
 /// another would share a count. This one counts each tenant's apart, and is otherwise the same:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # mod messages { pub async fn store() -> String { String::new() } }
+/// # async fn example(route: &mut Router) -> laravel::Result<()> {
 /// use tenancy::http::Throttle;
 ///
 /// route.post("/messages", messages::store).middleware(Throttle::per_minute(60));
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// In the central context it counts as Laravel's does.

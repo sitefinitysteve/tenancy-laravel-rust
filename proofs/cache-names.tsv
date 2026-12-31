@@ -1,0 +1,10 @@
+		value	central:tenant:acme:7	central:value:central:tenant:acme:7
+		lock	central:tenant:acme:7	central:lock:central:tenant:acme:7
+acme	AbC	value	central:tenant:acme:7	tenant:acme:=ab=c:value:central:tenant:acme:7
+acme	AbC	lock	central:tenant:acme:7	tenant:acme:=ab=c:lock:central:tenant:acme:7
+acme	abc	value	central:tenant:acme:7	tenant:acme:abc:value:central:tenant:acme:7
+acme	abc	lock	central:tenant:acme:7	tenant:acme:abc:lock:central:tenant:acme:7
+other	AbC	value	central:tenant:acme:7	tenant:other:=ab=c:value:central:tenant:acme:7
+other	AbC	lock	central:tenant:acme:7	tenant:other:=ab=c:lock:central:tenant:acme:7
+a-b_9	ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_	value	central:tenant:acme:7	tenant:a-b_9:=a=b=c=d=e=f=g=h=i=j=k=l=m=n=o=p=q=r=s=t=u=v=w=x=y=zabcdefghijklmnopqrstuvwxyz0123456789-_:value:central:tenant:acme:7
+a-b_9	ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_	lock	central:tenant:acme:7	tenant:a-b_9:=a=b=c=d=e=f=g=h=i=j=k=l=m=n=o=p=q=r=s=t=u=v=w=x=y=zabcdefghijklmnopqrstuvwxyz0123456789-_:lock:central:tenant:acme:7

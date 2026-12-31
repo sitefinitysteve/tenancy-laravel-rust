@@ -16,7 +16,12 @@ use crate::tenant::Entry;
 /// what puts the job back on the tenant's database when a worker picks it up, so add it to every
 /// job that touches tenant data:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # #[derive(laravel::queue::Queueable)]
+/// # pub struct ExportProjects;
 /// use laravel::queue::job;
 /// use tenancy::queue::TenantAware;
 ///
@@ -28,9 +33,10 @@ use crate::tenant::Entry;
 ///
 ///     async fn handle(self) -> laravel::Result<()> {
 ///         let projects = Project::query().get().await?;
-///         // ...
+///         Ok(())
 ///     }
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// The tenant is looked up again on every attempt, so a job for a tenant that has since been
@@ -48,23 +54,39 @@ pub struct TenantAware;
 /// Laravel calls a job's `failed` hook without the job's middleware, so the hook starts in the
 /// central context. Wrap what it does for the tenant:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # type Export = Project;
+/// # impl Project { async fn mark_failed(self) -> laravel::Result<()> {Ok(())} }
+/// # struct ExportJob { export_id: i64 }
+/// # impl ExportJob {
 /// async fn failed(self, error: &laravel::Error) -> laravel::Result<()> {
 ///     tenancy::queue::as_tenant(async {
 ///         Export::find_or_fail(self.export_id).await?.mark_failed().await
 ///     })
 ///     .await
 /// }
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// A workflow's steps start in the central context too, since a workflow takes no middleware.
 /// Wrap each step's work:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # #[laravel::model::model]
+/// # pub struct Project { pub id: i64, pub name: String }
+/// # async fn example(run: &laravel::workflow::Run) -> laravel::Result<()> {
 /// run.step("count projects", tenancy::queue::as_tenant(async {
 ///     Project::query().count().await
 /// }))
 /// .await?;
+/// # Ok(())
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors
@@ -204,7 +226,14 @@ impl TenantAware {
     /// Runs the job as the tenant that dispatched it, like [`TenantAware`], but puts it back on
     /// its queue while that tenant is down for maintenance, to try again a minute later:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # #[laravel::model::model]
+    /// # pub struct Project { pub id: i64, pub name: String }
+    /// # use laravel::queue::job;
+    /// # use tenancy::queue::TenantAware;
+    /// # #[derive(laravel::queue::Queueable)]
+    /// # pub struct IndexProjects;
     /// #[job(retry_for = 1.hours())]
     /// impl IndexProjects {
     ///     fn middleware(&self) -> impl laravel::queue::IntoMiddleware {
@@ -212,9 +241,10 @@ impl TenantAware {
     ///     }
     ///
     ///     async fn handle(self) -> laravel::Result<()> {
-    ///         // ...
+    ///         Ok(())
     ///     }
     /// }
+    /// # fn main() {}
     /// ```
     ///
     /// Each wait is an attempt, so give the job tries or `retry_for` to outlast your longest

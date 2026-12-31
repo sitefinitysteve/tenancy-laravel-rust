@@ -26,18 +26,25 @@ use crate::testing::databases;
 
 /// Installs tenancy into an application, for the tenants kept in the model `T`.
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
 /// use tenancy::TenancyServiceProvider;
 ///
-/// laravel::db::migrations!(fn tenant_migrations = "database/migrations/tenant");
+/// // In an application, use your tenant migration directory, usually database/migrations/tenant.
+/// laravel::db::migrations!(fn tenant_migrations = "tests/database/migrations/tenant");
 ///
+/// # fn register() {
 /// Application::configure()
 ///     .with_providers(|providers| {
 ///         providers.add(
 ///             TenancyServiceProvider::<Tenant>::new()
 ///                 .migrations(tenant_migrations()),
 ///         );
-///     })
+///     });
+/// # }
+/// # fn main() {}
 /// ```
 pub struct TenancyServiceProvider<T> {
     migrations: Migrations,
@@ -45,6 +52,7 @@ pub struct TenancyServiceProvider<T> {
     synced: Vec<Resource>,
     tenant_commands: Vec<TenantCommand>,
     settings: bool,
+    public_slugs: Option<String>,
     provisioning: Option<crate::provisioning::Recipe>,
     abilities: Abilities<T>,
     tenants: PhantomData<fn() -> T>,
@@ -59,6 +67,7 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
             synced: Vec::new(),
             tenant_commands: Vec::new(),
             settings: false,
+            public_slugs: None,
             provisioning: None,
             abilities: Abilities::default(),
             tenants: PhantomData,
@@ -86,10 +95,26 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
 
     /// Copies `M`'s records into the tenants they're attached to, and keeps the copies up to date.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/sync.rs"));
+    /// # impl Synced for User {
+    /// #     type TenantModel = Member;
+    /// #     fn columns() -> Columns<Self, Member> {
+    /// #         Columns::linked_by(Member::user_id).column(User::name, Member::name)
+    /// #     }
+    /// # }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .sync::<User>();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// See [`Synced`](crate::Synced) for declaring what's copied.
@@ -101,15 +126,24 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
 
     /// Lets `tenants:run` run your command `C` once for each tenant, as that tenant:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # use laravel::console::command;
     /// #[command("digest:send")]
     /// pub async fn send_digest(#[arg(long)] dry_run: bool) -> laravel::Result<()> {
-    ///     // runs as one tenant: its queries go to the tenant's database
+    ///     Ok(())
     /// }
     ///
+    /// # fn register() {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .tenant_command::<send_digest>();
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Then `laravel tenants:run digest:send -- --dry-run` runs it for every tenant, one after
@@ -121,13 +155,30 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
         self
     }
 
+    /// Accept editable addresses under a separate subdomain, such as north.sites.example.com.
+    /// Add a central migration containing `tenancy::slugs::table!();`.
+    #[must_use]
+    pub fn public_slugs(mut self, prefix: impl Into<String>) -> Self {
+        self.public_slugs = Some(prefix.into());
+        self
+    }
+
     /// Gives each tenant settings of its own, kept in your central database: see
     /// [`tenancy::settings`](mod@crate::settings) for the table they need.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .settings();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// A tenant's settings are deleted with its row.
@@ -141,10 +192,25 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     /// until its setup is done: see [`tenancy::provisioning`](crate::provisioning) for the table it
     /// needs.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # use tenancy::provisioning::{Provision, Provisioned, Setup};
+    /// # async fn seed_defaults() -> laravel::Result<()> { Ok(()) }
+    /// # async fn create_owner() -> laravel::Result<()> { Ok(()) }
+    /// # async fn send_welcome_mail(_: &str, _: &str) -> laravel::Result<()> { Ok(()) }
+    /// # struct Onboard;
+    /// # impl Provision for Onboard { const NAME: &'static str = "onboard"; async fn setup(_: &Setup<'_>) -> laravel::Result<()> {Ok(())} }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .provision_with::<Onboard>();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// Then [`tenant.provision()`](crate::TenantOperations::provision) sets a new tenant up. A
@@ -160,10 +226,24 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     /// Lets tenants be put down for maintenance, as [`MaintenanceMode`] records it, with
     /// `tenants:down` and `tenants:up`. A tenant that's down answers its requests with a `503`.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # impl tenancy::MaintenanceMode for Tenant {
+    /// #     fn is_down_for_maintenance(&self) -> bool { self.down_since.is_some() }
+    /// #     async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> { Ok(()) }
+    /// #     async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> { Ok(()) }
+    /// # }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .maintenance_mode();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn maintenance_mode(mut self) -> Self
@@ -190,10 +270,19 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     /// Lets tenants close at a set time, kept in the column given: a nullable timestamp on your
     /// tenants table.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .closing_tenants(Tenant::closes_at);
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// [`close_in`](crate::TenantOperations::close_in) sets the time, and
@@ -213,10 +302,19 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     /// `tenants:prune`, which the provider schedules hourly, takes up a teardown that stopped
     /// partway. [`closing_tenants`](Self::closing_tenants) turns this on too.
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .deprovisioning();
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     #[must_use]
     pub fn deprovisioning(mut self) -> Self {
@@ -230,10 +328,38 @@ impl<T: Tenantable> TenancyServiceProvider<T> {
     ///
     /// Pass a relation method, such as `Tenant::domains`, or a tuple of them:
     ///
-    /// ```ignore
+    /// ```no_run
+    /// # use laravel::prelude::*;
+    /// # use laravel::model::{HasMany, model};
+    /// # use laravel::time::Timestamp;
+    /// # use tenancy::{HasPending, TenantOperations as _, Tenantable};
+    /// # #[model(connection = "central", route_key = "slug")]
+    /// # pub struct Tenant {
+    /// #     pub id: i64,
+    /// #     #[has_many] pub domains: HasMany<Domain>,
+    /// #     #[has_many] pub plan: HasMany<Plan>,
+    /// #     pub slug: String,
+    /// #     pub name: String,
+    /// #     pub database: Option<String>,
+    /// #     pub database_server: Option<String>,
+    /// #     pub isolation: String,
+    /// #     pub domain: String,
+    /// #     pub pending_since: Option<Timestamp>,
+    /// #     pub down_since: Option<Timestamp>,
+    /// #     pub closes_at: Option<Timestamp>,
+    /// # }
+    /// # #[model] pub struct Domain {pub id: i64, pub tenant_id: i64}
+    /// # #[model] pub struct Plan {pub id: i64, pub tenant_id: i64}
+    /// # impl Tenantable for Tenant {}
+    /// # use tenancy::TenancyServiceProvider;
+    /// # fn tenant_migrations() -> laravel::db::Migrations { Default::default() }
+    /// # async fn example() -> laravel::Result<()> {
     /// TenancyServiceProvider::<Tenant>::new()
     ///     .migrations(tenant_migrations())
     ///     .find_with((Tenant::plan, Tenant::domains));
+    /// # Ok(())
+    /// # }
+    /// # fn main() {}
     /// ```
     ///
     /// The relations are read from the central database, next to the tenant, once for each
@@ -517,6 +643,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             tenancy.synced.clone_from(&self.synced);
             tenancy.tenant_commands.clone_from(&self.tenant_commands);
             tenancy.settings = self.settings;
+            tenancy.public_slugs.clone_from(&self.public_slugs);
             tenancy.migration_locks.clone_from(&self.migration_locks);
             tenancy.provisioning = self.provisioning;
             app.instance(tenancy);
@@ -528,6 +655,7 @@ impl<T: Tenantable> ServiceProvider for TenancyServiceProvider<T> {
             laravel::Error::msg("tenancy needs a default database connection: set `DB_CONNECTION` and `DATABASE_URL`",
             )
         })?;
+        crate::slugs::validate(&tenancy)?;
         let (central, _) = &tenancy.central;
 
         if T::META.connection != Some(central.as_str()) {

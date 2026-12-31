@@ -508,6 +508,34 @@ A setting belongs to the tenant's primary key, not its key, so a later tenant gi
 
 On MySQL and MariaDB, a tenant whose text primary key ends in a space has no settings, and can't be [provisioned](/guide/provisioning): reading or writing them is an error. The package's central tables compare keys with `utf8mb4_bin`, which ignores trailing spaces, so they can't tell `abc ` from `abc`. Settings that such a tenant saved with an earlier release stay its own: `abc` neither reads nor overwrites them, and they're deleted with `abc ` when its row is.
 
+### Mail identity
+
+Enable [settings](#settings). Store both addresses together under the tenant's primary key.
+
+```rust
+use laravel::mail::Address;
+use tenancy::mail::Identity;
+
+tenant.settings().put("mail.identity", Identity {
+    from: Address::new("billing@acme.example").with_name("Acme"),
+    reply_to: Some(Address::new("accounts@acme.example")),
+}).await?;
+```
+
+Inside the tenant's request or [tenant-required job](/guide/queues), start a Laravel message. Here `approved` is an application-owned map of verified identities keyed by tenant ID. Keep that allowlist independent of editable settings.
+
+```rust
+let message = tenancy::mail::message(|id, identity| {
+    approved.get(id) == Some(identity)
+}).await?.to(customer).subject("Invoice").text(body);
+
+laravel::mail::send(message).await?;
+```
+
+The helper reads the central writer and checks the current tenant before applying your approval rule. Missing settings, a missing tenant, a closed tenant or denied approval fail the call. Verify both addresses and their display names. Laravel validates the message when it renders it. Your mail provider must authorize the sender.
+
+Build the message in the sending job so it uses the settings at execution. The returned message is an ordinary snapshot. Don't reuse it in another tenant's work. No process-wide mail settings change.
+
 ## Events
 
 The package dispatches an event as a tenant's database is built, migrated and dropped, and as a tenant goes down for maintenance and comes back up. Each event names the tenant by its key and primary key:

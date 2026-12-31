@@ -3253,8 +3253,6 @@ fn coordinated(directory: &std::path::Path, namespace: &str) -> Application {
     .create()
 }
 
-#[laravel::test]
-#[ignore = "started by the migration race test"]
 async fn migration_worker() -> laravel::Result<()> {
     let directory = std::path::PathBuf::from(std::env::var("TENANCY_COUNTER_BARRIER")?);
     let app = coordinated(&directory, &std::env::var("TENANCY_TEST_NAMESPACE")?);
@@ -3278,6 +3276,10 @@ async fn migration_worker() -> laravel::Result<()> {
 
 #[laravel::test]
 async fn a_cli_migration_excludes_direct_work_in_another_process() -> laravel::Result<()> {
+    // The child runs only the worker half against the parent's disposable installation.
+    if std::env::var_os("TENANCY_COUNTER_BARRIER").is_some() {
+        return migration_worker().await;
+    }
     if std::env::var_os("TENANCY_TEST_SERVER").is_some() {
         return Ok(());
     }
@@ -3298,7 +3300,11 @@ async fn a_cli_migration_excludes_direct_work_in_another_process() -> laravel::R
     let app = coordinated(path, &namespace);
     app.scope(async || {
         let mut child = std::process::Command::new(std::env::current_exe()?)
-            .args(["migration_worker", "--exact", "--ignored", "--nocapture"])
+            .args([
+                "a_cli_migration_excludes_direct_work_in_another_process",
+                "--exact",
+                "--nocapture",
+            ])
             .env("TENANCY_COUNTER_BARRIER", path)
             .env("TENANCY_TEST_NAMESPACE", &namespace)
             .spawn()?;
@@ -3326,7 +3332,11 @@ async fn a_cli_migration_excludes_direct_work_in_another_process() -> laravel::R
         std::fs::write(path.join("held"), "")?;
         assert!(
             std::process::Command::new(std::env::current_exe()?)
-                .args(["migration_worker", "--exact", "--ignored", "--nocapture"])
+                .args([
+                    "a_cli_migration_excludes_direct_work_in_another_process",
+                    "--exact",
+                    "--nocapture"
+                ])
                 .env("TENANCY_COUNTER_BARRIER", path)
                 .env("TENANCY_TEST_NAMESPACE", namespace)
                 .status()?

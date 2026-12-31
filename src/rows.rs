@@ -21,7 +21,9 @@ const POLICY: &str = "tenancy";
 ///
 /// Call it in the migration that creates the table:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::db::Transaction;
 /// pub async fn migrate(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 ///     tx.schema()
 ///         .create("projects", |table| {
@@ -33,6 +35,7 @@ const POLICY: &str = "tenancy";
 ///
 ///     tenancy::rows::belongs_to_tenant(tx, "projects").await
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// The table gets a `tenant_id` column, which PostgreSQL fills in with the tenant that inserts
@@ -150,10 +153,15 @@ pub async fn belongs_to_tenant(tx: &mut Transaction<'_>, table: &str) -> Result<
 /// and the columns together. Name one column or several, as the schema builder's `unique` takes
 /// them:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::db::Transaction;
+/// # async fn example(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 /// tenancy::rows::belongs_to_tenant(tx, "users").await?;
 /// tenancy::rows::unique(tx, "users", "email").await?;
 /// tenancy::rows::unique(tx, "memberships", ["team_id", "user_id"]).await
+/// # }
+/// # fn main() {}
 /// ```
 ///
 /// # Errors
@@ -186,12 +194,17 @@ pub async fn unique(
 /// accept the `id` of another tenant's row. This one is on `tenant_id` and the column together,
 /// so the row it refers to always belongs to the same tenant:
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # use laravel::db::Transaction;
+/// # async fn example(tx: &mut Transaction<'_>) -> laravel::Result<()> {
 /// tenancy::rows::belongs_to_tenant(tx, "tasks").await?;
 /// tenancy::rows::foreign(tx, "tasks", "project_id")
 ///     .on("projects")
 ///     .cascade_on_delete()
 ///     .await
+/// # }
+/// # fn main() {}
 /// ```
 #[must_use = "name the table it refers to with `.on(..)`, and `.await` it"]
 pub fn foreign<'a, 't>(

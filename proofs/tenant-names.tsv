@@ -1,0 +1,3 @@
+AbC	tenant:acme:=ab=c:report	tenants/acme/=ab=c/report	acme@=ab=c.report	tenant:acme:=ab=c:report
+abc	tenant:acme:abc:report	tenants/acme/abc/report	acme@abc.report	tenant:acme:abc:report
+a-b_7	tenant:acme:a-b_7:report	tenants/acme/a-b_7/report	acme@a-b_7.report	tenant:acme:a-b_7:report

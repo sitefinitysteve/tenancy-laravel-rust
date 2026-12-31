@@ -7,7 +7,10 @@ use crate::tenancy::{is_key, is_reserved};
 /// Accepts a key that a new tenant can have: made of lowercase letters, digits, `-`, and `_`, at
 /// most 48 characters long, and not [reserved](crate::is_reserved).
 ///
-/// ```ignore
+/// ```no_run
+/// # use laravel::prelude::*;
+/// # include!(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/examples/tenant.rs"));
+/// # impl Tenantable for Tenant {}
 /// use tenancy::validation::TenantKey;
 ///
 /// #[laravel::input]
@@ -15,6 +18,7 @@ use crate::tenancy::{is_key, is_reserved};
 ///     #[validate(bail, required, TenantKey, unique(Tenant::slug))]
 ///     slug: String,
 /// }
+/// # fn main() {}
 /// ```
 ///
 /// It doesn't check that no tenant has the key already. Add a `unique` rule for that.

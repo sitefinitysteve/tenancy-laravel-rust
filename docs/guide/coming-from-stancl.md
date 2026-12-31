@@ -19,7 +19,7 @@ If you have used [Tenancy for Laravel](https://tenancyforlaravel.com) (`stancl/t
 | `InitializeTenancyByOriginHeader` | [`TENANCY_ORIGIN`](/guide/identification#the-page-that-made-the-request) |
 | `BroadcastChannelPrefixBootstrapper` | [`tenancy::broadcast::channel`](/guide/broadcasting) |
 | `tenant_channel()` | A `{tenant}.` pattern with a [`TenantChannel`](/guide/broadcasting#authorizing-a-tenant-s-channel) parameter |
-| `FilesystemTenancyBootstrapper` | [`tenancy::storage::path`](/guide/files-and-urls) |
+| `FilesystemTenancyBootstrapper` | Open a [scoped disk](/guide/files-and-urls#scoped-disks) or prefix individual paths |
 | `RootUrlBootstrapper` | [`tenancy::url::to(..)`](/guide/files-and-urls#urls) for the current tenant, or `tenant.url(..)` for any tenant |
 | `CacheTenancyBootstrapper` | A [tenant store](/guide/cache#tenant-stores): `tenant-memory`, `tenant-database` or `tenant-redis` |
 | `PreventAccessFromUnwantedDomains` | `RequireCentral` and `RequireTenant` |
@@ -97,12 +97,15 @@ Where a name differs from Tenancy for Laravel, Laravel Rust's naming conventions
 | `TenantMaintenanceModeEnabled`, `...Disabled` | `MaintenanceModeEnabled`, `MaintenanceModeDisabled` | Dispatched by `tenants:down` and `tenants:up` |
 | `tenants:run` | `tenants:run` with `.tenant_command::<..>()` | Runs only commands you register on the provider, since Laravel Rust has no way to run a command by name |
 | `tenants:migrate-fresh`, `tenants:seed`, `tenants:list` | Same | |
+| `HasTenantOptions` | [`tenancy::console::Tenants`](/guide/commands#writing-a-command-of-your-own) | Adds tenant selection to your commands |
 | `--tenants=` | `--tenant` (repeatable) | One tenant per flag, matching Laravel Rust CLI conventions |
 | `$centralUser->tenants()` | `user.attached_tenants()` | An app-declared `#[belongs_to_many] tenants` would shadow a trait method named `tenants` |
 
 ## What's different
 
 **There is no `tenancy()->initialize()` or `end()`.** PHP processes one request at a time, so it can switch global state and switch it back. Laravel Rust serves many requests concurrently on the same threads, so global switches are unsafe. Instead, tenancy is a scope around a piece of work that ends automatically when the work finishes.
+
+**Tenant cache names include the primary key.** A later tenant with the same slug and a different primary key gets its own entries and locks. See [what the Lean proofs cover](/guide/isolation#isolation-proofs).
 
 **There are no bootstrappers.** Bootstrappers exist to mutate shared singletons on tenant entry and restore them on exit. Without global switches, there is nothing to bootstrap: database connections follow the async scope, and log lines carry the tenant through Laravel's request context.
 
@@ -140,3 +143,8 @@ These features from Tenancy for Laravel do not have a counterpart yet. See [Vers
 ## Running tenant work
 
 Use `tenancy::id()` for the current primary key and `TenantAware.required()` for tenant-only jobs. [Pool counts](/guide/isolation-modes#connections) belong to one process. [Migration coordination](/guide/migrations#coordinating-processes-on-one-machine) is opt-in.
+
+
+## Opt-in features in 0.29
+
+You can change a [public address](/guide/identification#editable-public-slugs) while keeping the tenant key stable. [Mail identity](/guide/tenants#mail-identity) and [scoped disks](/guide/files-and-urls#scoped-disks) are explicit calls inside tenant work. For scheduled commands use [`only_open()`](/guide/commands#scheduled-work-for-open-tenants). Operators can request [resource measurements](/guide/commands#resource-usage) from `tenants:check`.

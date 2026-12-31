@@ -50,6 +50,7 @@ export default defineConfig({
       {
         text: 'Database providers',
         items: [
+          { text: 'Platform support and Laravel Cloud', link: '/guide/platforms' },
           { text: 'Neon', link: '/guide/neon' },
           { text: 'PlanetScale PostgreSQL', link: '/guide/planetscale' },
           { text: 'Supabase', link: '/guide/supabase' },

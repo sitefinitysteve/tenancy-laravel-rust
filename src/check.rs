@@ -77,15 +77,58 @@ impl Report {
     }
 }
 
+/// A missing measurement is unavailable, never an estimate of zero.
+#[derive(serde::Serialize)]
+pub(crate) struct Usage {
+    pub tenant: String,
+    pub local_leases: usize,
+    pub storage_bytes: Option<i64>,
+    pub database_sessions: Option<i64>,
+}
+
+impl Usage {
+    /// Use the connection the check already validated. Never request extra privileges
+    /// or print measurement errors that could include a server URL.
+    async fn measure(&mut self, connection: &str, isolation: Isolation) -> laravel::Result<()> {
+        let connection = db::connection(connection)?;
+        let sql = match (connection.driver(), isolation) {
+            (Driver::Sqlite, Isolation::Database) => {
+                "SELECT page_count * page_size FROM pragma_page_count(), pragma_page_size()"
+            }
+            (Driver::Postgres, Isolation::Database) => {
+                self.database_sessions = connection.query(
+                    "SELECT numbackends::bigint FROM pg_catalog.pg_stat_database WHERE datname = current_database()"
+                ).select().await.ok().and_then(|rows| rows.first()?.try_get(0).ok());
+                "SELECT pg_catalog.pg_database_size(current_database())"
+            }
+            (Driver::Postgres, Isolation::Schema) => {
+                "SELECT SUM(pg_catalog.pg_total_relation_size(c.oid))::bigint \
+                 FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON c.relnamespace = n.oid \
+                 WHERE n.nspname = current_schema() AND c.relkind IN ('r', 'm')"
+            }
+            (Driver::MySql | Driver::MariaDb, Isolation::Database) => {
+                "SELECT CAST(SUM(data_length + index_length) AS SIGNED) \
+                 FROM information_schema.tables WHERE table_schema = DATABASE()"
+            }
+            _ => return Ok(()),
+        };
+        let rows = connection.query(sql).select().await?;
+        self.storage_bytes = rows.first().and_then(|row| row.try_get(0).ok());
+        Ok(())
+    }
+}
+
 /// What `tenants:check` found, and how many tenants it looked at.
 pub(crate) struct Report {
     pub tenants: usize,
+    pub usage: Vec<Usage>,
     pub findings: Vec<Finding>,
 }
 
 impl Tenancy {
     /// Looks over the application's tenants and their databases, and reports what's wrong.
-    pub(crate) async fn check(&self) -> Report {
+    pub(crate) async fn check(&self, resources: bool) -> Report {
+        let mut usage = Vec::new();
         let mut findings = Vec::new();
         if !self.config.strict {
             findings.push(Finding::warn(
@@ -100,6 +143,7 @@ impl Tenancy {
             findings.push(Finding::fail("isolation", None, scrub(&error.to_string())));
             return Report {
                 tenants: 0,
+                usage,
                 findings,
             };
         }
@@ -197,6 +241,7 @@ impl Tenancy {
                 findings.push(Finding::fail("tenants-unreadable", None, error.to_string()));
                 return Report {
                     tenants: 0,
+                    usage,
                     findings,
                 };
             }
@@ -224,6 +269,17 @@ impl Tenancy {
         let mut claimed: BTreeMap<String, BTreeMap<String, Vec<&str>>> = BTreeMap::new();
         for tenant in &tenants {
             let key = tenant.key.as_str();
+            let sample = if resources && is_key(key) && keys[key] == 1 {
+                usage.push(Usage {
+                    tenant: key.to_owned(),
+                    local_leases: self.local_leases(tenant),
+                    storage_bytes: None,
+                    database_sessions: None,
+                });
+                usage.last_mut()
+            } else {
+                None
+            };
             if !is_key(key) {
                 findings.push(Finding::fail(
                     "key-invalid",
@@ -323,7 +379,8 @@ impl Tenancy {
                 .or_default()
                 .push(key);
 
-            self.check_tenant(tenant, &database, &mut findings).await;
+            self.check_tenant(tenant, &database, &mut findings, sample)
+                .await;
         }
 
         // The same name can also appear under a different server URL, or as a schema.
@@ -376,13 +433,20 @@ impl Tenancy {
 
         Report {
             tenants: tenants.len(),
+            usage,
             findings,
         }
     }
 
     /// Checks that the tenant's work can reach its database, that the database is its own and
     /// fully migrated, and that its own role, if it has one, can't reach the central database.
-    async fn check_tenant(&self, tenant: &Entry, database: &str, findings: &mut Vec<Finding>) {
+    async fn check_tenant(
+        &self,
+        tenant: &Entry,
+        database: &str,
+        findings: &mut Vec<Finding>,
+        sample: Option<&mut Usage>,
+    ) {
         let key = tenant.key.as_str();
         // A tenant that isn't ready yet has no work running as it, and its database is its
         // provisioning's to build, so there's nothing to check until it's ready.
@@ -431,13 +495,24 @@ impl Tenancy {
         }
         // Binding checks that the database is there and is this tenant's own, as the tenant's
         // work would, without changing anything.
-        if let Err(error) = self.bound(tenant).await {
-            findings.push(Finding::fail(
-                "database-unreachable",
-                Some(key),
-                format!("the tenant's work can't run: {error}"),
-            ));
-            return;
+        match self.bound(tenant).await {
+            Ok(bound) => {
+                if let Some(sample) = sample
+                    && let Ok(isolation) = self.isolation_of(tenant)
+                {
+                    let connection = bound.connection.clone();
+                    let _ =
+                        crate::scope::enter(bound, sample.measure(&connection, isolation)).await;
+                }
+            }
+            Err(error) => {
+                findings.push(Finding::fail(
+                    "database-unreachable",
+                    Some(key),
+                    format!("the tenant's work can't run: {error}"),
+                ));
+                return;
+            }
         }
         match self.is_built(tenant).await {
             Ok(true) => {}
