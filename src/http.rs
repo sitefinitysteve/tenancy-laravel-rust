@@ -14,7 +14,7 @@ use laravel::session::Session;
 
 use crate::scope::{self, Bound};
 use crate::tenancy::Tenancy;
-use crate::tenant::{TenantOperations as _, Tenantable};
+use crate::tenant::{Entry, TenantOperations as _, Tenantable};
 
 /// The error for a request that names no tenant there is, or one that isn't taking requests yet.
 /// It responds with a `404 Not Found`.
@@ -606,6 +606,9 @@ fn origin_host(origin: &str) -> laravel::Result<Option<String>> {
 /// # fn main() {}
 /// ```
 ///
+/// The parameter is the tenant's key, unless you implement
+/// [`find_by_path`](crate::Tenantable::find_by_path) to look it up another way.
+///
 /// A path that names no tenant gets a `404`. Every tenant shares your central domain this way, so
 /// they share its cookies, and the session, which starts before route middleware runs, is kept in
 /// the central database.
@@ -615,15 +618,31 @@ pub struct IdentifyTenantByPath;
 impl Middleware for IdentifyTenantByPath {
     async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
         let tenancy = Tenancy::resolve().await;
-        let key = request
-            .current_route()
-            .and_then(|route| route.param("tenant").map(str::to_owned))
-            .ok_or_else(|| laravel::Error::from(TenantNotFound))?;
-        let tenant = tenancy.find_or_404(&key).await?;
+        let tenant = match request.extension::<PathTenant>() {
+            Some(PathTenant(tenant)) => tenant.clone(),
+            None => {
+                let segment =
+                    path_segment(&request).ok_or_else(|| laravel::Error::from(TenantNotFound))?;
+
+                tenancy.find_by_path(&segment).await?
+            }
+        };
 
         scope::bind(tenancy.bound(&tenant).await?, next, request).await
     }
 }
+
+/// The `{tenant}` parameter of the request's route.
+fn path_segment(request: &Request) -> Option<String> {
+    request
+        .current_route()
+        .and_then(|route| route.param("tenant").map(str::to_owned))
+}
+
+/// The tenant the request's path names, kept on a request whose session had to be checked against
+/// it, so [`IdentifyTenantByPath`] doesn't look it up again.
+#[derive(Clone)]
+struct PathTenant(Entry);
 
 /// Lets a request through only when it belongs to a tenant, and answers `404` otherwise.
 ///
@@ -838,7 +857,7 @@ pub fn reset_session() -> laravel::Result<()> {
 pub(crate) struct ScopeSessionsToDomain;
 
 impl Middleware for ScopeSessionsToDomain {
-    async fn handle(&self, request: Request, next: Next) -> laravel::Result<Response> {
+    async fn handle(&self, mut request: Request, next: Next) -> laravel::Result<Response> {
         // A tenant's signed URL on a central domain only works on a route that identifies its
         // tenant by path. On any other route it would run centrally, so it's refused before its
         // handler runs.
@@ -851,14 +870,25 @@ impl Middleware for ScopeSessionsToDomain {
 
         // A session kept under one tenant's path, with [`ScopeSessions`], belongs to the routes
         // under that path and nowhere else. This runs before the path's tenant is identified, so
-        // it goes by the route's `{tenant}` parameter, which is what identifies it.
-        if let Ok(session) = request.session()
+        // the tenant is looked up here when the route identifies it. Its path needn't be its key.
+        // On any other route, it goes by the `{tenant}` parameter.
+        if let Ok(session) = request.session().cloned()
             && let Some(owner) = session.get::<String>(PATH_OWNER.key)
         {
-            let named = request
-                .current_route()
-                .and_then(|route| route.param("tenant").map(str::to_owned));
-            if named.as_deref() != Some(owner.as_str()) {
+            let own = match path_segment(&request) {
+                Some(segment) if identifies_by_path(&request) => {
+                    let tenant = Tenancy::resolve().await.find_by_path(&segment).await?;
+                    let own = tenant.key == owner
+                        && session
+                            .get::<String>(PATH_OWNER.id)
+                            .is_some_and(|id| scope::same_id(&id, &tenant.id, tenant.ulid));
+                    request.extensions_mut().insert(PathTenant(tenant));
+
+                    own
+                }
+                segment => segment.as_deref() == Some(owner.as_str()),
+            };
+            if !own {
                 replace_session(&request)?;
             }
         }

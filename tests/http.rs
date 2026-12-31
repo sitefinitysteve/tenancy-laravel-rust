@@ -2,8 +2,10 @@ mod common;
 
 use common::{Project, Tenant, tenant};
 use futures_util::FutureExt;
-use laravel::model::create;
+use laravel::model::{create, model, update};
+use laravel::time::Timestamp;
 use tenancy::testing::prelude::*;
+use tenancy::{MaintenanceMode, TenancyServiceProvider, Tenantable};
 
 #[laravel::test(app = common::create)]
 async fn a_request_runs_as_the_tenant_its_subdomain_names(app: Application) -> laravel::Result<()> {
@@ -424,6 +426,154 @@ async fn a_path_names_the_tenant(app: Application) -> laravel::Result<()> {
     app.get("/nobody/dashboard").await.assert_not_found();
 
     Ok(())
+}
+
+/// A tenant whose key is its primary key, and whose paths go by a slug that can change.
+#[model(connection = "central", table = "tenants")]
+pub struct SluggedTenant {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Tenantable for SluggedTenant {
+    async fn find_by_path(segment: &str) -> laravel::Result<Option<Self>> {
+        SluggedTenant::query()
+            .filter(SluggedTenant::slug.eq(segment))
+            .first()
+            .await
+    }
+}
+
+impl MaintenanceMode for SluggedTenant {
+    fn is_down_for_maintenance(&self) -> bool {
+        self.name == "Down"
+    }
+
+    async fn put_down_for_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { name: "Down" }).await
+    }
+
+    async fn bring_up_from_maintenance(&mut self) -> laravel::Result<()> {
+        update!(self { name: "Up" }).await
+    }
+}
+
+fn slugged<const N: usize>(envs: [(&'static str, &'static str); N]) -> Application {
+    let provider = TenancyServiceProvider::<SluggedTenant>::new()
+        .maintenance_mode()
+        .migrations(common::test_tenant_migrations());
+
+    common::create_from(common::configure_providing(provider).with_envs(envs))
+}
+
+async fn slugged_tenant(slug: &str) -> laravel::Result<SluggedTenant> {
+    let tenant = create!(SluggedTenant {
+        slug: slug,
+        name: slug
+    })
+    .await?;
+    tenant.create_database().await?;
+
+    Ok(tenant)
+}
+
+#[laravel::test]
+async fn a_path_can_name_the_tenant_by_something_other_than_its_key() -> laravel::Result<()> {
+    let app = slugged([]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = slugged_tenant("acme").await?;
+        let key = acme.tenant_key();
+
+        let found = app.get("/acme/dashboard").await;
+        found.assert_ok();
+        assert_eq!(found.text(), key);
+        app.get(format!("/{key}/dashboard"))
+            .await
+            .assert_not_found();
+
+        // The slug changes, and the key doesn't.
+        update!(acme { slug: "acme-corp" }).await?;
+        let found = app.get("/acme-corp/dashboard").await;
+        found.assert_ok();
+        assert_eq!(found.text(), key);
+        app.get("/acme/dashboard").await.assert_not_found();
+
+        // What keeps a key out of a path keeps a slug out too.
+        acme.put_down_for_maintenance().await?;
+        app.get("/acme-corp/dashboard").await.assert_status(503);
+        acme.bring_up_from_maintenance().await?;
+        for refused in ["admin", "Acme"] {
+            update!(acme { slug: refused }).await?;
+            app.get(format!("/{refused}/dashboard"))
+                .await
+                .assert_not_found();
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_path_that_is_another_tenants_key_isnt_mistaken_for_it() -> laravel::Result<()> {
+    let app = slugged([("TENANCY_LOOKUP_CACHE", "60")]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let acme = slugged_tenant("acme").await?;
+        let globex = slugged_tenant(&acme.tenant_key()).await?;
+
+        // Both are looked up by the same text, which the lookup cache holds for each.
+        for _ in 0..2 {
+            let by_key = app.get("/acme/dashboard").for_tenant(&acme).await;
+            by_key.assert_ok();
+            assert_eq!(by_key.text(), acme.tenant_key());
+            let by_path = app.get(format!("/{}/dashboard", globex.slug)).await;
+            by_path.assert_ok();
+            assert_eq!(by_path.text(), globex.tenant_key());
+        }
+
+        Ok(())
+    })
+    .await
+}
+
+#[laravel::test]
+async fn a_session_follows_its_tenant_to_a_new_path_and_never_stays_at_the_old_one()
+-> laravel::Result<()> {
+    let app = slugged([]);
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = slugged_tenant("acme").await?;
+        let mut globex = slugged_tenant("globex").await?;
+
+        let remembered = app.get("/scoped/acme/remember").await;
+        remembered.assert_ok();
+        let recalled = async |path: &str| {
+            let recalled = app.get(path).with_cookies_from(&remembered).await;
+            recalled.assert_ok();
+            recalled.text()
+        };
+        assert_eq!(recalled("/scoped/acme/recall").await, acme.tenant_key());
+
+        update!(acme { slug: "acme-corp" }).await?;
+        update!(globex { slug: "acme" }).await?;
+        assert_eq!(
+            recalled("/scoped/acme-corp/recall").await,
+            acme.tenant_key()
+        );
+        // The `web` group ends it, before a route that doesn't scope sessions could read it.
+        assert_eq!(recalled("/acme/session").await, "");
+
+        Ok(())
+    })
+    .await
 }
 
 #[laravel::test(app = common::create)]

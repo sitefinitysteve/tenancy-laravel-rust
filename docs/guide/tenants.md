@@ -75,7 +75,7 @@ impl Tenantable for Tenant {
 }
 ```
 
-If you override `tenant_key`, make sure it matches the model's `route_key`, since incoming requests look up tenants by `route_key`.
+If you override `tenant_key`, make sure it matches the model's `route_key`, since incoming requests look up tenants by `route_key`. To change only what a URL path holds, implement [`find_by_path`](/guide/identification#a-path-that-isn-t-the-key) instead.
 
 ### Choosing a language
 

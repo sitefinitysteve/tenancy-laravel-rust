@@ -197,6 +197,24 @@ pub trait Tenantable: Model {
 
         async { Ok(None) }
     }
+
+    /// Finds the tenant that `segment`, the `{tenant}` parameter of a route behind
+    /// [`IdentifyTenantByPath`](crate::http::IdentifyTenantByPath), names.
+    ///
+    /// By default it's the tenant whose key is `segment`. Implement it to name tenants in paths by
+    /// another column, such as a slug that can change while the key stays the same:
+    ///
+    /// ```ignore
+    /// async fn find_by_path(segment: &str) -> laravel::Result<Option<Self>> {
+    ///     Tenant::query().filter(Tenant::slug.eq(segment)).first().await
+    /// }
+    /// ```
+    ///
+    /// The query runs on your central database. Give the column a unique index. A segment that
+    /// couldn't be a tenant key, or is a reserved one, is a `404` and never gets here.
+    fn find_by_path(segment: &str) -> impl Future<Output = Result<Option<Self>>> + Send {
+        framework::find_by_route_key::<Self>(segment.to_owned())
+    }
 }
 
 /// Where each tenant's database name comes from: [`Tenantable::database`].
@@ -1600,7 +1618,7 @@ type Admission = Arc<
     dyn Fn(String) -> Boxed<(Option<Entry>, Option<crate::provisioning::Record>)> + Send + Sync,
 >;
 
-type Find = Arc<dyn Fn(String) -> Boxed<Option<Entry>> + Send + Sync>;
+pub(crate) type Find = Arc<dyn Fn(String) -> Boxed<Option<Entry>> + Send + Sync>;
 
 /// Loads relations into a tenant model.
 pub(crate) type Load<T> = Arc<
@@ -1639,6 +1657,7 @@ pub(crate) struct Catalog {
     /// a shared lock on its row until the current transaction ends.
     pub shared_by_id: Find,
     pub find_by_domain: Find,
+    pub find_by_path: Find,
     pub all: Arc<dyn Fn() -> Boxed<Vec<Entry>> + Send + Sync>,
     /// Puts the tenant with the key down for maintenance, or brings it back up, when the provider
     /// turns maintenance mode on.
@@ -1996,6 +2015,13 @@ impl Catalog {
             find_by_domain: Arc::new(move |domain| {
                 Box::pin(async move {
                     let tenant = scope::central(async { T::find_by_domain(&domain).await }).await?;
+
+                    Ok(tenant.as_ref().map(entry))
+                })
+            }),
+            find_by_path: Arc::new(move |segment| {
+                Box::pin(async move {
+                    let tenant = scope::central(async { T::find_by_path(&segment).await }).await?;
 
                     Ok(tenant.as_ref().map(entry))
                 })

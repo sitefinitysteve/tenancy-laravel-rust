@@ -14,9 +14,9 @@ use futures_util::FutureExt;
 use laravel::db;
 use laravel::model::{create, model};
 use laravel::queue::{Queueable, job};
-use laravel::routing::Router;
+use laravel::routing::{Params, Router};
 use laravel::time::Timestamp;
-use tenancy::http::RequireTenant;
+use tenancy::http::{IdentifyTenantByPath, RequireTenant};
 use tenancy::queue::TenantAware;
 use tenancy::testing::prelude::*;
 use tenancy::{TenancyServiceProvider, Tenantable};
@@ -739,6 +739,86 @@ async fn syncing_isnt_offered_for_shared_tables_yet() -> laravel::Result<()> {
     );
 
     Ok(())
+}
+
+/// A tenant whose rows go by a key that never changes, and whose paths go by its slug.
+#[model(connection = "central", table = "tenants")]
+pub struct SluggedTenant {
+    pub id: i64,
+    pub slug: String,
+    pub name: String,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+impl Tenantable for SluggedTenant {
+    async fn find_by_path(segment: &str) -> laravel::Result<Option<Self>> {
+        SluggedTenant::query()
+            .filter(SluggedTenant::slug.eq(segment))
+            .first()
+            .await
+    }
+}
+
+#[laravel::test]
+async fn a_tenant_keeps_its_rows_when_its_path_changes() -> laravel::Result<()> {
+    let Some(server) = server() else {
+        return Ok(());
+    };
+    let app = configure_providing(
+        &server,
+        "sync",
+        rows_migrations(),
+        TenancyServiceProvider::<SluggedTenant>::new(),
+    )
+    .with_routing(|routing, _| {
+        routing.web(|route: &mut Router| {
+            route
+                .prefix("/{tenant}")
+                .middleware(IdentifyTenantByPath)
+                .group(|route| {
+                    route.get(
+                        "/projects/{prefix}",
+                        async |Params((_, prefix)): Params<(String, String)>| -> laravel::Result<String> {
+                            let mut names = names().await?;
+                            names.retain(|name| name.starts_with(&prefix));
+
+                            Ok(names.join(","))
+                        },
+                    );
+                });
+        });
+    })
+    .create();
+
+    app.scope(async || {
+        app.command("migrate --force").await.assert_successful();
+        let mut acme = create!(SluggedTenant {
+            slug: "acme",
+            name: "Acme"
+        })
+        .await?;
+        let mut globex = create!(SluggedTenant {
+            slug: "globex",
+            name: "Globex"
+        })
+        .await?;
+        acme.run(async { create!(Project { name: "Rocket" }).await })
+            .await?;
+        globex
+            .run(async { create!(Project { name: "Reactor" }).await })
+            .await?;
+        assert_eq!(app.get("/acme/projects/R").await.text(), "Rocket");
+
+        laravel::model::update!(acme { slug: "acme-corp" }).await?;
+        laravel::model::update!(globex { slug: "acme" }).await?;
+
+        assert_eq!(app.get("/acme-corp/projects/R").await.text(), "Rocket");
+        assert_eq!(app.get("/acme/projects/R").await.text(), "Reactor");
+
+        Ok(())
+    })
+    .await
 }
 
 /// A tenant that can be closed, for the refusal below. The application never boots, so its table

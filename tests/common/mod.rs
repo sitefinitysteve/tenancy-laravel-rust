@@ -966,6 +966,9 @@ fn routes(route: &mut Router) {
         .middleware(IdentifyTenantByPath)
         .group(|route| {
             route.get("/dashboard", async || tenancy::key().unwrap_or_default());
+            route.get("/session", async |session: Session| {
+                session.get::<String>("secret").unwrap_or_default()
+            });
             route
                 .get("/signed", signed_by_path)
                 .middleware(laravel::http::middleware::ValidateSignature);

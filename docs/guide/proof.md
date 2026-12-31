@@ -258,6 +258,9 @@ An expired lookup must stop answering for a deleted tenant even if no other requ
 - [`a_request_runs_as_the_tenant_its_subdomain_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_subdomain_that_isnt_a_tenant_reaches_nothing`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_tenants_domain_cant_be_asked_for_another_tenants_path`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_path_can_name_the_tenant_by_something_other_than_its_key`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_path_that_is_another_tenants_key_isnt_mistaken_for_it`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
+- [`a_tenant_keeps_its_rows_when_its_path_changes`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/rows.rs)
 - [`a_key_that_differs_only_in_case_isnt_another_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_header_cant_name_a_tenant_by_another_spelling`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_host_with_a_trailing_dot_is_the_same_host`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
@@ -272,6 +275,7 @@ An expired lookup must stop answering for a deleted tenant even if no other requ
 - [`a_memory_session_stays_in_its_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_central_session_isnt_taken_at_a_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_session_can_be_kept_in_the_tenant_its_path_names`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
+- [`a_session_follows_its_tenant_to_a_new_path_and_never_stays_at_the_old_one`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)
 - [`a_request_that_writes_is_refused_with_another_tenants_session`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs)
 - [`a_stateful_api_session_stays_on_the_tenant_it_began_on`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/isolation.rs): `stateful_api()` sessions stay on their tenant, and central sessions with a tenant header get `403`
 - [`an_impersonation_token_signs_in_once_at_its_own_tenant`](https://github.com/sitefinitysteve/tenancy-laravel-rust/blob/main/tests/http.rs)

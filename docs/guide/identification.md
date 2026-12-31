@@ -303,6 +303,22 @@ If a request arrives on one tenant's domain with a path naming a different tenan
 The `web` middleware group runs before route middleware, so with path identification it runs in the central context. A `web` middleware that loads the authenticated user (such as an Inertia middleware sharing the user) will load the central user, and Laravel caches that user for the rest of the request. If each tenant has its own users, load the user inside your handlers instead, or use subdomain identification.
 :::
 
+### A path that isn't the key
+
+By default, the path holds the tenant's key. To keep a key that never changes, such as a ULID in lowercase, and show a slug that can, implement `find_by_path` on your tenant model:
+
+```rust
+impl Tenantable for Tenant {
+    async fn find_by_path(segment: &str) -> laravel::Result<Option<Self>> {
+        Tenant::query().filter(Tenant::slug.eq(segment)).first().await
+    }
+}
+```
+
+The route parameter is still called `{tenant}`, and the tenant's key no longer works in its path. Give the column a unique index. A slug follows the same rules as a key: lowercase letters, digits, `-`, and `_`, at most 48 characters, and not [reserved](#reserved-keys). Anything else gets a `404` without a lookup, so [check slugs](/guide/tenants#validating-keys-at-sign-up) with the `TenantKey` rule before you save them.
+
+Subdomains and the tenant header still use the key. With `TENANCY_LOOKUP_CACHE`, an old slug can keep reaching its tenant for that many seconds, so wait at least that long before you give it to another tenant.
+
 ### Sessions with path identification
 
 Because every tenant shares your central domain in path mode, they share the same cookie and central session. A user who signs in at `/acme` stays signed in at `/globex`.

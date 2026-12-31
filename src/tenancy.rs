@@ -306,19 +306,35 @@ impl Tenancy {
     /// The tenant a request names with `key`, or a `404`. A key that can't be a tenant's, such as
     /// one with a capital letter, is a `404` without a query.
     pub(crate) async fn find_or_404(&self, key: &str) -> Result<Entry> {
+        self.find_named(key, key, &self.catalog.find).await
+    }
+
+    /// The tenant a request's path names with `segment`, or a `404`, by the same rules as a key.
+    pub(crate) async fn find_by_path(&self, segment: &str) -> Result<Entry> {
+        // Remembered apart from keys: one tenant's path can be another's key.
+        self.find_named(
+            segment,
+            &format!("path:{segment}"),
+            &self.catalog.find_by_path,
+        )
+        .await
+    }
+
+    /// The tenant `find` finds for `key`, remembered as `name`, or a `404`.
+    async fn find_named(&self, key: &str, name: &str, find: &crate::tenant::Find) -> Result<Entry> {
         // A reserved key names your platform, never a tenant, even one that has it already.
         if !is_key(key) || reserved(&self.config, key) {
             return Err(laravel::Error::from(crate::http::TenantNotFound));
         }
 
-        let tenant = match self.remembered(key) {
+        let tenant = match self.remembered(name) {
             Some(tenant) => tenant,
             None => {
                 let since = self.forgotten.load(Ordering::SeqCst);
-                let tenant = (self.catalog.find)(key.to_owned())
+                let tenant = find(key.to_owned())
                     .await?
                     .ok_or_else(|| laravel::Error::from(crate::http::TenantNotFound))?;
-                self.remember(key, &tenant, since);
+                self.remember(name, &tenant, since);
 
                 tenant
             }
